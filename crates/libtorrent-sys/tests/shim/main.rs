@@ -21,6 +21,7 @@
 
 mod add_flags;
 mod boundaries;
+mod downloads;
 mod lifecycle;
 mod metadata;
 mod pause;

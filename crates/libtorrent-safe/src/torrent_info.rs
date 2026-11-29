@@ -44,6 +44,47 @@ pub struct TorrentFile {
     pub priority: u8,
 }
 
+/// What one torrent has downloaded and has left to download, in bytes unless
+/// said otherwise, as `Session::download_counters` reads it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DownloadCounters {
+    /// Received from peers since the torrent was added to this session,
+    /// protocol overhead included.
+    pub total_download: u64,
+    /// The payload part of `total_download`.
+    pub total_payload_download: u64,
+    /// Payload received over the torrent's whole life; resume data keeps it.
+    pub all_time_download: u64,
+    /// Pieces the torrent has, blocks not yet a whole piece included.
+    pub total_done: u64,
+    /// The size of what the file priorities ask for.
+    pub total_wanted: u64,
+    /// How much of `total_wanted` the torrent has.
+    pub total_wanted_done: u64,
+    /// Received in pieces that failed their hash, since the add.
+    pub failed_bytes: u64,
+    /// Received though the torrent already had it, since the add.
+    pub redundant_bytes: u64,
+    /// Payload bytes per second now.
+    pub download_payload_rate: u64,
+}
+
+impl DownloadCounters {
+    pub(crate) fn from_raw(raw: &ffi::lt_download_counters) -> Self {
+        Self {
+            total_download: raw.total_download,
+            total_payload_download: raw.total_payload_download,
+            all_time_download: raw.all_time_download,
+            total_done: raw.total_done,
+            total_wanted: raw.total_wanted,
+            total_wanted_done: raw.total_wanted_done,
+            failed_bytes: raw.failed_bytes,
+            redundant_bytes: raw.redundant_bytes,
+            download_payload_rate: raw.download_payload_rate,
+        }
+    }
+}
+
 /// One page of a torrent's files, as `Session::torrent_files_page` reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilePage {
@@ -332,6 +373,35 @@ mod tests {
         entry.path = long.as_ptr().cast();
         entry.path_len = long.len();
         assert_eq!(unsafe { TorrentFile::from_raw(0, &entry) }.path, long);
+    }
+
+    #[test]
+    fn download_counters_keep_each_field() {
+        let raw = ffi::lt_download_counters {
+            total_download: 1,
+            total_payload_download: 2,
+            all_time_download: 3,
+            total_done: 4,
+            total_wanted: 5,
+            total_wanted_done: 6,
+            failed_bytes: 7,
+            redundant_bytes: 8,
+            download_payload_rate: 9,
+        };
+        assert_eq!(
+            DownloadCounters::from_raw(&raw),
+            DownloadCounters {
+                total_download: 1,
+                total_payload_download: 2,
+                all_time_download: 3,
+                total_done: 4,
+                total_wanted: 5,
+                total_wanted_done: 6,
+                failed_bytes: 7,
+                redundant_bytes: 8,
+                download_payload_rate: 9,
+            }
+        );
     }
 
     #[test]

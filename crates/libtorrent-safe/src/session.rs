@@ -31,6 +31,7 @@ use crate::settings::ResumeFlags;
 use crate::settings::Settings;
 use crate::settings::TorrentFlags;
 use crate::torrent_info::DetailsGuard;
+use crate::torrent_info::DownloadCounters;
 use crate::torrent_info::FileListGuard;
 use crate::torrent_info::FilePage;
 use crate::torrent_info::TorrentDetails;
@@ -102,8 +103,9 @@ impl AddParams {
 
 /// Flags no torrent the daemon adds may carry, because each can take it out
 /// of upload mode (`AUTO_MANAGED`), requests pieces by design (`SHARE_MODE`),
-/// or is a downloading client's knob with no meaning for a torrent that never
-/// leaves upload mode.
+/// or is a downloading client's knob the daemon does not offer. A torrent
+/// added with [`Session::add_torrent_download`] carries none of them either:
+/// the opt-in lifts upload mode and seed mode only.
 ///
 /// The one Rust copy of the set: [`AddParams::resume`] clears it and the
 /// engine's add-time policy states it from here. The shim keeps the same set
@@ -123,13 +125,14 @@ pub const FORBIDDEN_TORRENT_FLAGS: TorrentFlags = TorrentFlags::AUTO_MANAGED
 /// The commands that act on one torrent (`remove_torrent`, `pause_torrent`,
 /// `resume_torrent`, `set_upload_limit`, `set_file_priority`,
 /// `force_recheck`, `force_reannounce`, `unset_flags` once its flags pass,
-/// `enforce_no_download`, `move_storage` once its path converts, and
-/// `save_resume_data`) report every `LT_ERR` from the shim as
+/// `enforce_no_download`, `set_download`, `move_storage` once its path
+/// converts, and `save_resume_data`) report every `LT_ERR` from the shim as
 /// [`Error::TorrentNotFound`]. Those shim calls return no message, so an
 /// unknown or removed handle and a C++ exception libtorrent threw look the
 /// same here; the first is the case that occurs in practice, and the error
-/// can mean either. The queries (`torrent_details`, `torrent_files*`,
-/// `torrent_trackers`) do tell them apart: only the shim's unknown-handle
+/// can mean either. For `set_download` it can also mean a torrent without the
+/// download opt-in. The queries (`torrent_details`, `torrent_files*`,
+/// `torrent_trackers`, `download_counters`) do tell them apart: only the shim's unknown-handle
 /// message is `TorrentNotFound`, and any other failure is [`Error::Shim`].
 /// A command `Ok` only means libtorrent queued it; most complete later, as
 /// an alert.
@@ -292,6 +295,27 @@ impl Session {
     /// Add a torrent. Returns the stable `TorrentHandle` (or an error).
     #[tracing::instrument(name = "ffi.add_torrent", level = "debug", skip_all, fields(kind = params.kind(), duration_us = tracing::field::Empty), err(level = "debug"))]
     pub fn add_torrent(&self, params: AddParams) -> Result<TorrentHandle> {
+        self.add(params, false)
+    }
+
+    /// Add a torrent with the download opt-in: it is added out of upload mode
+    /// and seed mode, whatever `params`' flags or resume data say. The other
+    /// flags every add clears ([`FORBIDDEN_TORRENT_FLAGS`]) are still cleared,
+    /// and web seeds are still dropped.
+    ///
+    /// The opt-in belongs to the torrent this adds and is the caller's to
+    /// persist: no flag and no resume data grants it or carries it, so every
+    /// later add of the same torrent is under the no-download invariant unless
+    /// it opts in again. It ends with [`Session::remove_torrent`], with
+    /// [`Session::enforce_no_download`], or with an [`Session::add_torrent`]
+    /// that returns this torrent. A torrent the session already holds is
+    /// refused, so none gains the opt-in after its add.
+    #[tracing::instrument(name = "ffi.add_torrent_download", level = "debug", skip_all, fields(kind = params.kind(), duration_us = tracing::field::Empty), err(level = "debug"))]
+    pub fn add_torrent_download(&self, params: AddParams) -> Result<TorrentHandle> {
+        self.add(params, true)
+    }
+
+    fn add(&self, params: AddParams, download: bool) -> Result<TorrentHandle> {
         let _timed = Timed::start();
         let mut err = ErrBuf::new();
         let mut infohash = [0u8; 20];
@@ -308,8 +332,13 @@ impl Session {
                 }
                 let save_c = c_string(save_path, "save_path")?;
                 let trackers = TrackerOverride::new(&trackers)?;
+                let add = if download {
+                    ffi::lt_add_torrent_file_download
+                } else {
+                    ffi::lt_add_torrent_file
+                };
                 unsafe {
-                    ffi::lt_add_torrent_file(
+                    add(
                         self.ptr,
                         bytes.as_ptr(),
                         bytes.len(),
@@ -331,8 +360,13 @@ impl Session {
             } => {
                 let uri_c = c_string(uri, "magnet uri")?;
                 let save_c = c_string(save_path, "save_path")?;
+                let add = if download {
+                    ffi::lt_add_torrent_magnet_download
+                } else {
+                    ffi::lt_add_torrent_magnet
+                };
                 unsafe {
-                    ffi::lt_add_torrent_magnet(
+                    add(
                         self.ptr,
                         uri_c.as_ptr(),
                         save_c.as_ptr(),
@@ -358,8 +392,13 @@ impl Session {
                     Some(t) if !t.is_empty() => (t.as_ptr(), t.len()),
                     _ => (std::ptr::null(), 0),
                 };
+                let add = if download {
+                    ffi::lt_add_torrent_resume_download
+                } else {
+                    ffi::lt_add_torrent_resume_ex
+                };
                 unsafe {
-                    ffi::lt_add_torrent_resume_ex(
+                    add(
                         self.ptr,
                         bytes.as_ptr(),
                         bytes.len(),
@@ -503,7 +542,8 @@ impl Session {
     /// Put one torrent back under the no-download invariant every add
     /// applies: clear [`FORBIDDEN_TORRENT_FLAGS`], then set
     /// [`TorrentFlags::UPLOAD_MODE`]. It takes no flags, so it can never lift
-    /// upload mode or set anything else.
+    /// upload mode or set anything else. It also ends the torrent's download
+    /// opt-in, so [`Session::set_download`] cannot lift upload mode again.
     #[tracing::instrument(name = "ffi.torrent_enforce_no_download", level = "debug", skip_all, fields(infohash = %h.infohash, duration_us = tracing::field::Empty), err(level = "debug"))]
     pub fn enforce_no_download(&self, h: TorrentHandle) -> Result<()> {
         let _timed = Timed::start();
@@ -513,6 +553,52 @@ impl Session {
         } else {
             Err(Error::TorrentNotFound(h.infohash))
         }
+    }
+
+    /// Stop or restart the downloading of a torrent added with
+    /// [`Session::add_torrent_download`]. Stopping puts it under the
+    /// no-download invariant but keeps its opt-in; restarting clears upload
+    /// mode again, including the upload mode libtorrent sets itself after a
+    /// failed write.
+    ///
+    /// Enabling a torrent without the opt-in changes nothing and fails with
+    /// [`Error::TorrentNotFound`], the one error every per-torrent command
+    /// reports.
+    #[tracing::instrument(name = "ffi.torrent_set_download", level = "debug", skip_all, fields(infohash = %h.infohash, enable = enable, duration_us = tracing::field::Empty), err(level = "debug"))]
+    pub fn set_download(&self, h: TorrentHandle, enable: bool) -> Result<()> {
+        let _timed = Timed::start();
+        let rc = unsafe {
+            ffi::lt_torrent_set_download(self.ptr, h.id as ffi::lt_handle, enable as i32)
+        };
+        if rc == ffi::LT_OK as i32 {
+            Ok(())
+        } else {
+            Err(Error::TorrentNotFound(h.infohash))
+        }
+    }
+
+    /// What one torrent has downloaded and has left to download, whether or
+    /// not it opted in. Synchronous: libtorrent answers from its network
+    /// thread.
+    #[tracing::instrument(name = "ffi.torrent_download_counters", level = "debug", skip_all, fields(infohash = %h.infohash, duration_us = tracing::field::Empty), err(level = "debug"))]
+    pub fn download_counters(&self, h: TorrentHandle) -> Result<DownloadCounters> {
+        let _timed = Timed::start();
+        // SAFETY: plain integers, for which all-zero is a value.
+        let mut raw: ffi::lt_download_counters = unsafe { std::mem::zeroed() };
+        let mut err = ErrBuf::new();
+        let rc = unsafe {
+            ffi::lt_torrent_download_counters(
+                self.ptr,
+                h.id as ffi::lt_handle,
+                &mut raw,
+                err.ptr(),
+                err.len() as i32,
+            )
+        };
+        if rc != ffi::LT_OK as i32 {
+            return Err(query_error(h, err));
+        }
+        Ok(DownloadCounters::from_raw(&raw))
     }
 
     /// Relocate the torrent's payload, letting libtorrent perform the move so
@@ -751,8 +837,8 @@ impl Session {
     /// Test-only: the payload bytes torrent `h` has received from peers since
     /// it was added to this session (libtorrent's `total_payload_download`).
     ///
-    /// Not in [`TorrentStatusView`]: no torrent the daemon adds downloads, and
-    /// this is how a test shows that.
+    /// How a test shows that no torrent added without the download opt-in
+    /// downloads; [`Session::download_counters`] reads the same field.
     #[cfg(feature = "test-api")]
     #[tracing::instrument(name = "ffi.test_total_payload_download", level = "debug", skip_all, fields(infohash = %h.infohash, duration_us = tracing::field::Empty), err(level = "debug"))]
     pub fn total_payload_download(&self, h: TorrentHandle) -> Result<u64> {
@@ -1284,6 +1370,84 @@ pub(crate) mod tests {
         ] {
             assert!(checked.contains(&kind), "no {kind:?} alert was checked");
         }
+    }
+
+    /// The opt-in as the safe API gives it: each `AddParams` kind takes it, the
+    /// setter reverses it, and a torrent added without it cannot gain it.
+    #[test]
+    fn the_download_opt_in_is_per_torrent_and_reversible() {
+        let dir = Scratch::new("opt-in");
+        let s = Session::new(&loopback_settings()).expect("session");
+        let flags = |h: TorrentHandle| {
+            let views = s.torrent_statuses().expect("statuses");
+            let view = views.iter().find(|v| v.handle.id == h.id);
+            TorrentFlags::from_bits_truncate(view.expect("the torrent's status").flags)
+        };
+        let asked = TorrentFlags::PAUSED
+            | TorrentFlags::UPLOAD_MODE
+            | TorrentFlags::SEED_MODE
+            | FORBIDDEN_TORRENT_FLAGS;
+        let off = TorrentFlags::UPLOAD_MODE | TorrentFlags::SEED_MODE | FORBIDDEN_TORRENT_FLAGS;
+        let file = |name: &str| AddParams::File {
+            bytes: single_file_torrent(name, 64 * 1024, 16 * 1024),
+            save_path: dir.path(),
+            flags: asked,
+            trackers: Vec::new(),
+        };
+        let magnet = |digit: &str| AddParams::Magnet {
+            uri: format!("magnet:?xt=urn:btih:{}", digit.repeat(40)),
+            save_path: dir.path(),
+            flags: asked,
+        };
+        let resume = |name: &str| {
+            let torrent = single_file_torrent(name, 64 * 1024, 16 * 1024);
+            let ih = info_hash_from_torrent(&torrent).expect("info hash");
+            let mut bytes = b"d11:file-format22:libtorrent resume file".to_vec();
+            bytes.extend_from_slice(b"12:file-versioni1e9:info-hash20:");
+            bytes.extend_from_slice(ih.as_bytes());
+            bytes.extend_from_slice(b"6:pausedi1e11:upload_modei1ee");
+            AddParams::Resume {
+                bytes,
+                torrent: Some(torrent),
+                save_path: Some(dir.path()),
+                flags_set: asked,
+                flags_clear: TorrentFlags::empty(),
+            }
+        };
+
+        for params in [file("a"), magnet("a"), resume("b")] {
+            let kind = params.kind();
+            let h = s.add_torrent_download(params).expect(kind);
+            assert!(!flags(h).intersects(off), "{kind}: {:?}", flags(h));
+            s.set_download(h, false).expect("stop");
+            assert!(flags(h).contains(TorrentFlags::UPLOAD_MODE), "{kind}");
+            s.set_download(h, true).expect("restart");
+            assert!(!flags(h).intersects(off), "{kind}: {:?}", flags(h));
+            s.enforce_no_download(h).expect("enforce");
+            assert!(s.set_download(h, true).is_err(), "{kind}: the opt-in ended");
+            assert!(flags(h).contains(TorrentFlags::UPLOAD_MODE), "{kind}");
+        }
+        for params in [file("c"), magnet("c"), resume("d")] {
+            let kind = params.kind();
+            let h = s.add_torrent(params).expect(kind);
+            assert!(s.set_download(h, true).is_err(), "{kind}");
+            assert!(flags(h).contains(TorrentFlags::UPLOAD_MODE), "{kind}");
+            assert!(!flags(h).intersects(FORBIDDEN_TORRENT_FLAGS), "{kind}");
+        }
+
+        let h = s.add_torrent_download(file("e")).expect("add");
+        let c = s.download_counters(h).expect("counters");
+        assert_eq!(c.total_wanted, 64 * 1024);
+        assert_eq!((c.total_payload_download, c.total_done), (0, 0));
+        let gone = TorrentHandle {
+            id: 999_999,
+            infohash: h.infohash,
+        };
+        assert!(matches!(
+            s.download_counters(gone),
+            Err(Error::TorrentNotFound(ih)) if ih == h.infohash
+        ));
+        assert!(s.set_download(gone, false).is_err());
     }
 
     /// A magnet whose torrent is removed after its metadata arrived but before

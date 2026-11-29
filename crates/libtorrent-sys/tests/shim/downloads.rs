@@ -1,0 +1,550 @@
+//! The per-torrent download opt-in: what an `lt_add_torrent_*_download` add
+//! may do, what every other add still may not, and the counters that tell.
+
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
+
+use super::*;
+
+const FORBIDDEN: u32 = LT_TF_AUTO_MANAGED
+    | LT_TF_SHARE_MODE
+    | LT_TF_SUPER_SEEDING
+    | LT_TF_SEQUENTIAL_DOWNLOAD
+    | LT_TF_STOP_WHEN_READY;
+
+const PIECE_LEN: usize = 16 * 1024;
+const PIECES: usize = 8;
+const LEN: usize = PIECE_LEN * PIECES;
+/// SHA-1 of one piece, `PIECE_LEN` bytes of `Z`.
+const PIECE_SHA1: &str = "3e039b4b6cdd54fbe4c4259157894de80305c199";
+
+fn payload() -> Vec<u8> {
+    vec![b'Z'; LEN]
+}
+
+/// A trackerless single-file `.torrent` for [`payload`], with real hashes.
+/// `name` also makes the info-hash, so two torrents in one test differ.
+fn payload_torrent(name: &str) -> Vec<u8> {
+    let sha1: Vec<u8> = (0..20)
+        .map(|i| u8::from_str_radix(&PIECE_SHA1[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
+    let mut out = format!(
+        "d4:infod6:lengthi{LEN}e4:name{}:{name}12:piece lengthi{PIECE_LEN}e6:pieces{}:",
+        name.len(),
+        PIECES * 20
+    )
+    .into_bytes();
+    for _ in 0..PIECES {
+        out.extend_from_slice(&sha1);
+    }
+    out.extend_from_slice(b"ee");
+    out
+}
+
+/// A scratch directory removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("shim-dl-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn c_path(&self) -> CString {
+        CString::new(self.0.to_str().unwrap()).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn v1_hash(torrent: &[u8]) -> [u8; 20] {
+    let mut hashes: lt_info_hashes = unsafe { std::mem::zeroed() };
+    let mut err = [0 as c_char; 512];
+    let rc = unsafe {
+        lt_torrent_info_hashes(
+            torrent.as_ptr(),
+            torrent.len(),
+            &mut hashes,
+            err.as_mut_ptr(),
+            512,
+        )
+    };
+    assert_eq!(rc, LT_OK as i32, "{}", c_buf(&err));
+    hashes.v1
+}
+
+/// Add a `.torrent`, with the opt-in or without it: the id, or the error.
+fn add(
+    s: *mut lt_session,
+    torrent: &[u8],
+    dir: &Scratch,
+    flags: u32,
+    download: bool,
+) -> Result<lt_handle, String> {
+    let save = dir.c_path();
+    let mut ih = [0u8; 20];
+    let mut err = [0 as c_char; 512];
+    let f = if download {
+        lt_add_torrent_file_download
+    } else {
+        lt_add_torrent_file
+    };
+    let h = unsafe {
+        f(
+            s,
+            torrent.as_ptr(),
+            torrent.len(),
+            save.as_ptr(),
+            flags,
+            ptr::null(),
+            ptr::null(),
+            0,
+            ih.as_mut_ptr(),
+            err.as_mut_ptr(),
+            512,
+        )
+    };
+    if h == 0 {
+        return Err(c_buf(&err));
+    }
+    assert_eq!(ih, v1_hash(torrent));
+    Ok(h)
+}
+
+fn add_resume(
+    s: *mut lt_session,
+    resume: &[u8],
+    torrent: &[u8],
+    dir: &Scratch,
+    flags_set: u32,
+    download: bool,
+) -> Result<lt_handle, String> {
+    let save = dir.c_path();
+    let mut ih = [0u8; 20];
+    let mut err = [0 as c_char; 512];
+    let f = if download {
+        lt_add_torrent_resume_download
+    } else {
+        lt_add_torrent_resume_ex
+    };
+    let h = unsafe {
+        f(
+            s,
+            resume.as_ptr(),
+            resume.len(),
+            torrent.as_ptr(),
+            torrent.len(),
+            save.as_ptr(),
+            flags_set,
+            0,
+            ih.as_mut_ptr(),
+            err.as_mut_ptr(),
+            512,
+        )
+    };
+    if h == 0 {
+        Err(c_buf(&err))
+    } else {
+        Ok(h)
+    }
+}
+
+/// `h`'s status, read now rather than when it next changes.
+fn status_of(s: *mut lt_session, h: lt_handle) -> lt_torrent_status_view {
+    let mut list: lt_status_list = unsafe { std::mem::zeroed() };
+    let mut err = [0 as c_char; 512];
+    let rc = unsafe { lt_torrent_statuses(s, &mut list, err.as_mut_ptr(), 512) };
+    assert_eq!(rc, LT_OK as i32, "{}", c_buf(&err));
+    assert!(!list.statuses.is_null(), "the session holds a torrent");
+    let views = unsafe { std::slice::from_raw_parts(list.statuses, list.count) };
+    let view = views.iter().find(|v| v.handle == h).copied();
+    unsafe { lt_status_list_free(&mut list) };
+    view.expect("the session holds the torrent")
+}
+
+fn flags_of(s: *mut lt_session, h: lt_handle) -> u32 {
+    status_of(s, h).flags
+}
+
+/// Keep a connection neither side wants data from: a torrent in upload mode
+/// and a seed would otherwise drop it, and a test that shows nothing is
+/// downloaded would show it of a torrent with no peer.
+fn keep_idle_connections(s: *mut lt_session) {
+    let json = CString::new(r#"{"close_redundant_connections":false}"#).unwrap();
+    let mut err = [0 as c_char; 512];
+    let rc = unsafe { lt_session_apply_settings(s, json.as_ptr(), err.as_mut_ptr(), 512) };
+    assert_eq!(rc, LT_OK as i32, "{}", c_buf(&err));
+}
+
+fn counters(s: *mut lt_session, h: lt_handle) -> lt_download_counters {
+    let mut c: lt_download_counters = unsafe { std::mem::zeroed() };
+    let mut err = [0 as c_char; 512];
+    let rc = unsafe { lt_torrent_download_counters(s, h, &mut c, err.as_mut_ptr(), 512) };
+    assert_eq!(rc, LT_OK as i32, "{}", c_buf(&err));
+    c
+}
+
+/// The torrent may download: out of upload mode and seed mode, and with none
+/// of the flags no add may carry.
+fn assert_downloads(s: *mut lt_session, h: lt_handle) {
+    let flags = flags_of(s, h);
+    let off = LT_TF_UPLOAD_MODE | LT_TF_SEED_MODE | FORBIDDEN;
+    assert_eq!(flags & off, 0, "flags={flags:#x}");
+}
+
+fn assert_never_downloads(s: *mut lt_session, h: lt_handle) {
+    let flags = flags_of(s, h);
+    assert_ne!(flags & LT_TF_UPLOAD_MODE, 0, "flags={flags:#x}");
+    assert_eq!(flags & FORBIDDEN, 0, "flags={flags:#x}");
+}
+
+/// A session seeding `names`' complete, checked payloads, and its port.
+fn seeder(names: &[&str], dir: &Scratch) -> (*mut lt_session, u16) {
+    let s = make_session();
+    keep_idle_connections(s);
+    for name in names {
+        std::fs::write(dir.0.join(name), payload()).unwrap();
+        add(s, &payload_torrent(name), dir, 0, false).unwrap();
+    }
+    let (mut port, mut checked) = (None, 0);
+    wait_for(s, |u| {
+        if u.kind == lt_alert_kind_LT_ALERT_LISTEN_SUCCEEDED {
+            let endpoint = unsafe { u.payload.listen_succeeded.endpoint };
+            let text = sized_c_str(endpoint.ptr, endpoint.len);
+            let p = text.rsplit_once(':').and_then(|(_, p)| p.parse().ok());
+            port = port.or(p.filter(|p| *p != 0u16));
+        }
+        if u.kind == lt_alert_kind_LT_ALERT_TORRENT_CHECKED {
+            checked += 1;
+        }
+        (port.is_some() && checked == names.len()).then_some(())
+    })
+    .expect("the seeder listens and has checked its payloads");
+    (s, port.unwrap())
+}
+
+/// Dial the seeder from `h` until `done`, for up to 20 seconds. Whether it
+/// came to hold.
+fn pump(s: *mut lt_session, h: lt_handle, port: u16, done: impl Fn() -> bool) -> bool {
+    let ip = CString::new("127.0.0.1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        let rc = unsafe { lt_test_connect_peer(s, h, ip.as_ptr(), port) };
+        assert_eq!(rc, LT_OK as i32);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    done()
+}
+
+/// Beside a willing seeder, with the same flags from the caller, the opted-in
+/// torrent takes the whole payload, and the one without the opt-in takes
+/// nothing and creates no file.
+#[test]
+fn only_the_torrent_that_opted_in_downloads() {
+    let names = ["opted", "library"];
+    let seed_dir = Scratch::new("two-seed");
+    let dir = Scratch::new("two");
+    let (seed, port) = seeder(&names, &seed_dir);
+    let s = make_session();
+    keep_idle_connections(s);
+
+    // No paused bit: it is the only one that would hide a download.
+    let all = !LT_TF_PAUSED;
+    let opted = add(s, &payload_torrent("opted"), &dir, all, true).unwrap();
+    assert_downloads(s, opted);
+    let library = add(s, &payload_torrent("library"), &dir, all, false).unwrap();
+    assert_never_downloads(s, library);
+
+    let before = counters(s, opted);
+    assert_eq!(before.total_wanted, LEN as u64);
+    assert_eq!(before.total_payload_download, 0);
+
+    let finished = pump(s, opted, port, || {
+        counters(s, opted).total_wanted_done == LEN as u64
+    });
+    let c = counters(s, opted);
+    assert!(
+        finished,
+        "the download finished: {} of {LEN}",
+        c.total_wanted_done
+    );
+    assert_eq!(c.total_done, LEN as u64);
+    assert!(c.total_payload_download >= LEN as u64);
+    assert!(c.total_download >= c.total_payload_download);
+    assert_eq!(c.failed_bytes, 0);
+    // libtorrent folds what it received into the lifetime total once a second.
+    let totalled = pump(s, opted, port, || {
+        counters(s, opted).all_time_download >= LEN as u64
+    });
+    assert!(totalled, "{}", counters(s, opted).all_time_download);
+
+    // Connected to the same seeder for five seconds, the other took nothing.
+    let connected = pump(s, library, port, || status_of(s, library).num_seeds >= 1);
+    assert!(connected, "the library torrent reaches the seeder");
+    let until = Instant::now() + Duration::from_secs(5);
+    pump(s, library, port, || Instant::now() > until);
+    assert_eq!(counters(s, library).total_payload_download, 0);
+    assert_eq!(counters(s, library).total_done, 0);
+    assert!(!dir.0.join("library").exists());
+
+    // Written out by the session's shutdown at the latest.
+    unsafe { lt_session_destroy(s) };
+    unsafe { lt_session_destroy(seed) };
+    assert!(std::fs::read(dir.0.join("opted")).unwrap() == payload());
+}
+
+/// The setter stops an opted-in torrent before it took anything, and lets it
+/// download once enabled again.
+#[test]
+fn the_setter_stops_and_restarts_a_download() {
+    let seed_dir = Scratch::new("set-seed");
+    let dir = Scratch::new("set");
+    let (seed, port) = seeder(&["p"], &seed_dir);
+    let s = make_session();
+    keep_idle_connections(s);
+    let h = add(s, &payload_torrent("p"), &dir, LT_TF_PAUSED, true).unwrap();
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 0) }, LT_OK as i32);
+    assert_never_downloads(s, h);
+    assert_eq!(unsafe { lt_torrent_resume(s, h) }, LT_OK as i32);
+    assert!(pump(s, h, port, || status_of(s, h).num_seeds >= 1));
+    let until = Instant::now() + Duration::from_secs(5);
+    pump(s, h, port, || Instant::now() > until);
+    assert_eq!(counters(s, h).total_payload_download, 0);
+
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_OK as i32);
+    assert_downloads(s, h);
+    assert!(pump(s, h, port, || counters(s, h).total_done == LEN as u64));
+    unsafe { lt_session_destroy(s) };
+    unsafe { lt_session_destroy(seed) };
+}
+
+/// A torrent added without the opt-in has no way to it: not by the setter, not
+/// by adding it again with the opt-in.
+#[test]
+fn a_torrent_added_without_the_opt_in_never_gains_it() {
+    let dir = Scratch::new("gain");
+    let s = make_session();
+    let torrent = payload_torrent("p");
+    let resume = resume_for(&v1_hash(&torrent), false);
+    let h = add(s, &torrent, &dir, LT_TF_PAUSED, false).unwrap();
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_ERR);
+    assert!(add(s, &torrent, &dir, LT_TF_PAUSED, true).is_err());
+    assert!(add_resume(s, &resume, &torrent, &dir, LT_TF_PAUSED, true).is_err());
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_ERR);
+    assert_never_downloads(s, h);
+    // Disabling is always allowed, and grants nothing.
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 0) }, LT_OK as i32);
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_ERR);
+    assert_never_downloads(s, h);
+
+    for bad in [0, 999_999] {
+        for enable in [0, 1] {
+            let rc = unsafe { lt_torrent_set_download(s, bad, enable) };
+            assert_eq!(rc, LT_ERR, "handle {bad}, enable {enable}");
+        }
+    }
+    let rc = unsafe { lt_torrent_set_download(ptr::null_mut(), 1, 0) };
+    assert_eq!(rc, LT_ERR);
+    unsafe { lt_session_destroy(s) };
+}
+
+/// `lt_torrent_enforce_no_download` ends the opt-in for good, and so does a
+/// removal: the same torrent added again without it starts without it.
+#[test]
+fn enforcing_the_invariant_or_removing_the_torrent_ends_the_opt_in() {
+    let dir = Scratch::new("end");
+    let s = make_session();
+    let torrent = payload_torrent("p");
+    let h = add(s, &torrent, &dir, LT_TF_PAUSED, true).unwrap();
+    assert_downloads(s, h);
+    let rc = unsafe { lt_torrent_enforce_no_download(s, h) };
+    assert_eq!(rc, LT_OK as i32);
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_ERR);
+    assert_never_downloads(s, h);
+
+    let other = payload_torrent("q");
+    let h = add(s, &other, &dir, LT_TF_PAUSED, true).unwrap();
+    assert_eq!(unsafe { lt_remove_torrent(s, h, 0) }, LT_OK as i32);
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_ERR);
+    let again = add(s, &other, &dir, LT_TF_PAUSED, false).unwrap();
+    assert_eq!(unsafe { lt_torrent_set_download(s, again, 1) }, LT_ERR);
+    assert_never_downloads(s, again);
+    unsafe { lt_session_destroy(s) };
+}
+
+/// libtorrent answers a resume add of a torrent it holds with that torrent. No
+/// add without the opt-in may hand back one that downloads, so it loses it.
+#[test]
+fn a_resume_add_without_the_opt_in_takes_it_from_a_live_torrent() {
+    let dir = Scratch::new("dup");
+    let s = make_session();
+    let torrent = payload_torrent("p");
+    let resume = resume_for(&v1_hash(&torrent), false);
+    let h = add(s, &torrent, &dir, LT_TF_PAUSED, true).unwrap();
+    assert_downloads(s, h);
+    let same = add_resume(s, &resume, &torrent, &dir, LT_TF_PAUSED, false).unwrap();
+    assert_eq!(same, h, "libtorrent hands back the live torrent");
+    assert_never_downloads(s, h);
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_ERR);
+    unsafe { lt_session_destroy(s) };
+}
+
+/// The resume data `h` saves now.
+fn saved(s: *mut lt_session, h: lt_handle) -> Vec<u8> {
+    assert_eq!(unsafe { lt_save_resume_data(s, h, 0) }, LT_OK as i32);
+    wait_for(s, |u| {
+        (u.kind == lt_alert_kind_LT_ALERT_SAVE_RESUME_DATA).then(|| {
+            let r = unsafe { u.payload.save_resume };
+            unsafe { std::slice::from_raw_parts(r.buf, r.len) }.to_vec()
+        })
+    })
+    .expect("a save_resume_data alert")
+}
+
+/// The opt-in is the caller's to give at each add: resume data saying upload
+/// and seed mode does not stop an add that has it, and what an opted-in
+/// torrent saves does not give it to an add that has not.
+#[test]
+fn resume_data_neither_grants_nor_withholds_the_opt_in() {
+    let dir = Scratch::new("resume");
+    let torrent = payload_torrent("p");
+    let mut resume = Vec::new();
+    resume.extend_from_slice(b"d12:auto_managedi1e");
+    resume.extend_from_slice(b"11:file-format22:libtorrent resume file");
+    resume.extend_from_slice(b"12:file-versioni1e");
+    resume.extend_from_slice(b"9:info-hash20:");
+    resume.extend_from_slice(&v1_hash(&torrent));
+    resume.extend_from_slice(b"6:pausedi1e9:save_path4:/tmp9:seed_modei1e");
+    resume.extend_from_slice(b"19:sequential_downloadi1e10:share_modei1e");
+    resume.extend_from_slice(b"15:stop_when_readyi1e13:super_seedingi1e");
+    resume.extend_from_slice(b"11:upload_modei1ee");
+
+    let s = make_session();
+    let set = LT_TF_PAUSED | LT_TF_UPLOAD_MODE | LT_TF_SEED_MODE | FORBIDDEN;
+    let h = add_resume(s, &resume, &torrent, &dir, set, true).unwrap();
+    assert_downloads(s, h);
+    let own = saved(s, h);
+    unsafe { lt_session_destroy(s) };
+
+    let s = make_session();
+    let h = add_resume(s, &own, &torrent, &dir, LT_TF_PAUSED, false).unwrap();
+    assert_never_downloads(s, h);
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_ERR);
+    unsafe { lt_session_destroy(s) };
+}
+
+/// Seed mode's piece list was never hashed. An opted-in add clears seed mode,
+/// so it must not trust that list: it checks the payload, and has only the
+/// half of it that is right.
+#[test]
+fn an_opted_in_add_checks_what_seed_mode_resume_data_claims() {
+    let torrent = payload_torrent("p");
+    for (in_resume, flags_set) in [(1, 0), (0, LT_TF_SEED_MODE)] {
+        let dir = Scratch::new(&format!("claim-{in_resume}"));
+        let mut half = payload();
+        half[LEN / 2..].fill(0);
+        std::fs::write(dir.0.join("p"), &half).unwrap();
+        let mut resume = Vec::new();
+        resume.extend_from_slice(b"d11:file-format22:libtorrent resume file");
+        resume.extend_from_slice(b"12:file-versioni1e9:info-hash20:");
+        resume.extend_from_slice(&v1_hash(&torrent));
+        // Not paused: libtorrent takes an absent key as paused, and a paused
+        // torrent checks nothing.
+        resume.extend_from_slice(format!("6:pausedi0e6:pieces{PIECES}:").as_bytes());
+        resume.extend_from_slice(&[1; PIECES]);
+        resume.extend_from_slice(format!("9:save_path4:/tmp9:seed_modei{in_resume}ee").as_bytes());
+
+        let s = make_session();
+        let h = add_resume(s, &resume, &torrent, &dir, flags_set, true).unwrap();
+        wait_for(s, |u| {
+            (u.kind == lt_alert_kind_LT_ALERT_TORRENT_CHECKED).then_some(())
+        })
+        .expect("the payload is checked");
+        assert_downloads(s, h);
+        assert_eq!(counters(s, h).total_done, LEN as u64 / 2);
+        unsafe { lt_session_destroy(s) };
+    }
+}
+
+/// A magnet takes the opt-in too, and every opted-in add still drops the web
+/// seeds its source names.
+#[test]
+fn opted_in_adds_drop_web_seeds() {
+    const HOST: &str = "dl-seed.invalid";
+    let dir = Scratch::new("web");
+    let s = make_session();
+    let url = format!("http://{HOST}/f");
+    let seeded = |name: &str| {
+        let plain = payload_torrent(name);
+        let mut out = format!("d9:httpseedsl{}:{url}e", url.len()).into_bytes();
+        out.extend_from_slice(&plain[1..plain.len() - 1]);
+        out.extend_from_slice(format!("8:url-listl{}:{url}ee", url.len()).as_bytes());
+        out
+    };
+    let file = add(s, &seeded("a"), &dir, LT_TF_PAUSED, true).unwrap();
+
+    let uri = CString::new(format!(
+        "magnet:?xt=urn:btih:0707070707070707070707070707070707070707&ws={url}"
+    ))
+    .unwrap();
+    let mut ih = [0u8; 20];
+    let mut err = [0 as c_char; 512];
+    let magnet = unsafe {
+        lt_add_torrent_magnet_download(
+            s,
+            uri.as_ptr(),
+            dir.c_path().as_ptr(),
+            LT_TF_PAUSED | LT_TF_UPLOAD_MODE | FORBIDDEN,
+            ih.as_mut_ptr(),
+            err.as_mut_ptr(),
+            512,
+        )
+    };
+    assert_ne!(magnet, 0, "{}", c_buf(&err));
+    assert_eq!(ih, [7u8; 20]);
+
+    let torrent = seeded("b");
+    let resume = resume_for(&v1_hash(&torrent), true);
+    let resumed = add_resume(s, &resume, &torrent, &dir, LT_TF_PAUSED, true).unwrap();
+
+    for h in [file, magnet, resumed] {
+        assert_downloads(s, h);
+        let data = saved(s, h);
+        for host in [HOST, "urlseed.invalid", "httpseed.invalid"] {
+            assert!(!holds(&data, host), "kept a web seed on {host}");
+        }
+    }
+    unsafe { lt_session_destroy(s) };
+}
+
+/// A refused counters read says which way, and leaves `*out` alone.
+#[test]
+fn download_counters_refuse_what_names_no_torrent() {
+    let s = make_session();
+    let mut c: lt_download_counters = unsafe { std::mem::zeroed() };
+    c.total_done = 7;
+    for (session, h, says) in [
+        (s, 0, "unknown torrent handle"),
+        (s, 999_999, "unknown torrent handle"),
+        (ptr::null_mut(), 1, "null arg"),
+    ] {
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe { lt_torrent_download_counters(session, h, &mut c, err.as_mut_ptr(), 512) };
+        assert_eq!(rc, LT_ERR);
+        assert_eq!(c_buf(&err), says);
+        assert_eq!(c.total_done, 7);
+    }
+    let rc = unsafe { lt_torrent_download_counters(s, 1, ptr::null_mut(), ptr::null_mut(), 0) };
+    assert_eq!(rc, LT_ERR);
+    unsafe { lt_session_destroy(s) };
+}
