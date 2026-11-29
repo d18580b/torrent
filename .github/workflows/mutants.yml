@@ -130,8 +130,10 @@ jobs:
           if-no-files-found: ignore
 
   # The step caps are short of the jobs' own limits, so the steps after a run
-  # that ran out of time still upload what it got through. A shard is sized to
-  # about half its cap. Not every shard at once: the account's runners are
+  # that ran out of time still upload what it got through. 40 shards is an
+  # estimate no finished nightly has tested: at 83 s a mutant (torrentd's
+  # average while each still rebuilt the workspace twice), a shard's 197 take
+  # 4.5 h of the 5.3 h cap. Not every shard at once: the account's runners are
   # shared with the pull requests' checks.
   shard:
     name: mutants shard ${{ matrix.shard }}/40 (nightly)
@@ -174,7 +176,7 @@ jobs:
           path: target/mutants.out
           if-no-files-found: ignore
 
-  # Shards sized as above, from ci.yml's times for the suites: every mutant
+  # Shard counts are estimates too, from ci.yml's times for the suites: every mutant
   # no unit test fails on runs its whole suite, about 400 s for the daemon's.
   suite:
     name: mutants ${{ matrix.suite }} ${{ matrix.shard }} (nightly)

@@ -622,8 +622,9 @@ for kind in missed timeout; do
 done
 '''
 
-# mutants-verdict held to what it promises. The nightly suite jobs run it
-# before they rely on it.
+# mutants-verdict held to what it promises, and mutants-suite to asking it
+# only about a run that tests mutants. The nightly suite jobs run it before
+# they rely on it.
 [tasks.mutants-verdict-test]
 description = "Check that mutants-verdict passes a finished run and fails every other"
 run = '''
@@ -646,6 +647,13 @@ done
 rm "$out/missed.txt"
 if mise run -q mutants-verdict 0 "$out" > /dev/null 2>&1; then
   echo "a run that wrote no results passed"; exit 1
+fi
+mise run mutants-suite daemon -- --list > "$out/log" 2>&1 \
+  || { echo "mutants-suite --list failed"; cat "$out/log"; exit 1; }
+grep -q ': replace ' "$out/log" \
+  || { echo "mutants-suite --list listed no mutant"; cat "$out/log"; exit 1; }
+if grep -q '^### missed' "$out/log"; then
+  echo "mutants-suite --list reported an earlier run's survivors"; exit 1
 fi
 '''
 
@@ -750,6 +758,16 @@ run = '''
 set -euf
 export TORRENTD_MUTANTS_UNLIMITED=1
 eval "set -- ${usage_flags:-}"
+# These flags print something and test no mutant: there is no run to judge,
+# and what is in mutants.out is an earlier run's.
+prints_only=
+for a do
+  case "$a" in
+    --list|--list-files|--version) prints_only=1 ;;
+    --completions|--completions=*|--emit-schema|--emit-schema=*) prints_only=1 ;;
+    --Zmutate-file|--Zmutate-file=*) prints_only=1 ;;
+  esac
+done
 case "$usage_suite" in
   lifecycle)
     files=$TORRENTD_MUTANTS_LIFECYCLE
@@ -798,6 +816,9 @@ status=0
 # A suite takes minutes, so a hung mutant is cut off at twice the baseline's
 # time rather than cargo-mutants' default five.
 mise run mutants-run -- --workspace --timeout-multiplier 2 "$@" || status=$?
+if [ -n "$prints_only" ]; then
+  exit "$status"
+fi
 mise run mutants-verdict "$status"
 '''
 
