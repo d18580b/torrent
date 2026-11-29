@@ -541,10 +541,10 @@ printf '%s\n' "$prefix" > "$out/prefix"
 # submodules themselves are left out of the copy.
 #
 # A mutant can allocate, or write, until the machine has nothing left, and
-# takes a CI runner, and every result on it, down with it. The limits, per
-# process, are far above what rustc, the linker or a test needs (10 GiB of
-# address space; a 4 GiB file, which is also what a test's log may grow to),
-# so one that passes them fails as any mutant does.
+# take a CI runner, and every result on it, down with it. So each process is
+# limited to 10 GiB of address space and a 4 GiB file, which the default tests
+# pass under; one that passes a limit fails as any mutant does. The suites
+# set TORRENTD_MUTANTS_UNLIMITED: the daemon's adopts an 8 GiB sparse file.
 #
 # TORRENTD_MUTANTS_IN names a command to run cargo-mutants under (`unshare`,
 # for the netns suite). The status is cargo-mutants' own.
@@ -575,8 +575,10 @@ for marker in libtorrent/CMakeLists.txt libtorrent/include/libtorrent/version.hp
 done
 LIBTORRENT_SYS_PREFIX=$(cat target/mutants-native/prefix)
 export LIBTORRENT_SYS_PREFIX
-ulimit -v $((10 * 1024 * 1024))
-ulimit -f $((4 * 1024 * 1024))
+if [ -z "${TORRENTD_MUTANTS_UNLIMITED:-}" ]; then
+  ulimit -v $((10 * 1024 * 1024))
+  ulimit -f $((4 * 1024 * 1024))
+fi
 status=0
 # Unquoted: a command and its arguments.
 ${TORRENTD_MUTANTS_IN:-} cargo mutants --dir "$tree" --in-place --output "$out" "$@" || status=$?
@@ -746,6 +748,7 @@ arg "[flags]" var=#true required=#false help="Further cargo-mutants flags, after
 '''
 run = '''
 set -euf
+export TORRENTD_MUTANTS_UNLIMITED=1
 eval "set -- ${usage_flags:-}"
 case "$usage_suite" in
   lifecycle)
