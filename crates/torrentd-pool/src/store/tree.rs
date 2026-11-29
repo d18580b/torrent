@@ -16,7 +16,44 @@ use crate::model::AdoptionState;
 use crate::model::DirRollup;
 use crate::model::PoolError;
 
+/// SQL that is true where the `file` row `f` is the part file of a torrent in
+/// the library, under any root and in any directory.
+///
+/// The name carries the info-hash ([`PoolStore::part_file_names`]), so it
+/// alone says whose file this is, wherever a move or a lost save path left
+/// it. The leading tests spare every other row the lookups.
+macro_rules! owned_part_file {
+    () => {
+        "(substr(f.rel_path, -6) = '.parts'
+          AND substr('/' || f.rel_path, -48, 2) = '/.'
+          AND (EXISTS (SELECT 1 FROM torrent t
+                       WHERE t.infohash = substr(f.rel_path, -46, 40))
+               OR EXISTS (SELECT 1 FROM torrent t
+                          WHERE substr(t.infohash_v2, 1, 40) = substr(f.rel_path, -46, 40))))"
+    };
+}
+
 impl PoolStore {
+    /// The names the part file libtorrent keeps in `infohash`'s save path can
+    /// have: the file holding the pieces that overlap files not downloaded.
+    ///
+    /// libtorrent names it `.<info-hash>.parts` after
+    /// `info_hash_t::get_best()`, the truncated v2 hash where there is one.
+    /// The torrent's key prefers v1, and names it for a hybrid added before
+    /// its v2 hash was known, so a hybrid has two possible names. Empty for
+    /// a torrent not in the library.
+    pub fn part_file_names(&self, infohash: &str) -> Result<Vec<String>, PoolError> {
+        let Some(t) = self.torrent(infohash)? else {
+            return Ok(Vec::new());
+        };
+        let v2 = t.infohash_v2.as_deref().and_then(|h| h.get(..40));
+        let alias = v2.filter(|h| *h != t.infohash);
+        Ok(std::iter::once(t.infohash.as_str())
+            .chain(alias)
+            .map(|h| format!(".{h}.parts"))
+            .collect())
+    }
+
     /// Byte accounting for everything under `prefix` in `root_id`.
     ///
     /// Adopted/matched bytes are attributed via `claim`, so a file counts as
@@ -81,7 +118,8 @@ impl PoolStore {
     /// rebuilds its root, and a match rebuilds every root.
     ///
     /// An empty file at a declared empty path of a torrent placed in the
-    /// root is not counted as an orphan, as in [`PoolStore::orphan_files`].
+    /// root, and a library torrent's part file, are not counted as orphans,
+    /// as in [`PoolStore::orphan_files`].
     #[tracing::instrument(name = "pool_store.rebuild_rollups", level = "debug", skip_all, fields(root_id = root_id), err(level = "debug"))]
     pub fn rebuild_rollups(&mut self, root_id: i64) -> Result<(), PoolError> {
         #[derive(Default)]
@@ -100,18 +138,19 @@ impl PoolStore {
             let declared = st.declared_empty_paths(root_id)?;
             let mut dirs: HashMap<String, Agg> = HashMap::new();
             {
-                let mut q = st.conn.prepare(
+                let mut q = st.conn.prepare(concat!(
                     "SELECT f.rel_path, f.size, EXISTS(
                          SELECT 1 FROM claim c
-                         WHERE c.root_id = f.root_id AND c.rel_path = f.rel_path)
-                     FROM file f WHERE f.root_id = ?1",
-                )?;
+                         WHERE c.root_id = f.root_id AND c.rel_path = f.rel_path) OR ",
+                    owned_part_file!(),
+                    " FROM file f WHERE f.root_id = ?1",
+                ))?;
                 let mut rows = q.query(params![root_id])?;
                 while let Some(r) = rows.next()? {
                     let rel: String = r.get(0)?;
                     let size = r.get::<_, i64>(1)? as u64;
-                    let claimed: bool = r.get(2)?;
-                    let orphan = !claimed && (size > 0 || !declared.contains(&rel));
+                    let owned: bool = r.get(2)?;
+                    let orphan = !owned && (size > 0 || !declared.contains(&rel));
                     for dir in ancestors(&rel) {
                         // Only directories new to this walk allocate a key.
                         if !dirs.contains_key(dir) {
@@ -211,7 +250,9 @@ impl PoolStore {
     /// An empty file at the path of a declared empty file of a torrent placed
     /// in this root is that torrent's, and is not listed: the matcher claims
     /// no file without bytes, so it has no claim row (see
-    /// [`PoolStore::declared_empty_paths`]).
+    /// [`PoolStore::declared_empty_paths`]). Nor is the part file of any
+    /// torrent in the library listed ([`PoolStore::part_file_names`]): no
+    /// file list names it, so no torrent claims it.
     #[tracing::instrument(name = "pool_store.orphan_files", level = "debug", skip_all, fields(root_id = root_id), err(level = "debug"))]
     pub fn orphan_files(&self, root_id: i64, prefix: &str) -> Result<Vec<String>, PoolError> {
         Ok(self
@@ -238,15 +279,17 @@ impl PoolStore {
             format!("{}/", prefix.trim_end_matches('/'))
         };
         let upper = prefix_upper_bound(&like);
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare(concat!(
             "SELECT f.rel_path, f.size, f.dev, f.ino FROM file f
              WHERE f.root_id = ?1 AND f.rel_path >= ?2 AND f.rel_path < ?3
                AND NOT EXISTS (
                  SELECT 1 FROM claim c
                  WHERE c.root_id = f.root_id AND c.rel_path = f.rel_path
                )
-             ORDER BY f.rel_path",
-        )?;
+               AND NOT ",
+            owned_part_file!(),
+            " ORDER BY f.rel_path",
+        ))?;
         let rows = st.query_map(params![root_id, like, upper], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -399,7 +442,8 @@ impl PoolStore {
     /// The single-file form of [`PoolStore::orphan_files`], for the last-moment
     /// re-check before an irreversible delete. Listing every orphan in the root
     /// and scanning it would be O(pool) per file. An empty file that is a
-    /// placed torrent's declared empty file is not an orphan, as there.
+    /// placed torrent's declared empty file is not an orphan, as there, and
+    /// neither is a library torrent's part file.
     #[tracing::instrument(name = "pool_store.is_orphan", level = "debug", skip_all, fields(root_id = root_id), err(level = "debug"))]
     pub fn is_orphan(&self, root_id: i64, rel_path: &str) -> Result<bool, PoolError> {
         let claimed: i64 = self.conn.query_row(
@@ -414,18 +458,22 @@ impl PoolStore {
         }
         // A path the index has never seen is not an orphan either — it is
         // outside the pool's knowledge, and deleting it was never sanctioned.
-        let size: Option<i64> = self
+        let row: Option<(i64, bool)> = self
             .conn
             .query_row(
-                "SELECT size FROM file WHERE root_id = ?1 AND rel_path = ?2",
+                concat!(
+                    "SELECT f.size, ",
+                    owned_part_file!(),
+                    " FROM file f WHERE f.root_id = ?1 AND f.rel_path = ?2",
+                ),
                 params![root_id, rel_path],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        match size {
-            None => Ok(false),
-            Some(0) => Ok(!self.is_declared_empty(root_id, rel_path)?),
-            Some(_) => Ok(true),
+        match row {
+            None | Some((_, true)) => Ok(false),
+            Some((0, false)) => Ok(!self.is_declared_empty(root_id, rel_path)?),
+            Some((_, false)) => Ok(true),
         }
     }
 
@@ -549,7 +597,7 @@ impl PoolStore {
     ///
     /// With `orphans_only`, only children holding bytes no torrent claims: a
     /// directory whose materialised orphan bytes are non-zero, or an
-    /// unclaimed file that is not empty.
+    /// unclaimed file that is neither empty nor a library torrent's part file.
     #[tracing::instrument(name = "pool_store.children_page", level = "debug", skip_all, fields(root_id = root_id), err(level = "debug"))]
     pub fn children_page(
         &self,
@@ -586,14 +634,16 @@ impl PoolStore {
         }
         let room = limit.saturating_sub(out.len() as i64);
         if room > 0 {
-            let mut st = self.conn.prepare_cached(
+            let mut st = self.conn.prepare_cached(concat!(
                 "SELECT f.rel_path FROM file f
                  WHERE f.root_id = ?1 AND f.parent = ?2 AND f.rel_path > ?3
                    AND (?4 = 0 OR f.size > 0 AND NOT EXISTS (
                      SELECT 1 FROM claim c
-                     WHERE c.root_id = f.root_id AND c.rel_path = f.rel_path))
-                 ORDER BY f.rel_path LIMIT ?5",
-            )?;
+                     WHERE c.root_id = f.root_id AND c.rel_path = f.rel_path)
+                   AND NOT ",
+                owned_part_file!(),
+                ") ORDER BY f.rel_path LIMIT ?5",
+            ))?;
             let rows = st.query_map(
                 params![root_id, parent, file_after, orphans_only, room],
                 |r| r.get::<_, String>(0),
