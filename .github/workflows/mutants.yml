@@ -190,14 +190,18 @@ jobs:
           - { suite: lifecycle, shard: 1/4 }
           - { suite: lifecycle, shard: 2/4 }
           - { suite: lifecycle, shard: 3/4 }
-          - { suite: daemon, shard: 0/8 }
-          - { suite: daemon, shard: 1/8 }
-          - { suite: daemon, shard: 2/8 }
-          - { suite: daemon, shard: 3/8 }
-          - { suite: daemon, shard: 4/8 }
-          - { suite: daemon, shard: 5/8 }
-          - { suite: daemon, shard: 6/8 }
-          - { suite: daemon, shard: 7/8 }
+          - { suite: daemon, shard: 0/12 }
+          - { suite: daemon, shard: 1/12 }
+          - { suite: daemon, shard: 2/12 }
+          - { suite: daemon, shard: 3/12 }
+          - { suite: daemon, shard: 4/12 }
+          - { suite: daemon, shard: 5/12 }
+          - { suite: daemon, shard: 6/12 }
+          - { suite: daemon, shard: 7/12 }
+          - { suite: daemon, shard: 8/12 }
+          - { suite: daemon, shard: 9/12 }
+          - { suite: daemon, shard: 10/12 }
+          - { suite: daemon, shard: 11/12 }
           - { suite: torrentctl, shard: 0/3 }
           - { suite: torrentctl, shard: 1/3 }
           - { suite: torrentctl, shard: 2/3 }

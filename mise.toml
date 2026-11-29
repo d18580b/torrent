@@ -487,10 +487,9 @@ run = "cargo build --release -p torrentd && cargo run --release -p torrentd-benc
 # reports each one no test failed on (`missed`). Settings every run shares are
 # in .cargo/mutants.toml; results land in target/mutants.out.
 #
-# Every mutant is built in a copy of the tree outside this checkout, and in
-# that copy libtorrent-sys's build script cannot name the vendored libtorrent:
-# the copy has no `.git`, so it falls back to hashing marker files that are
-# absent, misses the cached prefix, and tries to build libtorrent from sources
+# Every mutant is built in a copy of the tree, under target/, and that copy
+# has no vendor submodules: libtorrent-sys's build script would miss the
+# cached prefix there, and try to build libtorrent from sources
 # that are not there. Every task below therefore hands the copy
 # LIBTORRENT_SYS_PREFIX (CONTRIBUTING.md, Build), which skips that lookup and
 # links the prefix this checkout already uses.
@@ -561,7 +560,8 @@ run = '''
 set -euo pipefail
 eval "set -- ${usage_flags:-}"
 out="$PWD/target"
-tree=$(mktemp -d "${TMPDIR:-/tmp}/torrentd-mutants.XXXXXX")
+mkdir -p "$out"
+tree=$(mktemp -d "$out/mutants-tree.XXXXXX")
 trap 'rm -rf "$tree"' EXIT
 git ls-files -z --cached --others --exclude-standard -- ':!vendor' \
   | while IFS= read -r -d '' f; do
