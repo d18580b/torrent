@@ -7317,7 +7317,7 @@
           "pool"
         ],
         "summary": "List a directory's unclaimed payload.",
-        "description": "As the tree listing, keeping only the children holding bytes no torrent in\nthe library claims — the candidates a `delete_orphans` plan would act on.\n`states` is always empty here.",
+        "description": "As the tree listing, keeping only the children holding bytes no torrent in\nthe library claims — the candidates a `delete_orphans` plan would act on.\nThe `.<info-hash>.parts` file of a torrent in the library is never one.\n`states` is always empty here.",
         "operationId": "list_pool_orphans",
         "parameters": [
           {

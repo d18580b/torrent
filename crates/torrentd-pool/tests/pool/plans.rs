@@ -1249,3 +1249,120 @@ fn an_orphan_gone_since_the_scan_is_a_twin_only_by_a_claimed_indexed_identity() 
     let aliased = delete("links").unwrap_err();
     assert!(aliased.contains("1 are the same file"), "{aliased}");
 }
+
+/// A hybrid torrent's key and the v2 hash beside it, as the library records
+/// them.
+fn add_hybrid(store: &mut PoolStore, v1: &str, v2: &str, files: &[(&str, u64)]) {
+    add_torrent(store, v1, "T", None, files);
+    let mut t = store.torrent(v1).unwrap().unwrap();
+    t.infohash_v2 = Some(v2.to_owned());
+    store.upsert_torrent(&t, 0).unwrap();
+}
+
+/// A torrent's part file beside its payload moves with it, under either
+/// name, but not another torrent's, nor one below the save path, where
+/// libtorrent never looks for it.
+#[test]
+fn a_relocate_takes_the_torrents_own_part_file_and_no_other() {
+    let (v1, v2) = ("ab".repeat(20), "cd".repeat(32));
+    let other = format!("seed/.{}.parts", "ef".repeat(20));
+    let cases = [
+        (format!("seed/.{v1}.parts"), true),
+        (format!("seed/.{}.parts", &v2[..40]), true),
+        (other, false),
+        (format!("seed/T/.{v1}.parts"), false),
+    ];
+    for (rel, moves) in cases {
+        for indexed in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            write_file(root, "seed/T/a.bin", 128);
+            if indexed {
+                write_file(root, &rel, 10);
+            }
+            let mut store = PoolStore::open_in_memory().unwrap();
+            let root_id = store.upsert_root(root).unwrap();
+            torrentd_pool::scan_root(&mut store, root).unwrap();
+            add_hybrid(&mut store, &v1, &v2, &[("T/a.bin", 128)]);
+            torrentd_pool::match_all(&mut store).unwrap();
+            // Seen by the walk of the disk alone.
+            write_file(root, &rel, 10);
+            let spec = PlanSpec::Relocate {
+                infohash: v1.clone(),
+                dest_root_id: root_id,
+                dest_rel: "new".into(),
+            };
+            let plan = build_plan(&store, &spec, root_id, root);
+            assert_eq!(plan.is_ok(), moves, "{rel} indexed={indexed}: {plan:?}");
+
+            // One already at the destination is never moved onto.
+            if moves {
+                let name = rel.strip_prefix("seed/").unwrap();
+                write_file(root, &format!("new/{name}"), 3);
+                let why = build_plan(&store, &spec, root_id, root).unwrap_err();
+                assert_eq!(why, format!("destination already contains {name}"));
+            }
+        }
+    }
+}
+
+/// The pieces of a torrent's unwanted files live in libtorrent's part file,
+/// which no file list names. Under any directory, a library torrent's is
+/// never an orphan; one named after no library torrent is.
+#[test]
+fn a_library_torrents_part_file_is_never_an_orphan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (v1, v2) = ("ab".repeat(20), "cd".repeat(32));
+    let missing = "12".repeat(20);
+    let owned = [
+        format!(".{v1}.parts"),
+        format!("old/.{}.parts", &v2[..40]),
+        format!("old/.{missing}.parts"),
+    ];
+    let strangers = [
+        format!("old/.{}.parts", "ef".repeat(20)),
+        format!("old/.{v1}.parts.bak"),
+        format!("old/x.{v1}.parts"),
+    ];
+    write_file(root, "T/a.bin", 128);
+    for rel in owned.iter().chain(&strangers) {
+        write_file(root, rel, 10);
+    }
+
+    let mut store = PoolStore::open_in_memory().unwrap();
+    let root_id = store.upsert_root(root).unwrap();
+    torrentd_pool::scan_root(&mut store, root).unwrap();
+    add_hybrid(&mut store, &v1, &v2, &[("T/a.bin", 128)]);
+    add_torrent(&mut store, &missing, "M", None, &[("M/m.bin", 999)]);
+    torrentd_pool::match_all(&mut store).unwrap();
+    assert_eq!(state_of(&store, &missing), AdoptionState::Missing);
+
+    let mut want: Vec<String> = strangers.to_vec();
+    want.sort();
+    assert_eq!(store.orphan_files(root_id, "").unwrap(), want);
+    for rel in &owned {
+        assert!(!store.is_orphan(root_id, rel).unwrap(), "{rel}");
+    }
+    for rel in &strangers {
+        assert!(store.is_orphan(root_id, rel).unwrap(), "{rel}");
+    }
+    let rollup = store.rollup(root_id, "").unwrap();
+    assert_eq!((rollup.files_orphan, rollup.bytes_orphan), (3, 30));
+    let listed: Vec<String> = store
+        .children_page(root_id, "old", None, 10, true)
+        .unwrap()
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .collect();
+    assert_eq!(listed, want);
+
+    let spec = PlanSpec::DeleteOrphans {
+        root_id,
+        prefix: String::new(),
+    };
+    let steps = build_plan(&store, &spec, root_id, root).unwrap();
+    let srcs: Vec<PathBuf> = steps.into_iter().map(|s| s.src.into()).collect();
+    let want: Vec<PathBuf> = want.iter().map(|rel| root.join(rel)).collect();
+    assert_eq!(srcs, want);
+}

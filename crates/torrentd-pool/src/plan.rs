@@ -338,8 +338,8 @@ fn build_relocate(
     }))
 }
 
-/// The first of `infohash`'s files that already has an entry under
-/// `dest_dir`, as its torrent-relative path.
+/// The first of `infohash`'s files, its part file included, that already has
+/// an entry under `dest_dir`, as its torrent-relative path.
 ///
 /// A relocate refuses on one rather than merging: an existing destination
 /// file is either a different copy of this payload or someone else's data,
@@ -357,13 +357,12 @@ pub fn existing_destination_file(
     infohash: &str,
     dest_dir: &Path,
 ) -> Result<Option<String>, PoolError> {
-    for f in store.torrent_files(infohash)? {
-        if !f.is_on_disk() {
-            continue;
-        }
-        match dest_dir.join(&f.rel_path).symlink_metadata() {
+    let files = store.torrent_files(infohash)?.into_iter();
+    let payload = files.filter(|f| f.is_on_disk()).map(|f| f.rel_path);
+    for rel in payload.chain(store.part_file_names(infohash)?) {
+        match dest_dir.join(&rel).symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Ok(Some(f.rel_path)),
+            _ => return Ok(Some(rel)),
         }
     }
     Ok(None)
@@ -675,12 +674,13 @@ pub fn has_unplaced_files(store: &PoolStore, infohash: &str) -> Result<bool, Poo
 
 /// Collect [`Unresolved`] for `root_id`.
 ///
-/// `partial`, `missing` and `overlap` torrents can have unplaced files, and
-/// so can an `adopted` one a session holds while its payload is partial or
-/// gone, which [`has_unplaced_files`] tells apart. `matched` and `shared` are
-/// complete by definition, `drifted` is complete as of the last rescan, and
-/// so is every other `adopted` one. Those complete ones are where a second
-/// complete copy can be, and every copy of each such torrent is collected.
+/// `partial`, `missing` and `overlap` torrents can have unplaced files. No
+/// other state proves there are none, so [`has_unplaced_files`] tells them
+/// apart: a session holds an `adopted` torrent through a rescan that finds
+/// its payload partial or gone, and that one can become `drifted` in a drift
+/// check, or `matched` when it is released, with files still unplaced. The
+/// complete ones are where a second complete copy can be, and every copy of
+/// each such torrent is collected.
 fn unresolved_payload(
     store: &PoolStore,
     root_id: i64,
@@ -694,8 +694,12 @@ fn unresolved_payload(
             | Some(AdoptionState::Partial)
             | Some(AdoptionState::Missing)
             | Some(AdoptionState::Overlap) => true,
-            Some(AdoptionState::Adopted) => has_unplaced_files(store, &t.infohash)?,
-            _ => false,
+            Some(
+                AdoptionState::Adopted
+                | AdoptionState::Matched
+                | AdoptionState::Shared
+                | AdoptionState::Drifted,
+            ) => has_unplaced_files(store, &t.infohash)?,
         };
         if !incomplete {
             // Complete: nothing unplaced, but possibly more than one copy.
@@ -781,6 +785,9 @@ pub struct Listed {
     /// matcher claims no file without bytes, so these are the torrent's own
     /// as long as they are still empty.
     pub empty: HashSet<String>,
+    /// The paths directly under its base at which libtorrent keeps the
+    /// torrent's part file ([`PoolStore::part_file_names`]).
+    pub parts: HashSet<String>,
 }
 
 /// What `infohash` occupies under root `root_id`, whose payload is based at
@@ -803,7 +810,16 @@ pub fn listed_under(
         .filter(|f| f.size == 0 && !f.pad_file)
         .map(|f| join_rel(base, &f.rel_path))
         .collect();
-    Ok(Listed { claimed, empty })
+    let parts = store
+        .part_file_names(infohash)?
+        .into_iter()
+        .map(|name| join_rel(base, &name))
+        .collect();
+    Ok(Listed {
+        claimed,
+        empty,
+        parts,
+    })
 }
 
 /// The first entry under `dir` (whose root-relative path is `base`) that a
@@ -813,8 +829,8 @@ pub fn listed_under(
 /// A relocate renames the whole directory, and the index lists only what the
 /// last scan saw. So the directory is walked with `symlink_metadata` and
 /// every entry has to be accounted for: a regular file in `listed.claimed`,
-/// an empty regular file in `listed.empty`, or a directory whose own entries
-/// are. A symlink, a name that is not UTF-8, a FIFO, socket or device, a file
+/// an empty regular file in `listed.empty`, one in `listed.parts`, or a
+/// directory whose own entries are. A symlink, a name that is not UTF-8, a FIFO, socket or device, a file
 /// the scan never saw or this torrent does not claim, and a directory that
 /// cannot be listed all refuse, since none of them can be shown to belong to
 /// the payload being moved.
@@ -859,6 +875,7 @@ pub fn unlisted_entry(dir: &Path, base: &str, listed: &Listed) -> Option<String>
             } else if !kind.is_file() {
                 return Some(format!("{child_rel}, which is not a regular file"));
             } else if !listed.claimed.contains(&child_rel)
+                && !listed.parts.contains(&child_rel)
                 && !(md.len() == 0 && listed.empty.contains(&child_rel))
             {
                 return Some(format!(
