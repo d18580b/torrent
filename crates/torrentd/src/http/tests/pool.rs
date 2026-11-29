@@ -2561,11 +2561,11 @@ async fn internal_failures(cov: &Arc<Coverage>) {
         };
         st.replace_root_files(root_id, &[huge("big/x", 1), huge("big/y", 2)], 0)
             .unwrap();
-        // A library row that is not an infohash, matched under `big/` with a
-        // file that is not on disk, so a drift check reports it.
+        // A library row that is not an infohash, matched and claimed under
+        // `big/` with a file not on disk, so a drift check reports it.
         st.upsert_torrent(&torrent(dir.path(), BAD, 1, 1), 0)
-            .unwrap();
-        st.replace_torrent_files(BAD, &[file_row(BAD, 0, "x", 1)])
+            .and_then(|_| st.replace_torrent_files(BAD, &[file_row(BAD, 0, "x", 1)]))
+            .and_then(|_| st.replace_claims(BAD, &[(root_id, "big/x".to_owned())]))
             .unwrap();
         st.set_adoption(
             BAD,
