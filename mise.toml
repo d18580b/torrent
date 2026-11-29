@@ -22,7 +22,7 @@
 #   mise run drill-route-fence <iface> [profile_id]
 #   mise run bench -- <subcommand>
 #   mise run mutants <crate> [--file <glob>]... [-- <cargo-mutants flags>]
-#   mise run mutants-diff [base]|mutants-shard <k/n>|mutants-netns
+#   mise run mutants-diff [base]|mutants-shard <k/n>|mutants-suite <suite>
 
 # The oldest mise these tasks are run on: the version CI pins in
 # .github/actions/setup-rust. An older mise refuses this file rather than
@@ -86,12 +86,24 @@ RUSTFMT_TOOLCHAIN = "nightly"
 # shell exports: one value means one build cache shared by every task, and a
 # developer's own codegen flags belong in a cargo config, not in RUSTFLAGS.
 RUSTFLAGS = "-D warnings"
-# The files whose decisive tests need a real kernel network stack (the
-# `#[ignore]`d nft and live-link tests test-netns runs). mutants-netns mutates
-# exactly these, inside a network namespace with the ignored tests included;
-# mutants-shard leaves them out, so no mutant is reported by two runs that
-# consulted different tests.
+# The files whose decisive tests `cargo test` ignores, by the suite that has
+# them. mutants-suite mutates exactly these, each with that suite's ignored
+# tests included; mutants-shard and mutants-diff leave them out, so no mutant
+# is reported by two runs that consulted different tests. A file belongs here
+# only where the ignored suite is what constrains it: a file the default tests
+# cover is mutated faster, and as well, by the shards.
+#
+# - lifecycle: the libtorrent wrapper and the engine over it, which only real
+#   sessions reach.
+# - daemon: boot, shutdown and the signal loop, which only a spawned daemon runs.
+# - torrentctl: the generated client, against a real daemon.
+# - netns: the kill switch and WireGuard, against a real kernel.
+# - tunnel: routes and preflight, whose callers run over a real tunnel.
+TORRENTD_MUTANTS_LIFECYCLE = "crates/libtorrent-safe/src/*.rs crates/torrentd-engine/src/real.rs"
+TORRENTD_MUTANTS_DAEMON = "crates/torrentd/src/main.rs crates/torrentd/src/signals.rs crates/torrentd/src/startup/mod.rs"
+TORRENTD_MUTANTS_TORRENTCTL = "crates/torrentctl/src/api.rs crates/torrentctl/src/main.rs"
 TORRENTD_MUTANTS_NETNS = "crates/torrentd/src/vpn/killswitch.rs crates/torrentd/src/vpn/wireguard.rs"
+TORRENTD_MUTANTS_TUNNEL = "crates/torrentd/src/vpn/preflight.rs crates/torrentd/src/vpn/route.rs"
 
 [tasks.fmt]
 description = "Check formatting (nightly rustfmt)"
@@ -413,6 +425,7 @@ run = [
   "mise run lint-workflows",
   "mise run size-check",
   "mise run release-features",
+  "mise run mutants-verdict-test",
   "mise run deny",
   "mise run helm-lint",
   "mise run helm-test",
@@ -471,16 +484,15 @@ description = "Layer 4: alert throughput, memory per torrent, startup time, and 
 run = "cargo build --release -p torrentd && cargo run --release -p torrentd-bench --"
 
 # Mutation testing: cargo-mutants changes the code one mutant at a time and
-# reports each one no test failed on (`missed`). It builds every mutant in a
-# copy of the tree outside this checkout, and in that copy libtorrent-sys's
-# build script cannot name the vendored libtorrent: the copy has no `.git`, so
-# it falls back to hashing marker files that are absent whenever the vendor
-# submodules are (CI on a native-cache hit), misses the cached prefix, and
-# tries to build libtorrent from sources that are not there. Every task below
-# therefore hands the copy LIBTORRENT_SYS_PREFIX (CONTRIBUTING.md, Build),
-# which skips that lookup and links the prefix this checkout already uses.
-# Settings every run shares are in .cargo/mutants.toml; results land in
-# target/mutants.out.
+# reports each one no test failed on (`missed`). Settings every run shares are
+# in .cargo/mutants.toml; results land in target/mutants.out.
+#
+# Every mutant is built in a copy of the tree, under target/, and that copy
+# has no vendor submodules: libtorrent-sys's build script would miss the
+# cached prefix there, and try to build libtorrent from sources
+# that are not there. Every task below therefore hands the copy
+# LIBTORRENT_SYS_PREFIX (CONTRIBUTING.md, Build), which skips that lookup and
+# links the prefix this checkout already uses.
 #
 # The prefix variable wants libtorrent and Boost under one directory, and the
 # cache keeps them side by side (`lt-<key>/libtorrent`, `lt-<key>/boost`), so
@@ -517,6 +529,134 @@ ln -s "$libdir" "$prefix/$(basename "$libdir")"
 printf '%s\n' "$prefix" > "$out/prefix"
 '''
 
+# The one place cargo-mutants is run, with the arguments it is given. It makes
+# the copy of the tree itself rather than leaving that to cargo-mutants, and
+# has cargo-mutants work in place there, for one reason: the copy needs the
+# four vendor files libtorrent-sys's build script names in rerun-if-changed.
+# Cargo counts a named file that is missing as changed, so without them (CI,
+# where a native-cache hit leaves the submodules unfetched) every cargo
+# command recompiled libtorrent-sys and everything above it. cargo-mutants
+# runs two per mutant, so each one paid for the whole workspace twice, and no
+# nightly shard finished. Nothing reads the files: the prefix is given. The
+# submodules themselves are left out of the copy.
+#
+# A mutant can allocate, or write, until the machine has nothing left, and
+# take a CI runner, and every result on it, down with it. So each process is
+# limited to 10 GiB of address space and a 4 GiB file, which the default tests
+# pass under; one that passes a limit fails as any mutant does. The suites
+# set TORRENTD_MUTANTS_UNLIMITED: the daemon's adopts an 8 GiB sparse file.
+#
+# TORRENTD_MUTANTS_IN names a command to run cargo-mutants under (`unshare`,
+# for the netns suite). The status is cargo-mutants' own.
+[tasks.mutants-run]
+description = "Run cargo-mutants over a copy of this tree, handing it the cached libtorrent prefix"
+hide = true
+depends = ["mutants-native"]
+usage = '''
+arg "[flags]" var=#true required=#false help="cargo-mutants flags, after --"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+eval "set -- ${usage_flags:-}"
+out="$PWD/target"
+mkdir -p "$out"
+tree=$(mktemp -d "$out/mutants-tree.XXXXXX")
+trap 'rm -rf "$tree"' EXIT
+git ls-files -z --cached --others --exclude-standard -- ':!vendor' \
+  | while IFS= read -r -d '' f; do
+      if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi
+    done \
+  | tar --null --files-from=- --create | tar --extract --directory "$tree"
+for marker in libtorrent/CMakeLists.txt libtorrent/include/libtorrent/version.hpp \
+  boost/CMakeLists.txt boost/libs/config/include/boost/version.hpp; do
+  mkdir -p "$tree/vendor/$(dirname "$marker")"
+  : > "$tree/vendor/$marker"
+done
+LIBTORRENT_SYS_PREFIX=$(cat target/mutants-native/prefix)
+export LIBTORRENT_SYS_PREFIX
+if [ -z "${TORRENTD_MUTANTS_UNLIMITED:-}" ]; then
+  ulimit -v $((10 * 1024 * 1024))
+  ulimit -f $((4 * 1024 * 1024))
+fi
+status=0
+# Unquoted: a command and its arguments.
+${TORRENTD_MUTANTS_IN:-} cargo mutants --dir "$tree" --in-place --output "$out" "$@" || status=$?
+exit "$status"
+'''
+
+# What a nightly run's cargo-mutants status means for its job. A run that
+# finished passes whatever it found, for a missed mutant is a report and not a
+# failure: 0 (all caught), 2 (some missed) and 3 (some timed out). Any other
+# status is a run that tested nothing or stopped part-way (1 usage, 4 the
+# unmutated tree fails its tests, 70 an internal error, 128+n a signal), and
+# fails. The survivors are listed here and, in CI, in the job's summary.
+[tasks.mutants-verdict]
+description = "Fail unless a cargo-mutants exit status is that of a finished run; list what survived"
+hide = true
+usage = '''
+arg "<status>" help="cargo-mutants' exit status"
+arg "[out]" default="target/mutants.out" help="The results directory"
+'''
+run = '''
+set -eu
+case "$usage_status" in
+  0|2|3) ;;
+  *)
+    echo "::error::cargo-mutants did not finish (status $usage_status): its results are incomplete"
+    exit 1
+    ;;
+esac
+for kind in missed timeout; do
+  f="$usage_out/$kind.txt"
+  # A run writes both, empty when there is nothing to list.
+  if [ ! -f "$f" ]; then
+    echo "::error::cargo-mutants reported status $usage_status and wrote no $f"
+    exit 1
+  fi
+  {
+    printf '### %s: %s\n\n' "$kind" "$(wc -l < "$f" | tr -d ' ')"
+    sed 's/^/    /' "$f"
+    echo
+  } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+done
+'''
+
+# mutants-verdict held to what it promises, and mutants-suite to asking it
+# only about a run that tests mutants. The nightly suite jobs run it before
+# they rely on it.
+[tasks.mutants-verdict-test]
+description = "Check that mutants-verdict passes a finished run and fails every other"
+run = '''
+set -eu
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+: > "$out/missed.txt"
+echo 'a.rs:1:1: replace f with ()' > "$out/timeout.txt"
+export GITHUB_STEP_SUMMARY="$out/summary"
+for status in 0 2 3; do
+  mise run -q mutants-verdict "$status" "$out" > "$out/log" 2>&1 \
+    || { echo "status $status is a finished run, and failed"; cat "$out/log"; exit 1; }
+done
+grep -q 'replace f with' "$out/summary" || { echo "the survivors are not in the summary"; exit 1; }
+for status in 1 4 5 70 124 130 137 143; do
+  if mise run -q mutants-verdict "$status" "$out" > /dev/null 2>&1; then
+    echo "status $status is an unfinished run, and passed"; exit 1
+  fi
+done
+rm "$out/missed.txt"
+if mise run -q mutants-verdict 0 "$out" > /dev/null 2>&1; then
+  echo "a run that wrote no results passed"; exit 1
+fi
+mise run mutants-suite daemon -- --list > "$out/log" 2>&1 \
+  || { echo "mutants-suite --list failed"; cat "$out/log"; exit 1; }
+grep -q ': replace ' "$out/log" \
+  || { echo "mutants-suite --list listed no mutant"; cat "$out/log"; exit 1; }
+if grep -q '^### missed' "$out/log"; then
+  echo "mutants-suite --list reported an earlier run's survivors"; exit 1
+fi
+'''
+
 # One crate, or the files in it that --file names. Flags after `--` go to
 # cargo-mutants, e.g. `-- --list`, `-- --shard 0/8` or `-- --iterate`; mise
 # consumes one `--` itself, so arguments for cargo test or the test binary go
@@ -526,7 +666,6 @@ printf '%s\n' "$prefix" > "$out/prefix"
 #   mise run mutants torrentd-pool -- --list
 [tasks.mutants]
 description = "cargo-mutants over one crate, or the files in it --file names"
-depends = ["mutants-native"]
 usage = '''
 arg "<crate>" help="The workspace package whose code is mutated, e.g. torrentd"
 flag "-f --file <glob>" var=#true help="Mutate only files this glob matches (repeatable); a glob containing a slash matches the whole path"
@@ -543,8 +682,7 @@ for glob do
 done
 shift "$n"
 eval "set -- \"\$@\" ${usage_flags:-}"
-LIBTORRENT_SYS_PREFIX=$(cat target/mutants-native/prefix) \
-  cargo mutants --package "$usage_crate" --output target "$@"
+mise run mutants-run -- --package "$usage_crate" "$@"
 '''
 
 # The mutants in the Rust lines a branch changes, across the workspace: what
@@ -552,7 +690,7 @@ LIBTORRENT_SYS_PREFIX=$(cat target/mutants-native/prefix) \
 # tree, so uncommitted edits count. With no Rust line changed it builds
 # nothing and exits 0.
 [tasks.mutants-diff]
-description = "cargo-mutants over the Rust lines changed since a base ref, less the netns files"
+description = "cargo-mutants over the Rust lines changed since a base ref, less the suites' files"
 usage = '''
 arg "[base]" default="origin/master" help="The ref the change is measured from (its merge base with the working tree)"
 '''
@@ -564,9 +702,10 @@ if [ ! -s target/mutants.diff ]; then
   echo "no Rust line changed since $usage_base; nothing to mutate"
   exit 0
 fi
-mise run mutants-native
+set -f
 set --
-for f in $TORRENTD_MUTANTS_NETNS; do
+for f in $TORRENTD_MUTANTS_LIFECYCLE $TORRENTD_MUTANTS_DAEMON $TORRENTD_MUTANTS_TORRENTCTL \
+  $TORRENTD_MUTANTS_NETNS $TORRENTD_MUTANTS_TUNNEL; do
   set -- "$@" --exclude "$f"
 done
 # The pull-request job gives this 12 minutes, so a mutant that hangs the
@@ -574,48 +713,113 @@ done
 # rather than cargo-mutants' default five times, and the rest still run.
 # --timeout would set one fixed cap instead, but it caps the unmutated
 # baseline's tests too and fails the whole run when they outlast it.
-LIBTORRENT_SYS_PREFIX=$(cat target/mutants-native/prefix) \
-  cargo mutants --workspace --in-diff target/mutants.diff --output target \
+mise run mutants-run -- --workspace --in-diff "$PWD/target/mutants.diff" \
   --timeout-multiplier 2 --minimum-test-timeout 30 "$@"
 '''
 
-# One shard of every mutant in the workspace: the nightly job's unit.
+# One shard of every mutant in the workspace: the nightly job's unit. Dealt out
+# in turn (round-robin), because a run of consecutive mutants is one crate's,
+# and torrentd's cost several times libtorrent-safe's.
 [tasks.mutants-shard]
-description = "One shard (k/n, k from 0) of cargo-mutants over the whole workspace, less the netns files"
-depends = ["mutants-native"]
+description = "One shard (k/n, k from 0) of cargo-mutants over the whole workspace, less the suites' files"
 usage = '''
-arg "<shard>" help="k/n: shard k, counted from 0, of n, e.g. 0/8"
+arg "<shard>" help="k/n: shard k, counted from 0, of n, e.g. 0/40"
 '''
 run = '''
 set -eu
+set -f
 set --
-for f in $TORRENTD_MUTANTS_NETNS; do
+for f in $TORRENTD_MUTANTS_LIFECYCLE $TORRENTD_MUTANTS_DAEMON $TORRENTD_MUTANTS_TORRENTCTL \
+  $TORRENTD_MUTANTS_NETNS $TORRENTD_MUTANTS_TUNNEL; do
   set -- "$@" --exclude "$f"
 done
-LIBTORRENT_SYS_PREFIX=$(cat target/mutants-native/prefix) \
-  cargo mutants --workspace --shard "$usage_shard" --output target "$@"
+status=0
+mise run mutants-run -- --workspace --shard "$usage_shard" --sharding round-robin "$@" || status=$?
+mise run mutants-verdict "$status"
 '''
 
-# The netns files, each mutant tested by the binary's tests in their modules
-# with the ignored ones included, inside a user and network namespace as
-# test-netns's first namespace runs them: same host needs, and the same skip
-# of the live-link test that has to run as a uid other than 0. Crates are
-# fetched before entering the namespace, which has no network.
-[tasks.mutants-netns]
-description = "cargo-mutants over the kill switch and WireGuard, with their real-kernel tests, in a network namespace"
-depends = ["mutants-native"]
+# One suite's files, each mutant tested by that suite's ignored tests as well
+# as the ones `cargo test` runs on those files. One test at a time where
+# the tests spawn daemons (test-daemon says why).
+#
+# The netns suite runs inside a user and network namespace as test-netns's
+# first namespace does: same host needs, and the same skip of the live-link
+# test that has to run as a uid other than 0. Crates are fetched before
+# entering it, for it has no network. The tunnel suite's tests make their own.
+[tasks.mutants-suite]
+description = "cargo-mutants over the files one ignored suite constrains, with that suite's tests"
+usage = '''
+arg "<suite>" help="The suite" {
+  choices "lifecycle" "daemon" "torrentctl" "netns" "tunnel"
+}
+arg "[flags]" var=#true required=#false help="Further cargo-mutants flags, after --, e.g. --shard 0/2"
+'''
 run = '''
-set -eu
-cargo fetch --locked
-set --
-for f in $TORRENTD_MUTANTS_NETNS; do
+set -euf
+export TORRENTD_MUTANTS_UNLIMITED=1
+eval "set -- ${usage_flags:-}"
+# These flags print something and test no mutant: there is no run to judge,
+# and what is in mutants.out is an earlier run's.
+prints_only=
+for a do
+  case "$a" in
+    --list|--list-files|--version) prints_only=1 ;;
+    --completions|--completions=*|--emit-schema|--emit-schema=*) prints_only=1 ;;
+    --Zmutate-file|--Zmutate-file=*) prints_only=1 ;;
+  esac
+done
+case "$usage_suite" in
+  lifecycle)
+    files=$TORRENTD_MUTANTS_LIFECYCLE
+    set -- "$@" --test-package libtorrent-safe,torrentd-engine
+    cargo_args='--lib --bins --tests'
+    test_args='--include-ignored'
+    ;;
+  daemon)
+    files=$TORRENTD_MUTANTS_DAEMON
+    set -- "$@" --test-package torrentd
+    cargo_args='--bin torrentd --test daemon'
+    test_args='--include-ignored --test-threads=1 --skip killswitch:: --skip wireguard::'
+    ;;
+  torrentctl)
+    files=$TORRENTD_MUTANTS_TORRENTCTL
+    set -- "$@" --test-package torrentctl
+    cargo_args='--lib --bins --tests'
+    test_args='--include-ignored --test-threads=1'
+    cargo build -p torrentd
+    export TORRENTD_BIN="$PWD/target/debug/torrentd"
+    ;;
+  netns)
+    files=$TORRENTD_MUTANTS_NETNS
+    set -- "$@" --test-package torrentd
+    cargo_args='--bin torrentd'
+    test_args='--include-ignored --test-threads=1 --skip live_link_the_kill_switch killswitch:: wireguard::'
+    cargo fetch --locked
+    export CARGO_NET_OFFLINE=true
+    export TORRENTD_MUTANTS_IN='unshare --user --map-root-user --net --'
+    ;;
+  tunnel)
+    files=$TORRENTD_MUTANTS_TUNNEL
+    set -- "$@" --test-package torrentd
+    cargo_args='--bin torrentd --test listen_device --test vpn_netns_e2e'
+    test_args='--include-ignored --test-threads=1 preflight:: route:: a_vpn_session vpn_netns_e2e'
+    export TORRENTD_REQUIRE_NETNS=1
+    ;;
+esac
+for f in $files; do
   set -- "$@" --file "$f"
 done
-LIBTORRENT_SYS_PREFIX=$(cat target/mutants-native/prefix) CARGO_NET_OFFLINE=true \
-  unshare --user --map-root-user --net -- \
-  cargo mutants --package torrentd --output target "$@" \
-  -- --bin torrentd -- --include-ignored --test-threads=1 \
-  --skip live_link_the_kill_switch killswitch:: wireguard::
+for a in $cargo_args -- $test_args; do
+  set -- "$@" --cargo-test-arg="$a"
+done
+status=0
+# A suite takes minutes, so a hung mutant is cut off at twice the baseline's
+# time rather than cargo-mutants' default five.
+mise run mutants-run -- --workspace --timeout-multiplier 2 "$@" || status=$?
+if [ -n "$prints_only" ]; then
+  exit "$status"
+fi
+mise run mutants-verdict "$status"
 '''
 
 # The HTTP API's OpenAPI document, derived from the handlers by kynos and
