@@ -1211,12 +1211,10 @@ fn dht_false_on_a_vpn_profile_is_refused_like_every_other_wrong_posture_key() {
 
 #[test]
 fn a_listen_port_under_natpmp_is_refused_rather_than_ignored() {
-    // The gateway assigns the port at runtime and renews its lease, so
-    // nothing binds the configured one and Safety Rule 8 never enters it
-    // into the uniqueness set — and `/v1/profiles` then reports it back
-    // under a field documented as `null` for natpmp profiles. Accepting
-    // and ignoring a key is the shape every other rule in this conversion
-    // exists to refuse.
+    // Without `port_forward_mapping = "listen_port"` the gateway assigns the
+    // port at runtime and renews its lease, so nothing binds the configured
+    // one. Accepting and ignoring a key is the shape every other rule in
+    // this conversion exists to refuse.
     let dir = tempdir().unwrap();
     let body = format!(
             "{TOP_LEVEL}\n[[profile]]\nid = \"acct_a\"\nnetwork = \"vpn\"\n\
@@ -1244,6 +1242,71 @@ fn a_natpmp_profile_without_a_listen_port_is_accepted() {
         );
     let p = write_cfg(dir.path(), &body);
     Config::load(&p).expect("a natpmp profile names no port; that is the point");
+}
+
+/// `port_forward_mapping` with the keys it is read beside: accepted only
+/// where every key written is one that is read, and kept when written back.
+#[test]
+fn port_forward_mapping_is_explicit_and_read_with_listen_port() {
+    let load = |keys: &str| {
+        let dir = tempdir().unwrap();
+        let body = format!(
+            "{TOP_LEVEL}\n[[profile]]\nid = \"acct_a\"\nnetwork = \"vpn\"\n\
+             vpn_type = \"wireguard\"\nvpn_config = \"/etc/wireguard/wg0.conf\"\n\
+             vpn_interface = \"wg0\"\npeer_fingerprint = \"-AA1000-\"\nuser_agent = \"ua-a\"\n\
+             allowed_tracker_domains = [\"t.example\"]\n{keys}"
+        );
+        Config::load(&write_cfg(dir.path(), &body)).map_err(|e| format!("{e:#}"))
+    };
+    let request = |keys: &str| {
+        let profile = load(keys).unwrap().profile.remove(0);
+        let back: torrentd_engine::ProfileConfig =
+            toml::from_str(&toml::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(back, profile, "survives being written back");
+        let req =
+            profile.port_map_request("10.2.0.1".parse().unwrap(), "10.2.0.2".parse().unwrap(), 60);
+        (req.suggested_port, req.internal_port)
+    };
+    let natpmp = "port_forward = \"natpmp\"\n";
+    let standard = "port_forward = \"natpmp\"\nport_forward_mapping = \"listen_port\"\n";
+    assert_eq!(request(natpmp), (1, 0), "Proton's form is the default");
+    assert_eq!(
+        request(&format!("{natpmp}port_forward_mapping = \"proton\"\n")),
+        (1, 0)
+    );
+    assert_eq!(
+        request(&format!("{standard}listen_port = 6891\n")),
+        (6891, 6891)
+    );
+
+    for (keys, why) in [
+        (standard.to_owned(), "must set a listen_port"),
+        (format!("{standard}listen_port = 0\n"), "other than 0"),
+        (
+            format!("{natpmp}port_forward_mapping = \"proton\"\nlisten_port = 6891\n"),
+            "nothing binds",
+        ),
+        (
+            "listen_port = 6891\nport_forward_mapping = \"listen_port\"\n".to_owned(),
+            "only applies to port_forward",
+        ),
+        (
+            format!("{natpmp}port_forward_mapping = \"pia\"\n"),
+            "unknown variant",
+        ),
+    ] {
+        let msg = load(&keys).unwrap_err();
+        assert!(msg.contains(why), "{keys:?} gave: {msg}");
+    }
+
+    let dir = tempdir().unwrap();
+    let host = format!(
+        "{TOP_LEVEL}\n[[profile]]\nid = \"public\"\nnetwork = \"host\"\n\
+         listen_interfaces = \"0.0.0.0:6881\"\nport_forward_mapping = \"proton\"\n"
+    );
+    let p = write_cfg(dir.path(), &host);
+    let msg = format!("{:#}", Config::load(&p).unwrap_err());
+    assert!(msg.contains("port_forward_mapping"), "got: {msg}");
 }
 
 #[test]

@@ -25,7 +25,6 @@ use std::time::Duration;
 use serde::Serialize;
 use torrentd_engine::PortForwardMode;
 use torrentd_engine::PortForwarder;
-use torrentd_engine::PortMapRequest;
 use torrentd_engine::ProfileConfig;
 use torrentd_engine::VpnError;
 use torrentd_engine::VpnManager;
@@ -1296,18 +1295,11 @@ fn profile_checks(
         ) {
             (Some(bind_ip), Ok(gateway)) => {
                 let lease = crate::port_forward_monitor::LEASE_SECS;
-                let req = PortMapRequest {
-                    gateway,
-                    bind_ip,
-                    internal_port: PortMapRequest::INTERNAL_PORT,
-                    // No preference: the check holds no port to keep.
-                    suggested_port: 0,
-                    // The daemon's own lease. `LEASE_SECS` is public so both
-                    // paths agree; re-deriving it here would silently move the
-                    // pre-flight out of step with the daemon the first time
-                    // anyone changed it.
-                    lifetime_secs: lease,
-                };
+                // The daemon's own request and lease. `LEASE_SECS` is public
+                // so both paths agree; re-deriving it here would silently move
+                // the pre-flight out of step with the daemon the first time
+                // anyone changed it.
+                let req = profile.port_map_request(gateway, bind_ip, lease);
                 match host.forwarder().map(&req) {
                     Ok(m) => {
                         checks.push(Check::pass(

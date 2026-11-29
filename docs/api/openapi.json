@@ -13332,7 +13332,7 @@
             "maximum": 65535.0,
             "minimum": 0.0,
             "format": "uint16",
-            "description": "The configured static listen port; `null` for a `natpmp` profile."
+            "description": "The configured listen port; `null` for a `natpmp` profile whose port\nthe gateway assigns."
           },
           "port_forward": {
             "$ref": "#/components/schemas/PortForwardMode",

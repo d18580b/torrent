@@ -331,6 +331,11 @@ dht               = true
 # (`forwarded_port`) plus the `torrentd_profile_forwarded_port` and
 # `torrentd_profile_port_forward_up` metrics.
 #
+# The request is Proton's, external port 1 and internal port 0, on renewal
+# too. A standard RFC 6886 gateway forwards to the internal port it is asked
+# for: for one, also set `port_forward_mapping = "listen_port"` and a
+# `listen_port`, which is asked for as both ports and must be granted as both.
+#
 # [[profile]]
 # id                       = "proton_a"
 # network                  = "vpn"

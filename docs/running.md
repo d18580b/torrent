@@ -297,8 +297,9 @@ Every profile takes `id` plus `network`, and then:
 | `network = "vpn"` | |
 | --- | --- |
 | `vpn_type`, `vpn_config`, `vpn_interface` | **required**. For WireGuard, `vpn_config` must be `/etc/wireguard/<vpn_interface>.conf`, the file `wg-quick` reads for that interface (§5). |
-| `listen_port` | required for `port_forward = "static"` (the default); omitted for `"natpmp"` |
+| `listen_port` | required for `port_forward = "static"` (the default) and for `port_forward_mapping = "listen_port"`; otherwise omitted for `"natpmp"` |
 | `port_forward`, `port_forward_gateway` | default `static`, and `10.2.0.1` |
+| `port_forward_mapping` | with `port_forward = "natpmp"` only: `"proton"` (the default), or `"listen_port"` for a standard RFC 6886 gateway — see [ProtonVPN](#protonvpn-a-forwarded-port-over-nat-pmp) |
 | `peer_fingerprint`, `user_agent` | **required**, and unique across profiles. These are what a tracker sees as the account's client, so the two must name the same client: `"-qB5030-"` with `"qBittorrent/5.0.3"`, not a prefix of one client beside another's user agent. Nothing checks the pairing. Only the prefix and the strings change: the rest of the peer id, the extension handshake, the announce parameters and the rest of the wire behaviour stay libtorrent's. Name a client built on libtorrent 2.0, in a version that ships on it — qBittorrent, or Deluge (`"-DE211s-"` with `"Deluge/2.1.1 libtorrent/2.0.14.0"`) — never Transmission or rTorrent, whose identity a tracker comparing the wire with the claimed client sees through. `peer_fingerprint` is the peer-id prefix itself — exactly 8 printable ASCII characters — in the same form as the top-level key it overrides, and never libtorrent's own `-LT` code. |
 | `allowed_tracker_domains` | **required**, non-empty: the domains of this account's trackers — see [Account isolation](#account-isolation). |
 | `allowed_tracker_urls` | optional; **required** where another profile's `allowed_tracker_domains` overlaps this one's: announce-URL prefixes carrying this account's passkey — see [Account isolation](#account-isolation). |
@@ -381,8 +382,8 @@ What the daemon does with the port:
   scans.
 - Each profile renews on its own schedule, 30 seconds after a success and
   5 seconds after a failure, so one slow gateway cannot delay another
-  profile, and only two failures in a row let a lease lapse. A renewal asks
-  to keep the port the session is listening on. A failed renewal never
+  profile, and only two failures in a row let a lease lapse. A renewal
+  sends the first request again, unchanged. A failed renewal never
   pauses anything: an expired mapping blocks new inbound peers and nothing
   else.
 - When the gateway answers with a different port, the session is rebound to
@@ -390,10 +391,23 @@ What the daemon does with the port:
   learn the new port within seconds rather than at their next scheduled
   announce, which may be up to an hour away.
 
-The requests name internal port `1`, the value Proton documents (`natpmpc -a
-1 0 tcp 60 -g 10.2.0.1`); RFC 6886 gives internal port `0` to its
-delete-all request. TCP is mapped first and UDP (uTP) is asked for on the
-same port.
+The requests are the ones Proton documents, `natpmpc -a 1 0 tcp 60 -g
+10.2.0.1` and the same for `udp`, repeated to renew. `natpmpc -a` takes the
+public port first, so each names external port `1` and internal port `0`; the
+gateway answers with the port it assigned, and the session listens on that
+number. TCP is mapped first, then UDP (uTP). RFC 6886 gives internal port `0`
+with lifetime `0` to its delete-all request: the daemon sends that only to
+release its own mappings, on shutdown and for a UDP mapping the gateway put
+on another port than TCP's. `torrentd vpn check` never sends it.
+
+A **standard RFC 6886 gateway** forwards to the internal port it is asked for,
+so Proton's form does not fit one. Set `port_forward_mapping = "listen_port"`
+and a `listen_port`: that port is asked for as both the internal and the
+external port, for TCP and UDP, at startup and on every renewal, and a release
+deletes only that port's mappings. The session announces the port it listens
+on, so a gateway that grants another external port is refused: at startup the
+profile is disabled, and a renewal fails and is retried. The `listen_port`
+must be unique across profiles, as a static profile's must.
 
 The `torrentd_profile_forwarded_port*`, `torrentd_profile_port_forward_*`,
 `torrentd_profile_port_change_reannounce_seconds` and

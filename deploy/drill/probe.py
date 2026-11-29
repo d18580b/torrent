@@ -183,7 +183,8 @@ def natpmp_gateway(addr, log, first_port="40000", hold_attempts="5"):
     TCP and UDP, is answered only when it has arrived `hold_attempts` times,
     which holds a renewal on the wire for most of the client's retransmit
     budget. The UDP answer repeats the TCP port. A delete (lifetime 0) is
-    answered at once.
+    answered at once. It is Proton's gateway: a mapping request other than
+    external 1, internal 0 is refused at once (result 2).
 
     `log` gets one line per renewal, in seconds since the epoch:
     `exchange <begin> <end> <port>`, from the first sight of its TCP request
@@ -204,12 +205,17 @@ def natpmp_gateway(addr, log, first_port="40000", hold_attempts="5"):
             if len(msg) < 12 or msg[0] != 0 or msg[1] not in (1, 2):
                 continue
             op = msg[1]
-            internal = struct.unpack("!H", msg[4:6])[0]
+            internal, external = struct.unpack("!HH", msg[4:8])
             lifetime = struct.unpack("!I", msg[8:12])[0]
             if lifetime == 0:
                 mapped = 0
+            elif (external, internal) != (1, 0):
+                s.sendto(struct.pack("!BBHIHHI", 0, 128 + op, 2, 1, internal, 0, 0), peer)
+                continue
             else:
-                key = (op, msg)
+                # Every renewal is the same bytes; its socket tells one
+                # renewal's attempts from another's.
+                key = (peer, op)
                 seen[key] = seen.get(key, 0) + 1
                 if op == 2 and seen[key] == 1 and exchanges > 0:
                     begin = time.time()

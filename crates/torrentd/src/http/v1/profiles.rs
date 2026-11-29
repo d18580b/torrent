@@ -164,7 +164,8 @@ pub struct Profile {
     /// Torrents assigned to this profile, loaded or not. For a `failed`
     /// profile these are the torrents stranded by its missing session.
     pub torrent_count: u32,
-    /// The configured static listen port; `null` for a `natpmp` profile.
+    /// The configured listen port; `null` for a `natpmp` profile whose port
+    /// the gateway assigns.
     pub listen_port: Option<u16>,
     /// How the listen port is chosen.
     pub port_forward: PortForwardMode,

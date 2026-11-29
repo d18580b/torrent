@@ -48,7 +48,6 @@ use torrentd_engine::renew_and_rebind;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::PortForwardMode;
 use torrentd_engine::PortForwarder;
-use torrentd_engine::PortMapRequest;
 use torrentd_engine::ProfileId;
 use torrentd_engine::RenewOutcome;
 use torrentd_engine::ShutdownReason;
@@ -577,7 +576,8 @@ async fn renew_once(
         }
     };
 
-    let req = renewal_request(gateway, tunnel_ip, previous_port);
+    // The startup negotiation's request again: that is what renews it.
+    let req = e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS);
 
     // The NAT-PMP exchange retransmits on an exponential schedule and can
     // take the best part of eight seconds against an unresponsive gateway.
@@ -646,18 +646,6 @@ fn granted_lease(o: &RenewOutcome) -> Option<u32> {
     }
 }
 
-/// The request that renews a mapping the session already listens on: the
-/// same internal port the startup negotiation used, asking to keep `held`.
-pub(crate) fn renewal_request(gateway: IpAddr, tunnel_ip: IpAddr, held: u16) -> PortMapRequest {
-    PortMapRequest {
-        gateway,
-        bind_ip: tunnel_ip,
-        internal_port: PortMapRequest::INTERNAL_PORT,
-        suggested_port: held,
-        lifetime_secs: LEASE_SECS,
-    }
-}
-
 /// Renew `e`'s mapping once with `forwarder`, synchronously, and record the
 /// outcome. For `boot`, which refreshes the leases of profiles already built
 /// before it spends up to a tunnel bring-up and a negotiation on the next
@@ -694,7 +682,7 @@ pub(crate) fn refresh_during_boot(
     let outcome = renew_and_rebind(
         forwarder,
         &*e.engine,
-        &renewal_request(gateway, tunnel_ip, previous_port),
+        &e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS),
         previous_port,
         health.forwarded_epoch,
         RebindTarget {
@@ -926,7 +914,8 @@ fn release_mappings(profiles: &ProfileRegistry, forwarder: &NatpmpForwarder) {
         let Ok(gateway) = gw_str.parse::<IpAddr>() else {
             continue;
         };
-        match forwarder.unmap(gateway, tunnel_ip) {
+        let req = e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS);
+        match forwarder.unmap(&req) {
             Ok(()) => info!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %e.id(),
@@ -951,6 +940,7 @@ mod tests {
     use torrentd_engine::MockEngine;
     use torrentd_engine::MockForwarder;
     use torrentd_engine::PortForwardError;
+    use torrentd_engine::PortMapRequest;
     use torrentd_engine::ProfileNetwork;
     use torrentd_engine::RecordingSink;
     use torrentd_engine::TorrentEngine;
@@ -1143,12 +1133,12 @@ mod tests {
         assert_eq!(next.delay, RENEW_INTERVAL);
     }
 
-    #[tokio::test]
-    async fn a_renewal_asks_to_keep_the_held_port() {
-        let (entry, _) = natpmp_entry("acct_a", 51413);
-        let fwd = MockForwarder::with_ports([51413]);
+    /// The (external, internal) ports one renewal of `entry`, then one boot
+    /// refresh, ask for.
+    async fn requests_of(entry: &ProfileEntry, port: u16) -> Vec<(u16, u16)> {
+        let fwd = MockForwarder::with_ports([port]);
         renew_once(
-            &entry,
+            entry,
             &RecordingSink::new(),
             &forwarder(&fwd),
             &attached(),
@@ -1156,11 +1146,31 @@ mod tests {
             unfenced,
         )
         .await;
+        refresh_during_boot(entry, &fwd, &RecordingSink::new(), &BTreeSet::new());
         let calls = fwd.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].suggested_port, 51413);
-        assert_eq!(calls[0].internal_port, PortMapRequest::INTERNAL_PORT);
-        assert_eq!(calls[0].bind_ip, TUNNEL);
+        assert!(calls.iter().all(|c| c.bind_ip == TUNNEL));
+        calls
+            .iter()
+            .map(|c| (c.suggested_port, c.internal_port))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_renewal_sends_proton_s_request_whatever_port_is_held() {
+        let (entry, _) = natpmp_entry("acct_a", 51413);
+        assert_eq!(requests_of(&entry, 51413).await, [(1, 0), (1, 0)]);
+    }
+
+    #[tokio::test]
+    async fn a_standard_renewal_asks_for_the_listen_port() {
+        let (mut entry, _) = natpmp_entry("acct_a", 6891);
+        if let ProfileNetwork::Vpn { listen_port, .. } = &mut entry.config.network {
+            *listen_port = Some(6891);
+        }
+        assert_eq!(
+            requests_of(&entry, 6891).await,
+            [(6891, 6891), (6891, 6891)]
+        );
     }
 
     #[tokio::test]

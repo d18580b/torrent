@@ -430,8 +430,15 @@ impl ProfileConfig {
                             }
                         }
                         PortForwardMode::Natpmp => {
-                            // Assigned by the gateway at runtime, and unique by
-                            // construction.
+                            // Without a `listen_port`, assigned by the gateway
+                            // at runtime and checked against the others there.
+                            // With one, it is the port asked for and announced,
+                            // as a static profile's is.
+                            if let Some(port) = listen_port {
+                                if !seen_port.insert(*port) {
+                                    return Err(ProfileConfigError::DuplicatePort(*port));
+                                }
+                            }
                         }
                     }
                     // Shape before uniqueness: a name the kernel would never

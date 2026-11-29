@@ -834,27 +834,40 @@ fn natpmp_profile_may_omit_listen_port() {
 }
 
 #[test]
-fn natpmp_profiles_skip_port_uniqueness() {
-    // Two natpmp profiles: the (ignored) listen_port collision must NOT fail —
-    // their ports are gateway-assigned at runtime. Both keep
-    // `Some(6881)`: with no port on either there is no collision, and the
-    // test would pass with natpmp ports entered into the uniqueness set.
-    // Deserialization refuses a natpmp `listen_port`; `validate_set`
-    // alone must still not count one.
-    let natpmp = |n: &mut ProfileNetwork| {
-        if let ProfileNetwork::Vpn {
-            port_forward,
-            listen_port,
-            ..
-        } = n
-        {
-            *port_forward = PortForwardMode::Natpmp;
-            assert_eq!(*listen_port, Some(6881));
+fn a_natpmp_listen_port_is_unique_where_there_is_one() {
+    let natpmp = |port: Option<u16>| {
+        move |n: &mut ProfileNetwork| {
+            if let ProfileNetwork::Vpn {
+                port_forward,
+                listen_port,
+                ..
+            } = n
+            {
+                *port_forward = PortForwardMode::Natpmp;
+                *listen_port = port;
+            }
         }
     };
-    let a = with_vpn(cfg("a", 6881, "wg0", "-AA1000-", "ua-a"), natpmp);
-    let b = with_vpn(cfg("b", 6881, "wg1", "-CC1000-", "ua-b"), natpmp);
-    ProfileConfig::validate_set(&[a, b]).unwrap();
+    let set = |pa, pb| {
+        let a = with_vpn(cfg("a", 6881, "wg0", "-AA1000-", "ua-a"), natpmp(pa));
+        let b = with_vpn(cfg("b", 6881, "wg1", "-CC1000-", "ua-b"), natpmp(pb));
+        ProfileConfig::validate_set(&[a, b])
+    };
+    // Gateway-assigned ports: nothing configured to collide.
+    set(None, None).unwrap();
+    set(Some(6881), None).unwrap();
+    set(Some(6881), Some(6882)).unwrap();
+    assert!(matches!(
+        set(Some(6881), Some(6881)),
+        Err(ProfileConfigError::DuplicatePort(6881))
+    ));
+    // A static profile's port counts too.
+    let a = cfg("a", 6881, "wg0", "-AA1000-", "ua-a");
+    let b = with_vpn(cfg("b", 0, "wg1", "-CC1000-", "ua-b"), natpmp(Some(6881)));
+    assert!(matches!(
+        ProfileConfig::validate_set(&[a, b]),
+        Err(ProfileConfigError::DuplicatePort(6881))
+    ));
 }
 
 #[test]
