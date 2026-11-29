@@ -675,12 +675,13 @@ pub fn has_unplaced_files(store: &PoolStore, infohash: &str) -> Result<bool, Poo
 
 /// Collect [`Unresolved`] for `root_id`.
 ///
-/// `partial`, `missing` and `overlap` torrents can have unplaced files, and
-/// so can an `adopted` one a session holds while its payload is partial or
-/// gone, which [`has_unplaced_files`] tells apart. `matched` and `shared` are
-/// complete by definition, `drifted` is complete as of the last rescan, and
-/// so is every other `adopted` one. Those complete ones are where a second
-/// complete copy can be, and every copy of each such torrent is collected.
+/// `partial`, `missing` and `overlap` torrents can have unplaced files. No
+/// other state proves there are none, so [`has_unplaced_files`] tells them
+/// apart: a session holds an `adopted` torrent through a rescan that finds
+/// its payload partial or gone, and that one can become `drifted` in a drift
+/// check, or `matched` when it is released, with files still unplaced. The
+/// complete ones are where a second complete copy can be, and every copy of
+/// each such torrent is collected.
 fn unresolved_payload(
     store: &PoolStore,
     root_id: i64,
@@ -694,8 +695,12 @@ fn unresolved_payload(
             | Some(AdoptionState::Partial)
             | Some(AdoptionState::Missing)
             | Some(AdoptionState::Overlap) => true,
-            Some(AdoptionState::Adopted) => has_unplaced_files(store, &t.infohash)?,
-            _ => false,
+            Some(
+                AdoptionState::Adopted
+                | AdoptionState::Matched
+                | AdoptionState::Shared
+                | AdoptionState::Drifted,
+            ) => has_unplaced_files(store, &t.infohash)?,
         };
         if !incomplete {
             // Complete: nothing unplaced, but possibly more than one copy.
