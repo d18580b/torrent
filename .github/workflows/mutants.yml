@@ -1,16 +1,19 @@
 name: Mutants
 
-# Mutation testing with cargo-mutants, advisory for now: every mutants step
-# has `continue-on-error`, so a missed mutant, a timeout or the time cap
-# marks the step and leaves the job, and the pull request's checks, green.
-# What each run found is in its annotations and its `mutants.out` artifact.
+# Mutation testing with cargo-mutants. A survivor is a report, not a failure:
+# a missed mutant or a timed-out one leaves the job green, and is in the job's
+# summary, its annotations and its `mutants.out` artifact. A nightly run that
+# did not finish is a failure: the step that ran out of time, lost its tests'
+# baseline or was killed fails its job, for its results say nothing of the
+# mutants it never reached (mise.toml's mutants-verdict).
 #
 # - in-diff: on a pull request, the mutants in the Rust lines it changes,
 #   as many as fit in 12 minutes. The job's header says why it always
 #   ends green inside its 28-minute cap.
-# - shard: nightly, every mutant in the workspace in eight shards.
-# - netns: nightly, the kill switch and WireGuard, whose decisive tests need
-#   a real kernel network stack, in a network namespace.
+# - shard: nightly, every mutant in the workspace but the suites' files, in
+#   40 shards.
+# - suite: nightly, the files only an ignored suite constrains (mise.toml's
+#   TORRENTD_MUTANTS_* lists), with that suite's tests.
 #
 # Every command is a mise task (mise.toml's mutants section), and these
 # jobs provision the way ci.yml's do; its header comments apply here.
@@ -126,15 +129,23 @@ jobs:
           path: target/mutants.out
           if-no-files-found: ignore
 
+  # The step caps are short of the jobs' own limits, so the steps after a run
+  # that ran out of time still upload what it got through. A shard is sized to
+  # about half its cap. Not every shard at once: the account's runners are
+  # shared with the pull requests' checks.
   shard:
-    name: mutants shard ${{ matrix.shard }}/8 (nightly)
+    name: mutants shard ${{ matrix.shard }}/40 (nightly)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
+      max-parallel: 10
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+                30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -150,14 +161,11 @@ jobs:
         with:
           path: ${{ env.LIBTORRENT_SYS_CACHE_DIR }}
 
-      # Stopped short of the job's own limit, so the steps after it still
-      # run and upload what the shard got through.
       - name: cargo mutants --shard
-        continue-on-error: true
         timeout-minutes: 320
         env:
           SHARD: ${{ matrix.shard }}
-        run: mise run mutants-shard "$SHARD/8"
+        run: mise run mutants-shard "$SHARD/40"
 
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -166,11 +174,23 @@ jobs:
           path: target/mutants.out
           if-no-files-found: ignore
 
-  netns:
-    name: mutants in a real kernel (nightly)
+  suite:
+    name: mutants ${{ matrix.suite }} ${{ matrix.shard }} (nightly)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: lifecycle, shard: 0/2 }
+          - { suite: lifecycle, shard: 1/2 }
+          - { suite: daemon, shard: 0/2 }
+          - { suite: daemon, shard: 1/2 }
+          - { suite: torrentctl, shard: 0/1 }
+          - { suite: netns, shard: 0/2 }
+          - { suite: netns, shard: 1/2 }
+          - { suite: tunnel, shard: 0/1 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,14 +219,19 @@ jobs:
           nft --version
           unshare --user --map-root-user --net -- ip link add probe type wireguard
 
-      - name: cargo mutants in a network namespace
-        continue-on-error: true
+      - name: mutants-verdict tells a finished run from an unfinished one
+        run: mise run mutants-verdict-test
+
+      - name: cargo mutants with the suite
         timeout-minutes: 320
-        run: mise run mutants-netns
+        env:
+          SUITE: ${{ matrix.suite }}
+          SHARD: ${{ matrix.shard }}
+        run: mise run mutants-suite "$SUITE" -- --shard "$SHARD" --sharding round-robin
 
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutants-netns
+          name: mutants-suite-${{ matrix.suite }}-${{ strategy.job-index }}
           path: target/mutants.out
           if-no-files-found: ignore
