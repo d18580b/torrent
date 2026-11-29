@@ -399,25 +399,29 @@ impl Daemon {
     }
 
     /// The status and message `GET /v1/torrents/{ih}/trackers` reports for
-    /// the torrent's one tracker.
-    fn tracker(&self, ih: &str) -> (String, String) {
+    /// the torrent's one tracker, or `None` while it answers 404: a daemon is
+    /// healthy before its boot has the torrents it loaded to show.
+    fn tracker(&self, ih: &str) -> Option<(String, String)> {
         let path = format!("/v1/torrents/{ih}/trackers");
         let (code, body) = http(&self.addr, "GET", &path, None);
+        if code == 404 {
+            return None;
+        }
         assert_eq!(code, 200, "{body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        (
+        Some((
             v["items"][0]["status"].as_str().unwrap().to_owned(),
             v["items"][0]["message"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
-        )
+        ))
     }
 
     /// Wait until `ih`'s tracker reads `status`, returning its message.
     fn wait_tracker(&self, ih: &str, status: &str, within: Duration) -> String {
         poll(&format!("{ih}'s tracker to be {status}"), within, || {
-            let (now, message) = self.tracker(ih);
+            let (now, message) = self.tracker(ih)?;
             (now == status).then_some(message)
         })
     }
@@ -716,14 +720,17 @@ fn fetch_block(port: u16, ih: &str) -> Vec<u8> {
     peer.write_all(&hello).unwrap();
     peer.read_exact(&mut [0; 68]).expect("the handshake");
     peer.write_all(&[0, 0, 0, 1, 2]).expect("interested");
+    let mut requested = false;
     loop {
         let mut len = [0; 4];
         peer.read_exact(&mut len).expect("a message");
         let mut message = vec![0; u32::from_be_bytes(len) as usize];
         peer.read_exact(&mut message).expect("its body");
         match message.first() {
-            // Unchoked: request the piece's one block.
-            Some(1) => {
+            // Unchoked: request the piece's one block, once. A seed can say
+            // unchoke twice, and a second request is a second block uploaded.
+            Some(1) if !requested => {
+                requested = true;
                 let request = [
                     &13u32.to_be_bytes()[..],
                     &[6],
