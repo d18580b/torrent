@@ -198,9 +198,13 @@ touches nothing until it is applied.
   the index holds no claims for. A loaded torrent with no metadata yet whose
   save path is at, above, or below that directory counts too, and so does one
   whose session cannot be read. A cross-device move of an unloaded torrent's
-  directory is refused: move the data yourself and rescan.
+  directory is refused: move the data yourself and rescan. libtorrent's
+  `.<info-hash>.parts` file, directly in the directory being moved, is the
+  torrent's own and moves with it. The plan is refused where the destination
+  already has one.
 - **`delete_orphans`** moves every unclaimed file under a root, or a subtree of
-  one, into the trash. Applying it is refused while a torrent the daemon owns
+  one, into the trash. The `.<info-hash>.parts` file of a torrent in the
+  library is not one of them: it is kept, wherever it is. Applying it is refused while a torrent the daemon owns
   may hold a file under that root unaccounted for: one the index holds no
   claims for, or a claimed one whose session saves it somewhere other than
   where the index places it, such as a torrent still downloading into this
