@@ -895,6 +895,56 @@ fn a_part_file_copy_keeps_the_source_until_it_is_durable() {
     assert!(src.exists());
 }
 
+/// A part file left on another filesystem is carried by copying it: the
+/// kernel refuses the rename with `EXDEV`. Any other refusal copies nothing.
+#[test]
+fn a_part_file_is_carried_to_another_filesystem() {
+    use std::os::unix::fs::MetadataExt;
+    let here = tempfile::tempdir().unwrap();
+    let there = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (src, dst) = (here.path(), there.path());
+    let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
+    assert_ne!(
+        dev(src),
+        dev(dst),
+        "TMPDIR must be on another filesystem than /dev/shm"
+    );
+    let left = write(src, &part_name(), 48);
+    let moved = dst.join(part_name());
+    let carry = || carry_part_files(vec![part_name()], src, dst);
+
+    fsat::FAIL_RENAME_NOREPLACE.set(true);
+    let refused = carry();
+    fsat::FAIL_RENAME_NOREPLACE.set(false);
+    assert!(
+        matches!(refused, Err(StepFailure::Unknown(_))),
+        "{refused:?}"
+    );
+    assert!(left.exists() && !moved.exists(), "a refusal was copied");
+
+    fsat::FAIL_FSYNC.set(true);
+    let cut_short = carry();
+    fsat::FAIL_FSYNC.set(false);
+    match cut_short {
+        Err(StepFailure::Unknown(e)) => assert_names_the_unknown_outcome_remedy(&e),
+        other => panic!("{other:?}"),
+    }
+    assert!(left.exists() && !moved.exists(), "the source was not kept");
+
+    assert_eq!(carry().unwrap(), vec![part_name()]);
+    assert!(!left.exists(), "the part file was stranded at the source");
+    assert_eq!(std::fs::read(&moved).unwrap(), vec![7u8; 48]);
+
+    write(src, &part_name(), 5);
+    let onto_one = carry();
+    assert!(
+        matches!(onto_one, Err(StepFailure::Unknown(_))),
+        "{onto_one:?}"
+    );
+    assert!(left.exists());
+    assert_eq!(std::fs::metadata(&moved).unwrap().len(), 48);
+}
+
 /// A torrent nothing owns is renamed by torrentd, part file and all.
 #[test]
 fn renaming_an_unloaded_torrent_takes_its_part_file() {
