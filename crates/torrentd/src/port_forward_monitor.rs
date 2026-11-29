@@ -1817,21 +1817,29 @@ mod tests {
         assert_eq!(fwd.call_count(), 0);
     }
 
-    /// What a loopback fake gateway saw: a mapping request, or a release
-    /// (lifetime 0, RFC 6886 §3.4).
-    #[derive(Debug, PartialEq)]
-    enum Seen {
-        Map,
-        Release,
+    /// A 12-byte NAT-PMP request (RFC 6886 §3.3), as it was on the wire.
+    type Request = [u8; 12];
+
+    fn request(opcode: u8, internal: u16, external: u16, lifetime: u32) -> Request {
+        let mut req = [0; 12];
+        req[1] = opcode;
+        req[4..6].copy_from_slice(&internal.to_be_bytes());
+        req[6..8].copy_from_slice(&external.to_be_bytes());
+        req[8..12].copy_from_slice(&lifetime.to_be_bytes());
+        req
     }
 
-    /// A fake NAT-PMP gateway on loopback. It grants every mapping on 40001,
-    /// and answers each release after `release_delay`, reporting every
-    /// request on `seen`. It exits after the second release or when nothing
-    /// arrives for five seconds.
+    const UDP: u8 = 1;
+    const TCP: u8 = 2;
+
+    /// A fake NAT-PMP gateway on loopback. It grants every mapping on
+    /// `granted`, and answers each release (lifetime 0, §3.4) after
+    /// `release_delay`, reporting every request on `seen`. It exits after the
+    /// second release or when nothing arrives for five seconds.
     fn fake_gateway(
+        granted: u16,
         release_delay: Duration,
-        seen: tokio::sync::mpsc::UnboundedSender<Seen>,
+        seen: tokio::sync::mpsc::UnboundedSender<Request>,
     ) -> (u16, std::thread::JoinHandle<()>) {
         let gw = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         gw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1852,14 +1860,76 @@ mod tests {
                     releases += 1;
                     std::thread::sleep(release_delay);
                 } else {
-                    resp[10..12].copy_from_slice(&40001u16.to_be_bytes());
+                    resp[10..12].copy_from_slice(&granted.to_be_bytes());
                     resp[12..16].copy_from_slice(&LEASE_SECS.to_be_bytes());
                 }
                 gw.send_to(&resp, peer).unwrap();
-                let _ = seen.send(if release { Seen::Release } else { Seen::Map });
+                let _ = seen.send(req);
             }
         });
         (port, thread)
+    }
+
+    /// A natpmp profile on loopback whose session is on `port`, configured
+    /// with `configured` as its listen port: `None` is Proton's mapping, and
+    /// a port is `port_forward_mapping = "listen_port"`.
+    fn loopback_entry(configured: Option<u16>, port: u16) -> ProfileEntry {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut config = test_vpn_entry("acct_a", ProfileStatus::Active).config;
+        if let ProfileNetwork::Vpn {
+            listen_port,
+            port_forward,
+            port_forward_gateway,
+            ..
+        } = &mut config.network
+        {
+            *listen_port = configured;
+            *port_forward = PortForwardMode::Natpmp;
+            *port_forward_gateway = Some(loopback.to_string());
+        }
+        ProfileEntry::new(
+            config,
+            Arc::new(MockEngine::new()) as Arc<dyn TorrentEngine>,
+            Some(loopback),
+            Some(port),
+            0,
+        )
+    }
+
+    /// A standard profile's shutdown deletes name its listen port, for UDP
+    /// and for TCP: with internal port 0 they would be the delete-all, and
+    /// take every other mapping the tunnel address holds.
+    #[tokio::test]
+    async fn shutdown_deletes_only_a_standard_profiles_own_mappings() {
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (gw_port, gateway) = fake_gateway(6891, Duration::ZERO, seen_tx);
+        let entry = loopback_entry(Some(6891), 6891);
+
+        let (shutdown_tx, shutdown) = broadcast::channel(1);
+        let monitor = tokio::spawn(run_with(
+            Arc::new(ProfileRegistry::new(vec![entry])),
+            Arc::new(StateMap::new()),
+            Arc::new(PromSink::new()),
+            attached(),
+            shutdown,
+            NatpmpForwarder::for_gateway_port(gw_port),
+        ));
+        for opcode in [TCP, UDP] {
+            let map = request(opcode, 6891, 6891, LEASE_SECS);
+            assert_eq!(seen.recv().await, Some(map));
+        }
+
+        shutdown_tx.send(ShutdownReason::Test).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), monitor)
+            .await
+            .expect("the monitor returns after its releases")
+            .unwrap();
+        for opcode in [UDP, TCP] {
+            let delete = request(opcode, 6891, 0, 0);
+            assert_eq!(seen.recv().await, Some(delete));
+        }
+        gateway.join().unwrap();
+        assert_eq!(seen.recv().await, None, "nothing else was sent");
     }
 
     /// Shutdown releases every live mapping, and does it off the runtime's
@@ -1871,28 +1941,8 @@ mod tests {
     async fn shutdown_releases_the_mappings_off_the_runtime_workers() {
         const RELEASE_DELAY: Duration = Duration::from_millis(200);
         let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let (gw_port, gateway) = fake_gateway(RELEASE_DELAY, seen_tx);
-
-        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut config = test_vpn_entry("acct_a", ProfileStatus::Active).config;
-        if let ProfileNetwork::Vpn {
-            listen_port,
-            port_forward,
-            port_forward_gateway,
-            ..
-        } = &mut config.network
-        {
-            *listen_port = None;
-            *port_forward = PortForwardMode::Natpmp;
-            *port_forward_gateway = Some(loopback.to_string());
-        }
-        let entry = ProfileEntry::new(
-            config,
-            Arc::new(MockEngine::new()) as Arc<dyn TorrentEngine>,
-            Some(loopback),
-            Some(40001),
-            0,
-        );
+        let (gw_port, gateway) = fake_gateway(40001, RELEASE_DELAY, seen_tx);
+        let entry = loopback_entry(None, 40001);
 
         let (shutdown_tx, shutdown) = broadcast::channel(1);
         let monitor = tokio::spawn(run_with(
@@ -1904,8 +1954,8 @@ mod tests {
             NatpmpForwarder::for_gateway_port(gw_port),
         ));
         // The first renewal runs at once: TCP, then UDP.
-        assert_eq!(seen.recv().await, Some(Seen::Map));
-        assert_eq!(seen.recv().await, Some(Seen::Map));
+        assert_eq!(seen.recv().await, Some(request(TCP, 0, 1, LEASE_SECS)));
+        assert_eq!(seen.recv().await, Some(request(UDP, 0, 1, LEASE_SECS)));
 
         let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ticker = tokio::spawn({
@@ -1927,8 +1977,8 @@ mod tests {
         let during = ticks.load(std::sync::atomic::Ordering::Relaxed) - before;
         ticker.abort();
 
-        assert_eq!(seen.recv().await, Some(Seen::Release), "UDP released");
-        assert_eq!(seen.recv().await, Some(Seen::Release), "TCP released");
+        assert_eq!(seen.recv().await, Some(request(UDP, 0, 0, 0)));
+        assert_eq!(seen.recv().await, Some(request(TCP, 0, 0, 0)));
         gateway.join().unwrap();
         // Two answers 200ms apart: some 40 ticks when the worker is free,
         // one or two when the release holds it.

@@ -124,8 +124,9 @@ pub enum VpnCmd {
     /// state and sysctls, makes no host change, and deletes nothing. A NAT-PMP
     /// profile's mapping is negotiated with the same short lease the daemon
     /// uses and left to expire — NAT-PMP's delete removes every mapping the
-    /// tunnel address holds, which would include a running daemon's, so the
-    /// client used here issues none on any branch. No libtorrent session is
+    /// tunnel address holds for a protocol, or the `listen_port`'s with
+    /// `port_forward_mapping = "listen_port"`, and either would include a
+    /// running daemon's, so the client used here issues none on any branch. No libtorrent session is
     /// constructed and no tracker is contacted, so this is safe to run against
     /// real credentials. Against a live daemon its one interaction is that
     /// NAT-PMP request, from the same client identity the daemon uses; whether

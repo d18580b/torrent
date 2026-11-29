@@ -1974,10 +1974,12 @@ reason other than permission — still raises the status to `2`.
 **No host change, and nothing deleted.** The default path reads state and
 writes none. Its one interaction with a running daemon is the NAT-PMP check,
 which asks the gateway for a mapping with the daemon's own short lease and
-leaves that lease to expire: NAT-PMP's delete removes *every* mapping the
-tunnel address holds — including the daemon's — so the client this command
-negotiates with issues no delete on any branch, not even the one that tidies a
-UDP mapping the gateway put on an unexpected port. The request goes out from
+leaves that lease to expire. In Proton's form, NAT-PMP's delete removes
+*every* mapping the tunnel address holds for a protocol; with
+`port_forward_mapping = "listen_port"` it removes that port's mapping. Either
+includes the daemon's own, so the client this command negotiates with issues
+no delete on any branch, not even the one that tidies a UDP mapping the
+gateway put on an unexpected port. The request goes out from
 the same NAT-PMP client identity the daemon uses; whether a gateway coalesces
 it with the mapping the daemon already holds or hands out a second one is
 gateway behaviour, and nothing here tests it. `--bring-up` is the exception
