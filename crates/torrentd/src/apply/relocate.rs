@@ -128,7 +128,10 @@ pub(super) fn move_torrent(
     // What the move has to carry. Checked again at the destination once
     // libtorrent reports the move done, since that report alone does not
     // prove a single file travelled.
-    let present = files_present_under(pool, &infohash, src)?;
+    let parts = pool
+        .with_store(|s| s.part_file_names(&infohash))
+        .map_err(|e| format!("could not read torrent {infohash}'s part file names: {e}"))?;
+    let mut present = files_present_under(pool, &infohash, src)?;
     if present.is_empty() {
         return Err(format!(
             "none of torrent {infohash}'s files is at {}; refusing to record a move of a \
@@ -166,9 +169,96 @@ pub(super) fn move_torrent(
     // the step is not the move the plan asked for.
     left_behind(pool, &infohash, src, dst)?;
     arrived(&present, src, dst)?;
+    present.extend(carry_part_files(parts, src, Path::new(dst))?);
     // The executor journals the step done as soon as this returns, and
     // across devices libtorrent has already removed the source.
     make_durable(&present, src, Path::new(dst), root)
+}
+
+/// Move whichever part file in `names` the storage move left at `src` to
+/// `dst`, never replacing one there, and return the names now at `dst`.
+///
+/// libtorrent moves the part file with the payload only where the session
+/// has it open and it holds pieces, and reports the move done either way. It
+/// removes one that no longer holds any, so a name in neither place is no
+/// loss. The payload has moved by now, so a failure is
+/// [`StepFailure::Unknown`].
+fn carry_part_files(
+    names: Vec<String>,
+    src: &Path,
+    dst: &Path,
+) -> Result<Vec<String>, StepFailure> {
+    let mut there = Vec::new();
+    for name in names {
+        let at_dst = carry_part_file(&name, src, dst).map_err(|e| {
+            StepFailure::Unknown(format!(
+                "outcome unknown: libtorrent moved the torrent to {}, but its part file \
+                 {name} could not be moved there from {} ({e}). {}",
+                dst.display(),
+                src.display(),
+                unknown_outcome_remedy(
+                    &src.display().to_string(),
+                    Some(&dst.display().to_string()),
+                ),
+            ))
+        })?;
+        if at_dst {
+            there.push(name);
+        }
+    }
+    Ok(there)
+}
+
+/// Move `name` from `src` to `dst` where `src` has it, and say whether it is
+/// at `dst` now.
+fn carry_part_file(name: &str, src: &Path, dst: &Path) -> std::io::Result<bool> {
+    let (src_path, dst_path) = (src.join(name), dst.join(name));
+    match src_path.symlink_metadata() {
+        Ok(md) if md.is_file() => {}
+        Ok(_) => return Err(std::io::Error::other("it is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return dst_path.try_exists(),
+        Err(e) => return Err(e),
+    }
+    let (from, to) = (std::fs::File::open(src)?, std::fs::File::open(dst)?);
+    match fsat::rename_noreplace(&from, name, &to, name) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            copy_part_file(&src_path, &dst_path, &to)?
+        }
+        renamed => renamed?,
+    }
+    Ok(true)
+}
+
+/// Copy `src` to `dst`, which must not exist, in the directory `dst_dir`,
+/// and remove `src` once the copy and its entry are durable. A copy cut
+/// short is removed, and `src` kept.
+fn copy_part_file(src: &Path, dst: &Path, dst_dir: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut from = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(src)?;
+    let mode = std::os::unix::fs::MetadataExt::mode(&from.metadata()?) & 0o777;
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(dst)?;
+    let copied = std::io::copy(&mut from, &mut to)
+        .and_then(|_| fsat::fsync(&to))
+        .and_then(|()| fsat::fsync(dst_dir));
+    if let Err(e) = copied {
+        if let Err(left) = std::fs::remove_file(dst) {
+            warn!(
+                target: "torrentd::pool::apply",
+                path = %dst.display(),
+                error.cause = %left,
+                "could not remove a part file copy that was cut short",
+            );
+        }
+        return Err(e);
+    }
+    std::fs::remove_file(src)
 }
 
 /// fsync every moved file at `dst`, then every directory from each file's

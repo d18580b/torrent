@@ -757,6 +757,7 @@ pub async fn get_pool_tree(
 ///
 /// As the tree listing, keeping only the children holding bytes no torrent in
 /// the library claims — the candidates a `delete_orphans` plan would act on.
+/// The `.<info-hash>.parts` file of a torrent in the library is never one.
 /// `states` is always empty here.
 #[kynos::get("/pool/roots/{root_id}/orphans", tag = Pool)]
 pub async fn list_pool_orphans(

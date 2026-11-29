@@ -802,6 +802,162 @@ fn apply_a_landed_move(dir: &Path) -> (Arc<PoolService>, i64, crate::apply::Appl
     (pool, plan_id, out)
 }
 
+/// The part file of [`apply_a_landed_move`]'s torrent.
+fn part_name() -> String {
+    format!(".{}.parts", "ab".repeat(20))
+}
+
+/// libtorrent moves the part file only where the session has it open with
+/// pieces in it, and reports the move done either way. One it left behind
+/// follows the payload, and is durable before the step is recorded done.
+#[test]
+fn a_part_file_libtorrent_left_behind_follows_the_move() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    let left = write(&root, &format!("old/{}", part_name()), 48);
+    fsat::FSYNCED.with_borrow_mut(Vec::clear);
+    let (pool, plan_id, out) = apply_a_landed_move(dir.path());
+    let synced = fsat::FSYNCED.take();
+    let why = pool.with_store(|st| st.plan_steps(plan_id)).unwrap()[0]
+        .error
+        .clone();
+    assert_eq!(
+        (out.done, out.status.as_str()),
+        (1, "applied"),
+        "{out:?} {why:?}"
+    );
+    assert!(!left.exists(), "the part file was stranded at the source");
+    let moved = root.join("new").join(part_name());
+    let md = std::fs::metadata(&moved).unwrap();
+    assert_eq!(md.len(), 48);
+    assert!(synced.contains(&(md.dev(), md.ino())), "it was not fsynced");
+}
+
+/// A part file carried after the move replaces nothing, and one that cannot
+/// be carried is an unknown outcome: the payload has already moved.
+#[test]
+fn a_part_file_never_replaces_one_at_the_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = (dir.path().join("old"), dir.path().join("new"));
+    let names = || vec![part_name()];
+    std::fs::create_dir_all(&dst).unwrap();
+    // In neither place: libtorrent removed one that held no pieces.
+    assert!(carry_part_files(names(), &src, &dst).unwrap().is_empty());
+
+    let there = write(&dst, &part_name(), 7);
+    assert_eq!(carry_part_files(names(), &src, &dst).unwrap(), names());
+
+    let left = write(&src, &part_name(), 48);
+    match carry_part_files(names(), &src, &dst) {
+        Err(StepFailure::Unknown(e)) => assert_names_the_unknown_outcome_remedy(&e),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::metadata(&left).unwrap().len(), 48);
+    assert_eq!(std::fs::metadata(&there).unwrap().len(), 7);
+
+    std::fs::remove_file(&there).unwrap();
+    std::fs::remove_file(&left).unwrap();
+    std::os::unix::fs::symlink(dir.path(), &left).unwrap();
+    match carry_part_files(names(), &src, &dst) {
+        Err(StepFailure::Unknown(e)) => assert!(e.contains("not a regular file"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Across filesystems the part file is copied, and the source goes only
+/// once the copy is durable.
+#[test]
+fn a_part_file_copy_keeps_the_source_until_it_is_durable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let src = write(dir.path(), "old/p", 48);
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::create_dir(dir.path().join("new")).unwrap();
+    let dst = dir.path().join("new/p");
+    let dst_dir = std::fs::File::open(dir.path().join("new")).unwrap();
+
+    fsat::FAIL_FSYNC.set(true);
+    let cut_short = copy_part_file(&src, &dst, &dst_dir);
+    fsat::FAIL_FSYNC.set(false);
+    cut_short.unwrap_err();
+    assert!(src.exists() && !dst.exists());
+
+    copy_part_file(&src, &dst, &dst_dir).unwrap();
+    assert!(!src.exists());
+    assert_eq!(std::fs::read(&dst).unwrap(), vec![7u8; 48]);
+    let mode = std::fs::metadata(&dst).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    write(dir.path(), "old/p", 5);
+    copy_part_file(&src, &dst, &dst_dir).unwrap_err();
+    assert_eq!(std::fs::metadata(&dst).unwrap().len(), 48);
+    assert!(src.exists());
+}
+
+/// A part file left on another filesystem is carried by copying it: the
+/// kernel refuses the rename with `EXDEV`. Any other refusal copies nothing.
+#[test]
+fn a_part_file_is_carried_to_another_filesystem() {
+    use std::os::unix::fs::MetadataExt;
+    let here = tempfile::tempdir().unwrap();
+    let there = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (src, dst) = (here.path(), there.path());
+    let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
+    assert_ne!(
+        dev(src),
+        dev(dst),
+        "TMPDIR must be on another filesystem than /dev/shm"
+    );
+    let left = write(src, &part_name(), 48);
+    let moved = dst.join(part_name());
+    let carry = || carry_part_files(vec![part_name()], src, dst);
+
+    fsat::FAIL_RENAME_NOREPLACE.set(true);
+    let refused = carry();
+    fsat::FAIL_RENAME_NOREPLACE.set(false);
+    assert!(
+        matches!(refused, Err(StepFailure::Unknown(_))),
+        "{refused:?}"
+    );
+    assert!(left.exists() && !moved.exists(), "a refusal was copied");
+
+    fsat::FAIL_FSYNC.set(true);
+    let cut_short = carry();
+    fsat::FAIL_FSYNC.set(false);
+    match cut_short {
+        Err(StepFailure::Unknown(e)) => assert_names_the_unknown_outcome_remedy(&e),
+        other => panic!("{other:?}"),
+    }
+    assert!(left.exists() && !moved.exists(), "the source was not kept");
+
+    assert_eq!(carry().unwrap(), vec![part_name()]);
+    assert!(!left.exists(), "the part file was stranded at the source");
+    assert_eq!(std::fs::read(&moved).unwrap(), vec![7u8; 48]);
+
+    write(src, &part_name(), 5);
+    let onto_one = carry();
+    assert!(
+        matches!(onto_one, Err(StepFailure::Unknown(_))),
+        "{onto_one:?}"
+    );
+    assert!(left.exists());
+    assert_eq!(std::fs::metadata(&moved).unwrap().len(), 48);
+}
+
+/// A torrent nothing owns is renamed by torrentd, part file and all.
+#[test]
+fn renaming_an_unloaded_torrent_takes_its_part_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = write(dir.path(), &format!("pool/old/{}", part_name()), 48);
+    let (pool, plan_id, _) = unowned_relocate(dir.path());
+    let (source, state) = engine_and_state();
+    let out = apply(&pool, &source, &state, plan_id, &|| false).unwrap();
+    assert_eq!((out.done, out.status.as_str()), (1, "applied"), "{out:?}");
+    assert!(!left.exists());
+    assert!(dir.path().join("pool/new").join(part_name()).exists());
+}
+
 /// A storage move libtorrent reported done is made durable before its step
 /// is journaled done: across devices libtorrent copied each file and removed
 /// the source, so the moved file and every directory from its own up to the

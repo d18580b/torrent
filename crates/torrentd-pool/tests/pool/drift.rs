@@ -165,6 +165,107 @@ fn deleting_a_claimed_file_is_drift() {
     assert_eq!(state_of(&store, "7g"), AdoptionState::Drifted);
 }
 
+/// An `adopted` torrent stays `adopted` through a rescan that finds it
+/// incomplete, and a drift check can then mark it `drifted`. It keeps both
+/// delete guards: nothing under its directory, and nothing elsewhere of a
+/// missing file's size.
+#[test]
+fn a_drifted_torrent_with_unplaced_files_keeps_its_delete_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    write_file(&root, "D/a.bin", 256);
+    write_file(&root, "D/b.bin", 512);
+    write_file(&root, "D/stray.bin", 7);
+
+    let mut store = PoolStore::open_in_memory().unwrap();
+    let root_id = store.upsert_root(&root).unwrap();
+    torrentd_pool::scan_root(&mut store, &root).unwrap();
+    add_torrent(
+        &mut store,
+        "9i",
+        "D",
+        None,
+        &[("D/a.bin", 256), ("D/b.bin", 512)],
+    );
+    torrentd_pool::match_all(&mut store).unwrap();
+    store
+        .set_adoption(
+            "9i",
+            AdoptionState::Adopted,
+            Some(root_id),
+            Some(""),
+            Some(1),
+            None,
+            None,
+        )
+        .unwrap();
+    std::fs::create_dir(root.join("other")).unwrap();
+    std::fs::rename(root.join("D/b.bin"), root.join("other/moved.bin")).unwrap();
+    torrentd_pool::scan_root(&mut store, &root).unwrap();
+    torrentd_pool::match_all(&mut store).unwrap();
+    assert_eq!(state_of(&store, "9i"), AdoptionState::Adopted);
+    write_file(&root, "D/a.bin", 300);
+
+    let r = root.clone();
+    let report = torrentd_pool::drift::detect(&mut store, |_| Some(r.clone())).unwrap();
+    assert_eq!(report.drifted, vec!["9i".to_string()]);
+    assert_eq!(state_of(&store, "9i"), AdoptionState::Drifted);
+
+    assert_delete_guards_hold(&store, root_id, &root);
+}
+
+/// A torrent released while its payload was not all there reads `matched`,
+/// which says no more about unplaced files than `drifted` does.
+#[test]
+fn a_released_torrent_with_unplaced_files_keeps_its_delete_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    write_file(&root, "D/a.bin", 256);
+    write_file(&root, "D/stray.bin", 7);
+    write_file(&root, "other/moved.bin", 512);
+
+    let mut store = PoolStore::open_in_memory().unwrap();
+    let root_id = store.upsert_root(&root).unwrap();
+    torrentd_pool::scan_root(&mut store, &root).unwrap();
+    add_torrent(
+        &mut store,
+        "aj",
+        "D",
+        None,
+        &[("D/a.bin", 256), ("D/b.bin", 512)],
+    );
+    torrentd_pool::match_all(&mut store).unwrap();
+    for state in [AdoptionState::Matched, AdoptionState::Shared] {
+        store
+            .set_adoption("aj", state, Some(root_id), Some(""), None, None, None)
+            .unwrap();
+        assert_delete_guards_hold(&store, root_id, &root);
+    }
+}
+
+/// `D/b.bin`, 512 bytes, is missing: a delete under `D` is refused for the
+/// area, and `other/moved.bin` is held back for its size, at planning and at
+/// apply.
+fn assert_delete_guards_hold(store: &PoolStore, root_id: i64, root: &Path) {
+    let refusal = |prefix: &str| {
+        let spec = PlanSpec::DeleteOrphans {
+            root_id,
+            prefix: prefix.into(),
+        };
+        build_plan(store, &spec, root_id, root).unwrap_err()
+    };
+    let area = refusal("D");
+    assert!(area.contains("not fully present"), "{area}");
+    let size = refusal("other");
+    assert!(size.contains("1 have the size"), "{size}");
+
+    let guard = torrentd_pool::plan::DeleteGuard::load(store, root_id, root).unwrap();
+    let area = guard.refusal("D/stray.bin", 7).unwrap();
+    assert!(area.contains("not fully present"), "{area}");
+    let size = guard.refusal("other/moved.bin", 512).unwrap();
+    assert!(size.contains("has the size"), "{size}");
+}
+
 /// Files gone from one directory are held as that directory until the stats
 /// are done, and each still counts.
 #[test]
