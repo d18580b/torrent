@@ -86,8 +86,9 @@ pub(super) fn apply_inner(
 
     if let Some(stuck) = steps.iter().find(|s| s.status == step_status::IN_PROGRESS) {
         // Written before the attempt and cleared by the outcome, so finding
-        // one here means a previous run died mid-batch. Whether each step
-        // happened is unknown, and both re-running and skipping one can
+        // one here means a previous run died mid-batch, cut a move's wait
+        // off, or could not write the outcome to the journal. Whether each
+        // step happened is unknown, and both re-running and skipping one can
         // destroy data.
         //
         // Park it in `failed` rather than leaving it `applying`: a human has
@@ -390,15 +391,23 @@ pub(super) fn apply_inner(
             // and stop: where every outcome lands the plan resumes from
             // there, and where one does not it is refused as unknown.
             let unrecorded = record_one_at_a_time(pool, plan_id, &recorded);
+            let resumes = stopping && unrecorded == 0;
+            // A stop has already logged that the plan resumes at the next
+            // boot, before its outcomes were written.
+            let next = if resumes {
+                "the plan resumes at the next boot"
+            } else {
+                "the plan is failed, and the next boot will not resume it"
+            };
             error!(
                 target: "torrentd::pool::apply",
                 plan_id,
                 steps = recorded.len(),
                 unrecorded,
                 error.cause = %e,
-                "stopping: the plan journal could not record a batch's outcomes",
+                "stopping: the plan journal could not record a batch's outcomes; {next}",
             );
-            if stopping && unrecorded == 0 {
+            if resumes {
                 return Ok(out);
             }
             // A step that failed on its own account is already counted.

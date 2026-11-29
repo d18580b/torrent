@@ -136,6 +136,32 @@ fn plan_status_of(pool: &PoolService, plan_id: i64) -> String {
     plan.unwrap().status
 }
 
+fn metered(pool: &PoolService) -> Arc<crate::metrics_sink::PromSink> {
+    let metrics = Arc::new(crate::metrics_sink::PromSink::new());
+    pool.set_metrics(metrics.clone());
+    metrics
+}
+
+/// What `run` returns, and what it logged.
+fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+    let log = crate::tracing_init::Buf::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = torrentd_engine::testing::with_subscriber(subscriber, run);
+    (out, log.text())
+}
+
+/// How many plan failures `metrics` counted as `step_failed`.
+fn step_failures(metrics: &crate::metrics_sink::PromSink) -> String {
+    let text = String::from_utf8(metrics.render()).unwrap();
+    let series = "torrentd_pool_plan_failures_total{kind=\"step_failed\"} ";
+    let count = text.lines().find_map(|l| l.strip_prefix(series));
+    count.unwrap_or("0").to_owned()
+}
+
 /// A batch whose outcomes cannot be recorded ends the plan there: `failed`,
 /// never `applied` over `in_progress` steps, with the next batch not run.
 /// Applied again it says what is unknown, and it can be discarded.
@@ -186,6 +212,7 @@ fn a_plan_whose_outcomes_land_one_at_a_time_resumes() {
     let dir = tempfile::tempdir().unwrap();
     let (pool, plan_id, orphans, other) = three_orphan_plan(dir.path());
     refuse_first_outcome_write(&other);
+    let metrics = metered(&pool);
 
     let (source, state) = engine_and_state();
     let out = apply(&pool, &source, &state, plan_id, &|| false).unwrap();
@@ -194,6 +221,7 @@ fn a_plan_whose_outcomes_land_one_at_a_time_resumes() {
         (3, 1, "failed"),
         "{out:?}"
     );
+    assert_eq!(step_failures(&metrics), "1");
     assert_eq!(statuses(&pool, plan_id), ["done", "done", "done"]);
     assert!(orphans.iter().all(|o| !o.exists()));
 
@@ -235,6 +263,7 @@ fn a_failed_step_is_counted_once_when_its_outcome_write_fails() {
     // Changed after the scan, so its delete is refused.
     std::fs::write(&orphans[1], vec![1u8; 16]).unwrap();
     refuse_outcomes(&other, "NEW.status = 'pending'");
+    let metrics = metered(&pool);
 
     let (source, state) = engine_and_state();
     let out = apply(&pool, &source, &state, plan_id, &|| false).unwrap();
@@ -243,6 +272,7 @@ fn a_failed_step_is_counted_once_when_its_outcome_write_fails() {
         (1, 1, "failed"),
         "{out:?}"
     );
+    assert_eq!(step_failures(&metrics), "1");
     assert_eq!(statuses(&pool, plan_id), ["done", "failed", "in_progress"]);
     let steps = pool.with_store(|st| st.plan_steps(plan_id)).unwrap();
     assert!(steps[1].error.is_some(), "the step's reason was lost");
@@ -258,11 +288,17 @@ fn a_shutdown_whose_outcomes_cannot_be_recorded_fails_the_plan() {
 
     let (source, state) = engine_and_state();
     let stop = || !orphans[0].exists();
-    let out = apply(&pool, &source, &state, plan_id, &stop).unwrap();
+    let metrics = metered(&pool);
+    let (out, log) = logged(|| apply(&pool, &source, &state, plan_id, &stop).unwrap());
     assert_eq!(
         (out.done, out.failed, out.status.as_str()),
         (1, 1, "failed"),
         "{out:?}"
+    );
+    assert_eq!(step_failures(&metrics), "1");
+    assert!(
+        log.contains("the plan is failed, and the next boot will not resume it"),
+        "{log}"
     );
     assert!(orphans[1].exists() && orphans[2].exists());
     assert_eq!(plan_status_of(&pool, plan_id), "failed");
@@ -278,11 +314,17 @@ fn a_shutdown_whose_outcomes_land_one_at_a_time_resumes_at_boot() {
 
     let (source, state) = engine_and_state();
     let stop = || !orphans[0].exists();
-    let out = apply(&pool, &source, &state, plan_id, &stop).unwrap();
+    let metrics = metered(&pool);
+    let (out, log) = logged(|| apply(&pool, &source, &state, plan_id, &stop).unwrap());
     assert_eq!(
         (out.done, out.failed, out.status.as_str()),
         (1, 0, "applying"),
         "{out:?}"
+    );
+    assert_eq!(step_failures(&metrics), "0");
+    assert!(
+        log.contains("outcomes; the plan resumes at the next boot"),
+        "{log}"
     );
     assert_eq!(statuses(&pool, plan_id), ["done", "pending", "pending"]);
     assert_eq!(plan_status_of(&pool, plan_id), "applying");

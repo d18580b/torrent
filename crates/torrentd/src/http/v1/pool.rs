@@ -1505,7 +1505,8 @@ pub enum PlanStatus {
     Applying,
     /// Every step is done.
     Applied,
-    /// Applying stopped at a failed step. Applying it again retries from the
+    /// Applying stopped at a failed step, or because the index refused to
+    /// record a batch's outcomes. Applying it again retries from the
     /// first step not done, unless a step is still `in_progress`: then every
     /// apply refuses it, and the only way on is to rescan, discard it, and
     /// build a new plan.
@@ -1533,7 +1534,8 @@ pub enum StepStatus {
     Pending,
     /// Attempted and not finished. Found on a plan nothing is applying, its
     /// outcome is unknown: a run died inside the batch of up to 64 delete
-    /// steps journalled with it, or a move's wait was cut off.
+    /// steps journalled with it, a move's wait was cut off, or the index
+    /// refused to record the outcome.
     /// Nothing marks it resolved, so every apply refuses the plan; a human
     /// inspects `src` (and `dst` for a move), rescans, discards the plan, and
     /// builds a new one.
@@ -2161,14 +2163,20 @@ pub struct ApplyOutcome {
     pub plan_id: i64,
     /// Steps performed by this apply.
     pub done: u32,
-    /// Steps that failed; an apply stops at the first.
+    /// Steps that failed; an apply stops at the first. An apply that stopped
+    /// with no step failed, because the index refused to record a batch's
+    /// outcomes, counts one here too.
     pub failed: u32,
     /// Steps already done by an earlier apply, and not repeated.
     pub skipped: u32,
     /// Where the plan stands now: `applied`; `failed` when a step failed —
-    /// the plan's steps then show which, and why; or `applying` when a
-    /// daemon shutdown stopped the apply between steps, which the next boot
-    /// re-drives.
+    /// the plan's steps then show which, and why — or when the index refused
+    /// to record a batch's outcomes; or `applying` when a daemon shutdown
+    /// stopped the apply between steps, which the next boot re-drives.
+    ///
+    /// For refused outcomes the daemon's log has the cause, and no step need
+    /// be `failed` or carry an `error`: each outcome is written again on its
+    /// own, and from the first refused again the steps stay `in_progress`.
     pub status: PlanStatus,
 }
 
@@ -2227,7 +2235,8 @@ fn applicable(status: PlanStatus) -> bool {
 /// large delete or a cross-device move can run for minutes. Each step is
 /// journalled before it is attempted, and applying stops at the first failure
 /// — answering `200` with `status: failed` and the plan's steps saying which
-/// and why. A `failed` plan can be applied again to retry, unless a step is
+/// and why — or when the index refuses to record a batch's outcomes, where no
+/// step need be `failed`. A `failed` plan can be applied again to retry, unless a step is
 /// still `in_progress`: its outcome is unknown, nothing marks it resolved, and
 /// every apply refuses the plan with `409`. Rescan, discard the plan, and
 /// build a new one.
