@@ -1259,6 +1259,53 @@ fn add_hybrid(store: &mut PoolStore, v1: &str, v2: &str, files: &[(&str, u64)]) 
     store.upsert_torrent(&t, 0).unwrap();
 }
 
+/// A torrent's part file beside its payload moves with it, under either
+/// name, but not another torrent's, nor one below the save path, where
+/// libtorrent never looks for it.
+#[test]
+fn a_relocate_takes_the_torrents_own_part_file_and_no_other() {
+    let (v1, v2) = ("ab".repeat(20), "cd".repeat(32));
+    let other = format!("seed/.{}.parts", "ef".repeat(20));
+    let cases = [
+        (format!("seed/.{v1}.parts"), true),
+        (format!("seed/.{}.parts", &v2[..40]), true),
+        (other, false),
+        (format!("seed/T/.{v1}.parts"), false),
+    ];
+    for (rel, moves) in cases {
+        for indexed in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            write_file(root, "seed/T/a.bin", 128);
+            if indexed {
+                write_file(root, &rel, 10);
+            }
+            let mut store = PoolStore::open_in_memory().unwrap();
+            let root_id = store.upsert_root(root).unwrap();
+            torrentd_pool::scan_root(&mut store, root).unwrap();
+            add_hybrid(&mut store, &v1, &v2, &[("T/a.bin", 128)]);
+            torrentd_pool::match_all(&mut store).unwrap();
+            // Seen by the walk of the disk alone.
+            write_file(root, &rel, 10);
+            let spec = PlanSpec::Relocate {
+                infohash: v1.clone(),
+                dest_root_id: root_id,
+                dest_rel: "new".into(),
+            };
+            let plan = build_plan(&store, &spec, root_id, root);
+            assert_eq!(plan.is_ok(), moves, "{rel} indexed={indexed}: {plan:?}");
+
+            // One already at the destination is never moved onto.
+            if moves {
+                let name = rel.strip_prefix("seed/").unwrap();
+                write_file(root, &format!("new/{name}"), 3);
+                let why = build_plan(&store, &spec, root_id, root).unwrap_err();
+                assert_eq!(why, format!("destination already contains {name}"));
+            }
+        }
+    }
+}
+
 /// The pieces of a torrent's unwanted files live in libtorrent's part file,
 /// which no file list names. Under any directory, a library torrent's is
 /// never an orphan; one named after no library torrent is.

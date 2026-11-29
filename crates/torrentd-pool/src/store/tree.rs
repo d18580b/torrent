@@ -369,7 +369,9 @@ impl PoolStore {
     ///
     /// An empty file at the path of one of this torrent's declared empty
     /// files is its own: the matcher claims no file without bytes, so it has
-    /// no claim row, yet it is part of the payload the rename carries.
+    /// no claim row, yet it is part of the payload the rename carries. So is
+    /// its part file ([`PoolStore::part_file_names`]), directly under
+    /// `prefix`, where libtorrent keeps it.
     ///
     /// Returns at most `limit` paths; the caller only needs enough to name one
     /// in the refusal.
@@ -387,6 +389,8 @@ impl PoolStore {
             format!("{}/", prefix.trim_end_matches('/'))
         };
         let upper = prefix_upper_bound(&like);
+        let parts = self.part_file_names(infohash)?;
+        let part = |i: usize| parts.get(i).map(|name| format!("{like}{name}"));
         let mut st = self.conn.prepare(
             "SELECT f.rel_path FROM file f
              WHERE f.root_id = ?1 AND f.rel_path >= ?2 AND f.rel_path < ?3
@@ -400,12 +404,22 @@ impl PoolStore {
                  WHERE t.infohash = ?4 AND t.size = 0 AND t.pad_file = 0
                    AND ?2 || t.rel_path = f.rel_path
                ))
+               AND f.rel_path IS NOT ?6 AND f.rel_path IS NOT ?7
              ORDER BY f.rel_path
              LIMIT ?5",
         )?;
-        let rows = st.query_map(params![root_id, like, upper, infohash, limit as i64], |r| {
-            r.get::<_, String>(0)
-        })?;
+        let rows = st.query_map(
+            params![
+                root_id,
+                like,
+                upper,
+                infohash,
+                limit as i64,
+                part(0),
+                part(1)
+            ],
+            |r| r.get::<_, String>(0),
+        )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
