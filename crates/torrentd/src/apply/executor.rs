@@ -384,6 +384,30 @@ pub(super) fn apply_inner(
             .collect();
         if let Err(e) = pool.with_store_mut(|s| s.set_steps_status(plan_id, &recorded)) {
             pool.note_store_error("set_steps_status", &e);
+            // Going on marked the plan `applied` over steps the journal still
+            // called `in_progress`, where nothing could apply, resume or
+            // discard it truthfully. Record what can be, one step at a time,
+            // and stop: where every outcome lands the plan resumes from
+            // there, and where one does not it is refused as unknown.
+            let unrecorded = record_one_at_a_time(pool, plan_id, &recorded);
+            error!(
+                target: "torrentd::pool::apply",
+                plan_id,
+                steps = recorded.len(),
+                unrecorded,
+                error.cause = %e,
+                "stopping: the plan journal could not record a batch's outcomes",
+            );
+            if stopping && unrecorded == 0 {
+                return Ok(out);
+            }
+            // A step that failed on its own account is already counted.
+            if !halted {
+                out.failed += 1;
+                pool.count("pool_plan_failures_total", &[("kind", "step_failed")]);
+            }
+            out.status = plan_status::FAILED.to_string();
+            break;
         }
         if stopping {
             return Ok(out);
@@ -406,6 +430,23 @@ pub(super) fn apply_inner(
         "plan applied",
     );
     Ok(out)
+}
+
+/// Record a batch's outcomes a commit each, after the one commit for all of
+/// them failed, up to the first that cannot be written. Returns how many were
+/// left unrecorded: those steps stay `in_progress`, outcome unknown.
+fn record_one_at_a_time(
+    pool: &PoolService,
+    plan_id: i64,
+    outcomes: &[(i64, &str, Option<&str>)],
+) -> usize {
+    for (i, &(seq, status, error)) in outcomes.iter().enumerate() {
+        if let Err(e) = pool.with_store(|s| s.set_step_status(plan_id, seq, status, error)) {
+            pool.note_store_error("set_step_status", &e);
+            return outcomes.len() - i;
+        }
+    }
+    0
 }
 
 /// The most delete steps one journal batch holds.
