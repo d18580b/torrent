@@ -792,7 +792,9 @@ for a in $cargo_args -- $test_args; do
   set -- "$@" --cargo-test-arg="$a"
 done
 status=0
-mise run mutants-run -- --workspace "$@" || status=$?
+# A suite takes minutes, so a hung mutant is cut off at twice the baseline's
+# time rather than cargo-mutants' default five.
+mise run mutants-run -- --workspace --timeout-multiplier 2 "$@" || status=$?
 mise run mutants-verdict "$status"
 '''
 
