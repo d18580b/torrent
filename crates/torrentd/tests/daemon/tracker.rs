@@ -461,9 +461,9 @@ impl Daemon {
         assert!((200..300).contains(&code), "{code} {body}");
     }
 
-    /// Hold `ih`'s next announce to the interval a reply that names none
-    /// gets, half an hour: a tracker that answered, however badly, is not
-    /// retried on the short backoff of one that did not answer.
+    /// Hold `ih`'s next announce to the interval an HTTP reply that names none
+    /// gets, half an hour. A `200` is given it however bad its body; a redirect
+    /// loop and a UDP refusal are retried on the short backoff instead.
     fn assert_retry_scheduled(&self, ih: &str) {
         let path = format!("/v1/torrents/{ih}/trackers");
         let (code, body) = http(&self.addr, "GET", &path, None);
@@ -478,21 +478,33 @@ impl Daemon {
         assert!((1500..=1810).contains(&wait), "the retry is in {wait} s");
     }
 
-    /// Wait for a second announce of `ih` to `tracker`, and hold it to the
-    /// retry of a failed one: still the `started` the tracker never accepted,
-    /// and no sooner than libtorrent's first backoff after the first.
-    fn assert_retried(&self, tracker: &Tracker, ih: &str) {
-        poll("the retry", Duration::from_secs(60), || {
-            (tracker.of(ih).len() >= 2).then_some(())
+    /// Wait for a request past the `first` ones in `announces`, which were the
+    /// first announce, and hold it to the retry of a failed one: still the
+    /// `started` the tracker never accepted, and no sooner than libtorrent's
+    /// first backoff after them.
+    fn assert_retried(&self, first: usize, announces: impl Fn() -> Vec<Announce>) {
+        let seen = poll("the retry", Duration::from_secs(60), || {
+            let seen = announces();
+            (seen.len() > first).then_some(seen)
         });
-        let seen = tracker.of(ih);
-        let waited = seen[1].at - seen[0].at;
-        // A second's grace: libtorrent's clock is in whole seconds here.
+        let waited = seen[first].at - seen[first - 1].at;
+        // Two seconds' grace: libtorrent's clock is in whole seconds here, and
+        // it announces up to a second before one is due.
         assert!(
-            waited >= FIRST_RETRY - Duration::from_secs(1),
+            waited >= FIRST_RETRY - Duration::from_secs(2),
             "retried after only {waited:?}"
         );
-        assert_eq!(seen[1].event, "started", "{seen:?}");
+        assert_eq!(seen[first].event, "started", "{seen:?}");
+    }
+
+    /// Wait for `failures` announces to have failed, then hold the log to one
+    /// line. The count is raised after the line is written, so a daemon that
+    /// warned on the last failure too has already said so.
+    fn assert_one_line_for(&self, failures: usize) {
+        poll("the failures", Duration::from_secs(60), || {
+            (self.tracker_alerts("error") >= failures as f64).then_some(())
+        });
+        assert_eq!(self.log_lines(FAILED), 1, "one line for the streak");
     }
 }
 
@@ -533,9 +545,9 @@ fn a_hanging_tracker_is_timed_out_and_retried() {
     });
     daemon.assert_seeding(&ih);
     daemon.wait_tracker(&ih, "error", Duration::from_secs(40));
-    daemon.assert_retried(&tracker, &ih);
+    daemon.assert_retried(1, || tracker.of(&ih));
+    daemon.assert_one_line_for(2);
     daemon.assert_seeding(&ih);
-    assert_eq!(daemon.log_lines(FAILED), 1, "one line for the streak");
 
     // A tracker that answers again is working again.
     tracker.now(|_| Answer::Body(ok_reply()));
@@ -544,7 +556,8 @@ fn a_hanging_tracker_is_timed_out_and_retried() {
 }
 
 /// A redirect is followed with the announce's query intact; one that leads
-/// back to itself is given up on, and is then a failure like any other.
+/// back to itself is given up on, and is then a failure retried on the backoff
+/// like any other, with one log line for the streak.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
 fn a_redirect_is_followed_and_a_redirect_loop_is_not() {
@@ -570,8 +583,9 @@ fn a_redirect_is_followed_and_a_redirect_loop_is_not() {
     daemon.wait_tracker(&ih, "error", Duration::from_secs(40));
     let hops = looping.of(&ih).len();
     assert!((2..=6).contains(&hops), "{hops} requests for one announce");
+    daemon.assert_retried(hops, || looping.of(&ih));
+    daemon.assert_one_line_for(2);
     daemon.assert_seeding(&ih);
-    assert_eq!(daemon.log_lines(FAILED), 1);
     daemon.stop();
 }
 
@@ -618,7 +632,8 @@ fn malformed_replies_fail_the_announce_and_nothing_else() {
 }
 
 /// Announces over UDP: accepted, the seed's counters and events are what the
-/// tracker reads; refused, the tracker's reason is what the API reports.
+/// tracker reads; refused, the API reports a failure with a message (not the
+/// tracker's own words, #842), and the announce is retried on the backoff.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
 fn a_udp_tracker_is_announced_to_and_its_refusal_reported() {
@@ -632,8 +647,9 @@ fn a_udp_tracker_is_announced_to_and_its_refusal_reported() {
     daemon.wait_tracker(&ih, "working", Duration::from_secs(20));
     let message = daemon.wait_tracker(&refused, "error", Duration::from_secs(20));
     assert!(!message.is_empty(), "the refusal says something");
+    daemon.assert_retried(1, || refuses.announces());
+    daemon.assert_one_line_for(2);
     daemon.assert_seeding(&refused);
-    assert_eq!(daemon.log_lines(FAILED), 1);
 
     // Paused rather than stopped with the daemon: a session that is closing
     // loses its UDP `stopped` announce.
