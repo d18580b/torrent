@@ -15,6 +15,7 @@ use std::sync::Weak;
 
 use parking_lot::Mutex;
 use torrentd_engine::EngineError;
+use torrentd_engine::GatewayEpoch;
 use torrentd_engine::InfoHash;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::ProfileConfig;
@@ -77,10 +78,13 @@ pub struct ProfileHealth {
     /// Current NAT-PMP-negotiated listening port (natpmp profiles only; `None`
     /// for static profiles).
     pub forwarded_port: Option<u16>,
-    /// Last gateway epoch seen for this profile's mapping (natpmp only; `0` when
-    /// unknown). A drop in this value across renewals means the gateway
-    /// rebooted (RFC 6886 §3.6).
-    pub forwarded_epoch: u32,
+    /// Last gateway epoch seen for this profile's mapping, and when (natpmp
+    /// only; `None` when unknown): what the next renewal's is judged against
+    /// (`torrentd_engine::port_forward::gateway_rebooted`).
+    pub forwarded_epoch: Option<GatewayEpoch>,
+    /// The lease the gateway holds for this profile's mapping (natpmp only;
+    /// `None` when unknown): what a renewal's retry timing is derived from.
+    pub forwarded_lease: Option<ForwardedLease>,
     /// Whether the last port-forward renewal succeeded. Always `true` for
     /// static profiles (nothing to renew).
     pub port_forward_ok: bool,
@@ -102,6 +106,32 @@ impl ProfileHealth {
         let added = paused.into_iter().filter(|ih| counted.insert(*ih)).count() as u64;
         self.paused_for_vpn += added;
         added
+    }
+}
+
+/// A NAT-PMP lease, as its client may count on it: when each of its mappings
+/// lapses, counted from before the request that was granted it was sent, so
+/// never later than the gateway's own count. On tokio's clock, the renewal
+/// loop's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardedLease {
+    pub tcp: tokio::time::Instant,
+    /// `None` when UDP is not mapped. Differs from `tcp` when a renewal of the
+    /// pair was answered for TCP alone.
+    pub udp: Option<tokio::time::Instant>,
+}
+
+impl ForwardedLease {
+    /// How long until the first of the mappings that stand at `now` lapses;
+    /// zero when none does.
+    pub fn left(&self, now: tokio::time::Instant) -> std::time::Duration {
+        [Some(self.tcp), self.udp]
+            .into_iter()
+            .flatten()
+            .map(|end| end.saturating_duration_since(now))
+            .filter(|left| !left.is_zero())
+            .min()
+            .unwrap_or_default()
     }
 }
 
@@ -232,6 +262,7 @@ impl ProfileEntry {
         // `None` for a host profile, which has no tunnel to lose.
         tunnel_ip: Option<IpAddr>,
         forwarded_port: Option<u16>,
+        // As of now: the negotiation has just read it. 0 is none known.
         forwarded_epoch: u32,
     ) -> Self {
         Self {
@@ -246,7 +277,8 @@ impl ProfileEntry {
                 fence_generation: 0,
                 fence_reason: None,
                 forwarded_port,
-                forwarded_epoch,
+                forwarded_epoch: (forwarded_epoch != 0).then(|| GatewayEpoch::now(forwarded_epoch)),
+                forwarded_lease: None,
                 port_forward_ok: true,
             }),
             resuming: Mutex::new(None),

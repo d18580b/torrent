@@ -173,7 +173,7 @@ def capture(iface, path):
             out.write(("%s %s %d %s %d %s" % (name, src, sport, dst, dport, extra)).rstrip() + "\n")
 
 
-def natpmp_gateway(addr, log, first_port="40000", hold_attempts="5"):
+def natpmp_gateway(addr, log, first_port="40000", hold_attempts="4"):
     """A NAT-PMP gateway (RFC 6886) that changes the port on every renewal,
     and answers each renewal only at its client's `hold_attempts`th attempt.
 
@@ -183,8 +183,11 @@ def natpmp_gateway(addr, log, first_port="40000", hold_attempts="5"):
     TCP and UDP, is answered only when it has arrived `hold_attempts` times,
     which holds a renewal on the wire for most of the client's retransmit
     budget. The UDP answer repeats the TCP port. A delete (lifetime 0) is
-    answered at once. It is Proton's gateway: a mapping request other than
-    external 1, internal 0 is refused at once (result 2).
+    answered at once. Each lease is one second, over before the
+    answer that grants it goes out: a client with some of its lease left keeps
+    time for a retry and sends fewer attempts, so only one with none left sends
+    them all. It is Proton's gateway: a mapping request other than external 1,
+    internal 0 is refused at once (result 2).
 
     `log` gets one line per renewal, in seconds since the epoch:
     `exchange <begin> <end> <port>`, from the first sight of its TCP request
@@ -229,7 +232,7 @@ def natpmp_gateway(addr, log, first_port="40000", hold_attempts="5"):
                 mapped = port
             epoch = int(time.time() - epoch_base) + 1
             s.sendto(
-                struct.pack("!BBHIHHI", 0, 128 + op, 0, epoch, internal, mapped, lifetime and 4),
+                struct.pack("!BBHIHHI", 0, 128 + op, 0, epoch, internal, mapped, lifetime and 1),
                 peer,
             )
             if op == 1 and lifetime:

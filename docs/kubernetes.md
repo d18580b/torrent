@@ -436,6 +436,11 @@ metrics:
 Each profile's identity, port and tracker domains must stay distinct from
 every other's ([running.md §5, *Account isolation*](running.md#account-isolation)).
 
+A `natpmp` profile renews its port while the pod runs, and a 60 s lease
+outlasts a gateway or tunnel silent for 29 s
+([operations.md, *The NAT-PMP lease margin*](operations.md#the-nat-pmp-lease-margin)).
+A pod paused or starved of CPU for longer than that loses the mapping.
+
 ### Observability wiring
 
 - **`ServiceMonitor`** (`metrics.serviceMonitor`): scrapes `/metrics` with the

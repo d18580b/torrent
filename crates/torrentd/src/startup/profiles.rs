@@ -3,6 +3,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::broadcast;
 use torrentd_engine::MetricsSink;
@@ -23,6 +24,7 @@ use super::shutdown_requested;
 use crate::config::Config;
 use crate::profile_registry::BootFailure;
 use crate::profile_registry::FailedProfile;
+use crate::profile_registry::ForwardedLease;
 use crate::profile_registry::ProfileEntry;
 use crate::vpn_cmd::Verdict;
 
@@ -316,6 +318,7 @@ where
     let mut tunnel_v6: Vec<std::net::Ipv6Addr> = Vec::new();
     let mut forwarded_port: Option<u16> = None;
     let mut forwarded_epoch: u32 = 0;
+    let mut forwarded_lease: Option<ForwardedLease> = None;
     let mut session_state: Option<Vec<u8>> = None;
     // Dropped, and so stopped, on every path that fails the profile.
     let mut tracker_proxy: Option<crate::vpn::tracker_dns::TrackerProxy> = None;
@@ -510,6 +513,7 @@ where
                     };
                     let req =
                         p.port_map_request(gateway, ip, crate::port_forward_monitor::LEASE_SECS);
+                    let asked = tokio::time::Instant::now();
                     match forwarder.map(&req) {
                         Ok(m) if held.ports.contains(&m.port) => {
                             // Two gateways assign ports independently. A
@@ -525,9 +529,14 @@ where
                             ));
                         }
                         Ok(m) => {
-                            info!(profile_id = %p.id, tunnel_ip = %ip, gateway = %gateway, forwarded_port = m.port, gateway_epoch = m.epoch, "NAT-PMP port negotiated");
+                            info!(profile_id = %p.id, tunnel_ip = %ip, gateway = %gateway, forwarded_port = m.port, gateway_epoch = m.epoch.secs, "NAT-PMP port negotiated");
                             forwarded_port = Some(m.port);
-                            forwarded_epoch = m.epoch;
+                            forwarded_epoch = m.epoch.secs;
+                            let until = asked + Duration::from_secs(m.lifetime_secs.into());
+                            forwarded_lease = Some(ForwardedLease {
+                                tcp: until,
+                                udp: m.udp_mapped.then_some(until),
+                            });
                             m.port
                         }
                         Err(e) => {
@@ -665,16 +674,15 @@ where
             if let Some(proxy) = tracker_proxy {
                 proxy.keep();
             }
-            Ok((
-                ProfileEntry::new(
-                    p.clone(),
-                    engine,
-                    tunnel_ip,
-                    forwarded_port,
-                    forwarded_epoch,
-                ),
-                tunnel_v6,
-            ))
+            let entry = ProfileEntry::new(
+                p.clone(),
+                engine,
+                tunnel_ip,
+                forwarded_port,
+                forwarded_epoch,
+            );
+            entry.update_health(|h| h.forwarded_lease = forwarded_lease);
+            Ok((entry, tunnel_v6))
         }
         Err(e) => {
             error!(
@@ -1056,7 +1064,11 @@ mod profile_construction_tests {
         );
         let health = out.up[0].health();
         assert_eq!(health.forwarded_port, Some(51413));
-        assert_eq!(health.forwarded_epoch, 77);
+        assert_eq!(health.forwarded_epoch.map(|e| e.secs), Some(77));
+        let lease = health.forwarded_lease.expect("the negotiated lease");
+        let left = lease.left(tokio::time::Instant::now());
+        assert!(left > Duration::from_secs(30) && left <= Duration::from_secs(60));
+        assert_eq!(lease.udp, Some(lease.tcp));
         assert_eq!(health.tunnel_ip, Some(TUNNEL_IP));
     }
 
