@@ -1047,3 +1047,259 @@ fn a_rescan_with_the_root_or_payload_gone_keeps_a_loaded_torrent_adopted() {
     sigterm(&child.0);
     assert_exits_zero(&mut child.0, Duration::from_secs(30));
 }
+
+/// Preloaded into a daemon: appends `fsync PATH` and `remove PATH` to the
+/// file `TRACE_LOG` names, as the calls are made. With `TRACE_HOLD` set, the
+/// removal of that path happens and then never returns; with `TRACE_FAIL`
+/// set, an fsync of a path containing it fails with EIO.
+const TRACE_C: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void note(const char *what, const char *path) {
+    const char *log = getenv("TRACE_LOG");
+    char line[8192];
+    int n = snprintf(line, sizeof line, "%s %s\n", what, path);
+    int fd = log ? open(log, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600) : -1;
+    if (fd < 0) return;
+    if (write(fd, line, n) != n) abort();
+    close(fd);
+}
+
+int fsync(int fd) {
+    int (*real)(int) = (int (*)(int))dlsym(RTLD_NEXT, "fsync");
+    char link[64], path[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, sizeof path - 1);
+    path[n < 0 ? 0 : n] = 0;
+    const char *fail = getenv("TRACE_FAIL");
+    if (fail && strstr(path, fail)) { errno = EIO; return -1; }
+    int r = real(fd);
+    if (r == 0) note("fsync", path);
+    return r;
+}
+
+int remove(const char *path) {
+    int (*real)(const char *) = (int (*)(const char *))dlsym(RTLD_NEXT, "remove");
+    note("remove", path);
+    int r = real(path);
+    const char *hold = getenv("TRACE_HOLD");
+    if (hold && strcmp(hold, path) == 0) for (;;) pause();
+    return r;
+}
+"#;
+
+/// A library adopted by a real daemon, with a second root on another
+/// filesystem (`/dev/shm`) to relocate a torrent to, and the tracer.
+struct CrossDevice {
+    tmp: tempfile::TempDir,
+    other: tempfile::TempDir,
+    addr: String,
+    cfg: std::path::PathBuf,
+    trace: std::path::PathBuf,
+    ih: String,
+    data: Vec<u8>,
+}
+
+impl CrossDevice {
+    fn new() -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        let p = tmp.path();
+        let dev = |p: &std::path::Path| std::fs::metadata(p).unwrap().dev();
+        assert_ne!(
+            dev(p),
+            dev(other.path()),
+            "TMPDIR must be on another filesystem than /dev/shm"
+        );
+        std::fs::create_dir_all(p.join("pool/old")).unwrap();
+        std::fs::create_dir_all(p.join("library")).unwrap();
+        // Over one read buffer of the copy, and not a multiple of it.
+        let data = support::payload(3, (5 << 20) + 12_345);
+        std::fs::write(p.join("pool/old/a"), &data).unwrap();
+        let torrent = support::single_file_torrent("a", &data, 1 << 18);
+        std::fs::write(p.join("library/t.torrent"), &torrent).unwrap();
+        let ih = libtorrent_safe::info_hash_from_torrent(&torrent)
+            .unwrap()
+            .to_hex();
+
+        let addr = free_http();
+        let cfg = write_config(p, free_port(), &addr);
+        let mut text = std::fs::read_to_string(&cfg).unwrap();
+        text.push_str(&format!(
+            "\n[pool]\nroots = [\"{}\", \"{}\"]\nlibrary_dir = \"{}\"\nallow_mutations = true\n",
+            p.join("pool").display(),
+            other.path().display(),
+            p.join("library").display()
+        ));
+        std::fs::write(&cfg, text).unwrap();
+
+        let trace = p.join("trace.so");
+        let source = p.join("trace.c");
+        std::fs::write(&source, TRACE_C).unwrap();
+        let built = Command::new("cc")
+            .args(["-shared", "-fPIC", "-O1", "-o"])
+            .arg(&trace)
+            .arg(&source)
+            .arg("-ldl")
+            .status()
+            .expect("run cc");
+        assert!(built.success(), "cc could not build the tracer");
+        Self {
+            tmp,
+            other,
+            addr,
+            cfg,
+            trace,
+            ih,
+            data,
+        }
+    }
+
+    fn src(&self) -> std::path::PathBuf {
+        self.tmp.path().join("pool/old/a")
+    }
+
+    fn dst(&self) -> std::path::PathBuf {
+        self.other.path().join("new/a")
+    }
+
+    /// Spawn the daemon under the tracer, with `env` set.
+    fn traced(&self, log: &DaemonLog, env: &[(&str, &std::path::Path)]) -> Running {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_torrentd"));
+        cmd.arg("--config")
+            .arg(&self.cfg)
+            .env("LD_PRELOAD", &self.trace)
+            .env("TRACE_LOG", self.tmp.path().join("trace.log"))
+            .envs(env.iter().copied())
+            .stdout(log.stdio())
+            .stderr(log.stdio());
+        let child = Running(cmd.spawn().expect("spawn daemon"));
+        wait_healthy(&self.addr);
+        child
+    }
+
+    /// Scan, adopt, wait until it seeds, and build the relocate plan.
+    fn adopt_and_plan(&self) -> i64 {
+        let addr = &self.addr;
+        let (code, body) = http(addr, "POST", "/v1/pool/scan", None);
+        assert_eq!(code, 200, "{body}");
+        let (code, body) = http(
+            addr,
+            "POST",
+            "/v1/pool/adoptions",
+            Some(&format!(
+                "{{\"profile_id\":\"{PROFILE}\",\"selector\":{{\"kind\":\"infohashes\",\
+                 \"infohashes\":[\"{}\"]}}}}",
+                self.ih
+            )),
+        );
+        assert_eq!(code, 200, "{body}");
+        poll("the adoption to seed", Duration::from_secs(60), || {
+            (torrent_phase(addr, &self.ih).as_deref() == Some("seeding")
+                && pool_state(addr, &self.ih).as_deref() == Some("adopted"))
+            .then_some(())
+        });
+        let (code, body) = http(addr, "GET", "/v1/pool", None);
+        assert_eq!(code, 200, "{body}");
+        let pool: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let root_id = pool["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"].as_str() == self.other.path().to_str())
+            .and_then(|r| r["root_id"].as_i64())
+            .unwrap_or_else(|| panic!("no root for /dev/shm: {body}"));
+        let (code, body) = http(
+            addr,
+            "POST",
+            "/v1/pool/plans",
+            Some(&format!(
+                "{{\"kind\":\"relocate\",\"infohash\":\"{}\",\"dest_root_id\":{root_id},\
+                 \"dest_rel\":\"new\"}}",
+                self.ih
+            )),
+        );
+        assert_eq!(code, 201, "{body}");
+        let plan: serde_json::Value = serde_json::from_str(&body).unwrap();
+        plan["id"].as_i64().unwrap()
+    }
+
+    fn apply(&self, plan_id: i64) -> (u16, String) {
+        http_body_within(
+            &self.addr,
+            "POST",
+            &format!("/v1/pool/plans/{plan_id}/apply"),
+            "{}",
+            Duration::from_secs(120),
+        )
+    }
+
+    fn trace_lines(&self) -> Vec<String> {
+        std::fs::read_to_string(self.tmp.path().join("trace.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Across filesystems libtorrent copies a file and then removes its source.
+/// The copy, and every directory entry that leads to it, is on disk before
+/// the source goes, or a power loss between the two leaves neither.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_cross_device_relocate_syncs_the_copy_before_it_removes_the_source() {
+    let lib = CrossDevice::new();
+    let log = DaemonLog::new(lib.tmp.path());
+    let child = lib.traced(&log, &[]);
+    let plan_id = lib.adopt_and_plan();
+    let (code, body) = lib.apply(plan_id);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("\"status\":\"applied\""), "{body}");
+    assert!(!lib.src().exists());
+    assert_eq!(std::fs::read(lib.dst()).unwrap(), lib.data);
+
+    let lines = lib.trace_lines();
+    let removed = format!("remove {}", lib.src().display());
+    let at = lines
+        .iter()
+        .position(|l| *l == removed)
+        .unwrap_or_else(|| panic!("the source's removal was not traced: {lines:#?}"));
+    for path in [
+        lib.dst().as_path(),
+        lib.dst().parent().unwrap(),
+        lib.other.path(),
+    ] {
+        let synced = format!("fsync {}", path.display());
+        assert!(
+            lines[..at].contains(&synced),
+            "{} was not fsynced before the source was removed: {lines:#?}",
+            path.display(),
+        );
+    }
+    child.stop();
+}
+
+/// A copy that cannot be made durable fails the move, and the source stays.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_cross_device_relocate_whose_copy_cannot_be_synced_keeps_the_source() {
+    let lib = CrossDevice::new();
+    let log = DaemonLog::new(lib.tmp.path());
+    let child = lib.traced(&log, &[("TRACE_FAIL", &lib.dst())]);
+    let plan_id = lib.adopt_and_plan();
+    let (_, body) = lib.apply(plan_id);
+    assert!(body.contains("\"status\":\"failed\""), "{body}");
+    assert_eq!(std::fs::read(lib.src()).unwrap(), lib.data);
+    let removed = format!("remove {}", lib.src().display());
+    assert!(!lib.trace_lines().contains(&removed));
+    child.stop();
+}
