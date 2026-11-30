@@ -38,6 +38,8 @@ mod import;
 mod lifecycle;
 #[path = "daemon/pool.rs"]
 mod pool;
+#[path = "daemon/relocate.rs"]
+mod relocate;
 #[path = "daemon/restarts.rs"]
 mod restarts;
 #[path = "daemon/serving.rs"]

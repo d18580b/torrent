@@ -161,7 +161,13 @@ pub(super) fn move_torrent(
     // success reported a *failed* move as a completed plan step, and the
     // resume path then never retried it because the step said done.
     let held_at = || session_save_path(&*engine, &st);
-    let moved_to = await_storage_move(state, &hash, &step.src, dst, &held_at, stop)?;
+    let moved_to = match await_storage_move(state, &hash, &step.src, dst, &held_at, stop) {
+        Ok(moved_to) => moved_to,
+        Err(MoveFailure::Step(StepFailure::Failed(why))) => {
+            return Err(after_failed_move(&present, &parts, src, Path::new(dst), why, stop).into())
+        }
+        Err(e) => return Err(e),
+    };
     record_moved(pool, &st.profile_id, &infohash, &moved_to);
     // libtorrent serves from the new path either way, so the base and save
     // path above follow it; but a file it skipped is still at the source and
@@ -202,6 +208,145 @@ impl From<&str> for MoveFailure {
     fn from(e: &str) -> Self {
         MoveFailure::Step(e.into())
     }
+}
+
+/// What the step ends as once libtorrent reported that it could not move the
+/// payload, for `why`, with its copies at `dst` removed.
+///
+/// libtorrent renames back what it had renamed, ignoring a rename it cannot
+/// undo, and leaves what it had copied. A file it did not bring back is no
+/// longer where a retry would move it from, so that is an unknown outcome,
+/// and nothing is removed. With every file (`present`) at the source, what is
+/// at `dst` is what it copied: none of the torrent's files was there before
+/// the move. Left there, they hold the space a full target lacks, and refuse
+/// every retry as a destination that already contains them.
+///
+/// Only a file shown to be such a copy is removed ([`remove_copy`]). One that
+/// is not is kept and named.
+fn after_failed_move(
+    present: &[String],
+    parts: &[String],
+    src: &Path,
+    dst: &Path,
+    why: String,
+    stop: StopCheck<'_>,
+) -> StepFailure {
+    if let Some(rel) = present
+        .iter()
+        .find(|rel| src.join(rel).symlink_metadata().is_err())
+    {
+        return StepFailure::Unknown(format!(
+            "outcome unknown: {why}; and {rel}, which was at {} before the move, is no longer \
+             there. {}",
+            src.display(),
+            unknown_outcome_remedy(&src.display().to_string(), Some(&dst.display().to_string())),
+        ));
+    }
+    let mut kept = None;
+    for rel in present.iter().chain(parts) {
+        if let Err(e) = remove_copy(&src.join(rel), &dst.join(rel), stop) {
+            warn!(
+                target: "torrentd::pool::apply",
+                path = %dst.join(rel).display(),
+                error.cause = %e,
+                "could not remove what a failed move left at the destination",
+            );
+            kept.get_or_insert((rel, e));
+        }
+    }
+    StepFailure::Failed(match kept {
+        None => why,
+        Some((rel, e)) => format!(
+            "{why}. The payload is still at {}, but {rel} was left at {} ({e}); remove it \
+             there before trying again",
+            src.display(),
+            dst.display(),
+        ),
+    })
+}
+
+/// Remove `copy` where it is a copy of `of`, whole or cut short: another file
+/// than `of`, no longer, whose bytes are those of `of` up to some point and
+/// zero past it, as the shim's copy gives a file its size before its bytes.
+/// Every byte removed is then one `of` still has. A `copy` that does not
+/// exist is none to remove; any other is kept, and is an error.
+///
+/// The bytes are compared because nothing else tells libtorrent's copy from a
+/// file someone put there while it ran, which it skips without a word.
+fn remove_copy(of: &Path, copy: &Path, stop: StopCheck<'_>) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let kept = |why: &str| Err(std::io::Error::other(why.to_owned()));
+    let there = match copy.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        md => md?,
+    };
+    if !there.is_file() || !of.symlink_metadata()?.is_file() {
+        return kept("it and the source's are not both regular files");
+    }
+    let open = |p: &Path| {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(p)
+    };
+    let (source, found) = (open(of)?, open(copy)?);
+    let (of_md, copy_md) = (source.metadata()?, found.metadata()?);
+    let id = |md: &std::fs::Metadata| (md.dev(), md.ino());
+    if id(&of_md) == id(&copy_md) {
+        return kept("it is the source's own file");
+    }
+    if copy_md.len() > of_md.len() {
+        return kept("it is longer than the source's");
+    }
+    if !is_cut_short_copy(&source, &found, copy_md.len(), stop)? {
+        return kept("it holds something the source's does not");
+    }
+    if id(&copy.symlink_metadata()?) != id(&copy_md) {
+        return kept("it was replaced while it was being compared");
+    }
+    std::fs::remove_file(copy)
+}
+
+/// Whether the first `len` bytes of `copy` are those of `of` up to some point
+/// and zero past it. An error once `stop` is latched: a payload can take far
+/// longer to read than a shutdown waits.
+fn is_cut_short_copy(
+    of: &std::fs::File,
+    copy: &std::fs::File,
+    len: u64,
+    stop: StopCheck<'_>,
+) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let mut ours = vec![0; 1 << 20];
+    let mut theirs = vec![0; 1 << 20];
+    let mut cut = false;
+    let mut at = 0;
+    while at < len {
+        if stop() {
+            return Err(std::io::Error::other(
+                "the daemon shut down before it was shown to be a copy",
+            ));
+        }
+        let n = usize::try_from(len - at).map_or(ours.len(), |left| left.min(ours.len()));
+        let (ours, theirs) = (&mut ours[..n], &mut theirs[..n]);
+        of.read_exact_at(ours, at)?;
+        copy.read_exact_at(theirs, at)?;
+        let same = if cut {
+            0
+        } else {
+            ours.iter()
+                .zip(theirs.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        cut |= same < n;
+        if theirs[same..].iter().any(|b| *b != 0) {
+            return Ok(false);
+        }
+        at += n as u64;
+    }
+    Ok(true)
 }
 
 /// Where the session of `st` says it holds the torrent, if it can say.

@@ -264,7 +264,7 @@ fn start(cfg: &std::path::Path, log: &DaemonLog) -> Running {
 }
 
 /// SIGKILL `child` and reap it: no drain, nothing after this runs.
-fn sigkill(mut child: Running) {
+pub(super) fn sigkill(mut child: Running) {
     child.0.kill().unwrap();
     let status = child.0.wait().unwrap();
     assert_eq!(
