@@ -70,6 +70,9 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+#[path = "vpn_netns_e2e/lost_listener.rs"]
+mod lost_listener;
+
 /// Set in the re-run that is inside the namespace.
 const IN_NAMESPACE: &str = "TORRENTD_TEST_VPN_NETNS_E2E";
 

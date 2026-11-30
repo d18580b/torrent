@@ -572,6 +572,9 @@ fn finds_this_process_s_tcp_and_udp_sockets_on_an_endpoint() {
     let at = tcp.local_addr().unwrap();
     let udp = UdpSocket::bind(at).unwrap();
 
+    // Held to no device, so counted whichever the tunnel's is.
+    assert!(listening_on(at, "wg0").unwrap());
+
     let mut found = sockets_at(at).unwrap();
     found.sort_by_key(|s| s.kind);
     assert_eq!(

@@ -392,6 +392,9 @@ What the daemon does with the port:
   it and **every torrent in the profile reannounces at once**, so trackers
   learn the new port within seconds rather than at their next scheduled
   announce, which may be up to an hour away.
+- A renewal that answers the same port checks that the session still listens
+  on it. Where it does not, `torrentd_profile_port_forward_up` reads 0, and
+  the daemon reopens the listener, again every few seconds until it holds.
 
 The requests are the ones Proton documents, `natpmpc -a 1 0 tcp 60 -g
 10.2.0.1` and the same for `udp`, repeated to renew. `natpmpc -a` takes the

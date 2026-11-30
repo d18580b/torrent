@@ -263,6 +263,26 @@ pub fn sockets_at(endpoint: SocketAddr) -> io::Result<Vec<BoundSocket>> {
     Ok(found)
 }
 
+/// Whether this process listens for peers on `endpoint` through `iface`: a
+/// listening TCP socket and a UDP one, which libtorrent opens together. A
+/// socket held to another device is not one of them, since two tunnels can
+/// hold one address; a socket held to none is, since the kernel may refuse
+/// the binding and the session keeps the socket.
+pub fn listening_on(endpoint: SocketAddr, iface: &str) -> io::Result<bool> {
+    let (mut tcp, mut udp) = (false, false);
+    each_socket_at(endpoint, |fd| {
+        if !is_listening(fd) || bound_device(fd).is_some_and(|d| d != iface) {
+            return;
+        }
+        match sockopt_int(fd, libc::SO_TYPE) {
+            Some(libc::SOCK_STREAM) => tcp = true,
+            Some(libc::SOCK_DGRAM) => udp = true,
+            _ => {}
+        }
+    })?;
+    Ok(tcp && udp)
+}
+
 /// Call `f` with each descriptor in `/proc/self/fd` that is a socket whose
 /// local address is `endpoint`.
 fn each_socket_at(endpoint: SocketAddr, mut f: impl FnMut(libc::c_int)) -> io::Result<()> {

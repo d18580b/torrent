@@ -25,11 +25,254 @@ fn port_free(_: u16) -> bool {
 
 const TUNNEL: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2));
 
+/// A listen stream with no publisher, of a session that listens.
+fn unattached() -> ListenEvents {
+    ListenEvents::with_probe(|_, _| Ok(true))
+}
+
 /// A listen stream with a publisher attached, as the alert loop leaves it.
 fn attached() -> Arc<ListenEvents> {
-    let l = Arc::new(ListenEvents::new());
+    let l = Arc::new(unattached());
     l.attach();
     l
+}
+
+/// [`attached`], of a session that listens on nothing.
+fn attached_not_listening() -> Arc<ListenEvents> {
+    let l = Arc::new(ListenEvents::with_probe(|_, _| Ok(false)));
+    l.attach();
+    l
+}
+
+/// Stand in for the session and its alert loop: for each non-empty bind `eng`
+/// is asked for, publish the outcome `answers` holds next (`None` for none at
+/// all), on that bind's port.
+fn answer_binds(
+    eng: &Arc<MockEngine>,
+    listen: &Arc<ListenEvents>,
+    profile: &ProfileId,
+    answers: Vec<Option<String>>,
+) -> std::thread::JoinHandle<()> {
+    let (eng, listen, profile) = (eng.clone(), listen.clone(), profile.clone());
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (i, failure) in answers.into_iter().enumerate() {
+            let bind = loop {
+                let binds = applied_binds(&eng);
+                if let Some(bind) = binds.into_iter().filter(|b| !b.is_empty()).nth(i) {
+                    break bind;
+                }
+                assert!(Instant::now() < deadline, "too few binds");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let (_, port) = bind.rsplit_once(':').expect("a device:port bind");
+            listen.publish(&profile, &format!("{TUNNEL}:{port}"), failure);
+        }
+    })
+}
+
+/// The issue: a rebind to B that times out and a revert to A the session
+/// refuses leave no listener. The renewal that then answered A said
+/// `Unchanged` and applied nothing, for as long as the gateway kept A.
+#[test]
+fn a_renewal_after_a_failed_revert_reopens_the_listener() {
+    let fwd = MockForwarder::with_ports([40001, 6881]);
+    let eng = Arc::new(MockEngine::new());
+    let p = ProfileId::new("p");
+    // The session is on A until it is asked for B, then on nothing.
+    let held = Arc::new(AtomicBool::new(true));
+    let listen = Arc::new(ListenEvents::with_probe({
+        let held = held.clone();
+        move |at, iface| {
+            assert_eq!((at, iface), (SocketAddr::new(TUNNEL, 6881), "wg0"));
+            Ok(held.load(Ordering::SeqCst))
+        }
+    }));
+    listen.attach();
+
+    let short = RebindTarget {
+        timeout: Duration::from_millis(50),
+        ..target(&p, &listen)
+    };
+    let out = renew_and_rebind(&fwd, &*eng, &req(), 6881, None, short, port_free);
+    assert!(
+        matches!(
+            out,
+            RenewOutcome::RebindFailed {
+                reason: RebindFailure::TimedOut,
+                ..
+            }
+        ),
+        "got {out:?}"
+    );
+    held.store(false, Ordering::SeqCst);
+
+    // The first two binds were B's and the revert's; only the reopen's is
+    // answered here.
+    let session = std::thread::spawn({
+        let (eng, listen, p) = (eng.clone(), listen.clone(), p.clone());
+        move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while applied_binds(&eng).len() < 4 {
+                assert!(Instant::now() < deadline, "the listener was not reopened");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            listen.publish(&p, "10.2.0.2:6881", None);
+        }
+    });
+    let out = renew_and_rebind(
+        &fwd,
+        &*eng,
+        &req(),
+        6881,
+        None,
+        target(&p, &listen),
+        port_free,
+    );
+    session.join().unwrap();
+    assert!(
+        matches!(out, RenewOutcome::Relistened { port: 6881, .. }),
+        "got {out:?}"
+    );
+    // Emptied first: the session may already name A, and libtorrent reopens
+    // nothing for a setting that does not change.
+    assert_eq!(
+        applied_binds(&eng),
+        ["wg0:40001", "wg0:6881", "", "wg0:6881"]
+    );
+}
+
+/// A reopen that fails says so, is not marked as a rebind, reverts to
+/// nothing, and is tried again by the next renewal.
+#[test]
+fn a_reopen_that_fails_is_reported_and_tried_again() {
+    let fwd = MockForwarder::with_ports([6881]);
+    let eng = Arc::new(MockEngine::new());
+    let (p, listen) = (ProfileId::new("p"), attached_not_listening());
+    let session = answer_binds(
+        &eng,
+        &listen,
+        &p,
+        vec![Some("address already in use".to_string()), None],
+    );
+    let renew = || {
+        renew_and_rebind(
+            &fwd,
+            &*eng,
+            &req(),
+            6881,
+            None,
+            target(&p, &listen),
+            port_free,
+        )
+    };
+    let out = renew();
+    assert!(
+        matches!(
+            &out,
+            RenewOutcome::RebindFailed {
+                previous: 6881,
+                new: 6881,
+                reason: RebindFailure::ListenFailed(_),
+                ..
+            }
+        ),
+        "got {out:?}"
+    );
+    assert_eq!(applied_binds(&eng), ["", "wg0:6881"]);
+    let out = renew();
+    session.join().unwrap();
+    assert!(
+        matches!(out, RenewOutcome::Relistened { port: 6881, .. }),
+        "got {out:?}"
+    );
+    assert_eq!(applied_binds(&eng), ["", "wg0:6881", "", "wg0:6881"]);
+}
+
+/// With no listener left and a new port handed out, that port may be the one
+/// the session already names, a refused revert having left it there.
+#[test]
+fn a_rebind_with_no_listener_left_reopens_rather_than_reapplies() {
+    let fwd = MockForwarder::with_ports([40001]);
+    let eng = Arc::new(MockEngine::new());
+    let (p, listen) = (ProfileId::new("p"), attached_not_listening());
+    let session = answer_binds(&eng, &listen, &p, vec![None]);
+    let out = renew_and_rebind(
+        &fwd,
+        &*eng,
+        &req(),
+        6881,
+        None,
+        target(&p, &listen),
+        port_free,
+    );
+    session.join().unwrap();
+    assert!(
+        matches!(out, RenewOutcome::Rebound { new: 40001, .. }),
+        "got {out:?}"
+    );
+    assert_eq!(applied_binds(&eng), ["", "wg0:40001"]);
+}
+
+/// The listener is not reopened where a rebind would not be: on a fenced
+/// profile, before outcomes are published, where the close is refused, and
+/// where the port is another profile's. Nor where the sockets cannot be read,
+/// which would close a listener that may be there. None of them reads as up.
+#[test]
+fn a_lost_listener_is_left_alone_where_a_rebind_would_be() {
+    let p = ProfileId::new("p");
+    let renew = |listen: &ListenEvents, eng: &MockEngine, fenced: bool, taken: bool| {
+        let fenced = move || fenced;
+        renew_and_rebind(
+            &MockForwarder::with_ports([6881]),
+            eng,
+            &req(),
+            6881,
+            None,
+            RebindTarget {
+                fenced: &fenced,
+                ..target(&p, listen)
+            },
+            |_| taken,
+        )
+    };
+    let eng = MockEngine::new();
+    let lost = attached_not_listening();
+    let reason = |out: RenewOutcome| match out {
+        RenewOutcome::RebindFailed {
+            previous: 6881,
+            new: 6881,
+            reason,
+            ..
+        } => reason,
+        other => panic!("got {other:?}"),
+    };
+    assert_eq!(
+        reason(renew(&lost, &eng, true, false)),
+        RebindFailure::Fenced
+    );
+    let unobserved = ListenEvents::with_probe(|_, _| Ok(false));
+    assert_eq!(
+        reason(renew(&unobserved, &eng, false, false)),
+        RebindFailure::Unobserved
+    );
+    let unreadable = ListenEvents::with_probe(|_, _| Err(io::Error::other("no /proc")));
+    unreadable.attach();
+    assert_eq!(
+        reason(renew(&unreadable, &eng, false, false)),
+        RebindFailure::Unchecked("no /proc".to_string())
+    );
+    assert!(matches!(
+        renew(&lost, &eng, false, true),
+        RenewOutcome::PortTaken { .. }
+    ));
+    assert!(applied_binds(&eng).is_empty(), "the session is left alone");
+
+    eng.inject_error("apply_settings", EngineError::Shutdown);
+    assert_eq!(
+        reason(renew(&lost, &eng, false, false)),
+        RebindFailure::Apply
+    );
 }
 
 fn target<'a>(profile: &'a ProfileId, listen: &'a ListenEvents) -> RebindTarget<'a> {
@@ -452,7 +695,7 @@ fn a_rebind_with_no_listen_outcome_times_out_and_is_reverted() {
 fn no_rebind_is_attempted_before_listen_outcomes_are_published() {
     let fwd = MockForwarder::with_ports([40001]);
     let eng = MockEngine::new();
-    let (p, listen) = (ProfileId::new("p"), ListenEvents::new());
+    let (p, listen) = (ProfileId::new("p"), unattached());
     let out = renew_and_rebind(
         &fwd,
         &eng,
@@ -618,7 +861,7 @@ fn gateway_rebooted_follows_the_seven_eighths_rule() {
 #[test]
 fn a_failed_rebind_carries_the_gateways_epoch() {
     let p = ProfileId::new("p");
-    let (observed, unobserved) = (attached(), Arc::new(ListenEvents::new()));
+    let (observed, unobserved) = (attached(), Arc::new(unattached()));
     let fenced = || true;
     let cases = [
         RebindTarget {
