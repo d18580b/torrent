@@ -1098,10 +1098,16 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
         alert_loop: Option<AlertLoopHandle>,
     }
     impl Boot {
-        fn stop(mut self) {
+        /// Join the alert loop, leaving the session open to be asked.
+        fn join_loop(&mut self) {
             let alert_loop = self.alert_loop.take().unwrap();
             assert!(alert_loop.signal_shutdown(ShutdownReason::Test));
             alert_loop.join().unwrap();
+        }
+        fn stop(mut self) {
+            if self.alert_loop.is_some() {
+                self.join_loop();
+            }
             self.engine.close();
         }
     }
@@ -1203,7 +1209,7 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
     first.stop();
 
     // --- the second: the corrupt peer, then the good one ---
-    let second = boot();
+    let mut second = boot();
     let handles = load(&second);
     until("the intent survived the boot", 15, &mut || {
         phase(&second, 0) == Some(TorrentPhase::Downloading)
@@ -1278,6 +1284,9 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
         })
     };
     assert!(upload_mode(&second));
+    // The loop ends the opt-in after it removes the record the wait above
+    // watched, so it has to have finished that pass.
+    second.join_loop();
     assert!(second.engine.set_download(handles[0], true).is_err());
     second.stop();
 
