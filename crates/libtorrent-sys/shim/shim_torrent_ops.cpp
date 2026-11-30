@@ -102,8 +102,15 @@ bool copy_data(int in, int out, off_t size, bool sparse, lt::storage_error& se) 
     for (off_t at = 0; at < size;) {
         off_t const data = ::lseek(in, at, SEEK_DATA);
         if (data < 0) {
-            // Only a hole is left.
-            if (errno == ENXIO) return true;
+            // Only a hole is left, or the source has shrunk to before `at`.
+            if (errno == ENXIO) {
+                struct ::stat now;
+                if (::fstat(in, &now) != 0)
+                    return copy_failed(se, lt::operation_t::file_stat, errno);
+                if (now.st_size < size)
+                    return copy_failed(se, lt::operation_t::file_read, EIO);
+                return true;
+            }
             if (errno == EINVAL || errno == EOPNOTSUPP)
                 return copy_range(in, out, at, size - at, buf, se);
             return copy_failed(se, lt::operation_t::file_seek, errno);
