@@ -295,6 +295,57 @@ fn a_socket_is_held_while_this_process_has_it_open() {
     assert!(!socket_held("not an endpoint"));
 }
 
+/// A listening TCP socket and a UDP socket on one endpoint, whose port the
+/// kernel picked. Another process may hold the port picked for TCP over UDP,
+/// so a few are tried.
+fn tcp_and_udp_at_one_endpoint() -> (TcpListener, UdpSocket, SocketAddr) {
+    for _ in 0..16 {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = tcp.local_addr().unwrap();
+        if let Ok(udp) = UdpSocket::bind(at) {
+            return (tcp, udp, at);
+        }
+    }
+    panic!("no port was free over both TCP and UDP");
+}
+
+/// What a NAT-PMP renewal asks before it reports the port up: both sockets
+/// libtorrent opens, not either one.
+#[test]
+fn an_endpoint_is_listened_on_only_with_both_a_tcp_listener_and_a_udp_socket() {
+    let (tcp, udp, at) = tcp_and_udp_at_one_endpoint();
+    assert!(listening_on(at, "wg0").unwrap(), "both are held");
+    drop(udp);
+    assert_eq!(sockets_at(at).unwrap().len(), 1);
+    assert!(!listening_on(at, "wg0").unwrap(), "only a TCP listener");
+    drop(tcp);
+    assert!(!listening_on(at, "wg0").unwrap(), "neither");
+
+    let (tcp, udp, at) = tcp_and_udp_at_one_endpoint();
+    drop(tcp);
+    assert_eq!(sockets_at(at).unwrap().len(), 1);
+    assert!(!listening_on(at, "wg0").unwrap(), "only a UDP socket");
+    drop(udp);
+}
+
+/// A peer the closed listener had accepted is a TCP socket on the endpoint,
+/// and the UDP socket beside it does not make it a listener.
+#[test]
+fn an_accepted_connection_beside_a_udp_socket_is_not_listened_on() {
+    let (tcp, udp, at) = tcp_and_udp_at_one_endpoint();
+    let client = std::net::TcpStream::connect(at).unwrap();
+    let (accepted, _) = tcp.accept().unwrap();
+    assert!(listening_on(at, "wg0").unwrap());
+    drop(tcp);
+    assert_eq!(
+        sockets_at(at).unwrap().len(),
+        2,
+        "the accepted connection and the UDP socket are still on the endpoint",
+    );
+    assert!(!listening_on(at, "wg0").unwrap());
+    drop((client, accepted, udp));
+}
+
 /// libtorrent does not disconnect the peers a listener accepted when a
 /// reopen closes it, and each accepted connection's local address is
 /// the listener's endpoint. With only such a connection left, nothing
