@@ -12,7 +12,6 @@ members = [
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.90"
 license = "Apache-2.0"
 authors = ["Justin Chung"]
 

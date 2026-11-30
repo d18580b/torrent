@@ -35,9 +35,7 @@ automatically (`rustup update` moves you to a newer release); if you don't have 
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-The oldest release the workspace supports is `rust-version` in [`Cargo.toml`](./Cargo.toml)
-(clippy reads it too); `mise run msrv` checks that it still compiles there,
-and so does CI.
+No older release is supported, and `Cargo.toml` declares no `rust-version`.
 
 ### Developer tooling (mise + hk)
 
@@ -62,7 +60,6 @@ Everyday tasks:
 | `mise run lint-fix`| Clippy autofix                                           |
 | `mise run test`    | Workspace unit tests (see Test, below)                   |
 | `mise run check`   | fmt + lint                                               |
-| `mise run msrv`    | Check the workspace compiles on the MSRV (`rust-version`) |
 | `mise run size-check` | Fail on a source file over 2689 lines not in `.size-baseline` (see Style) |
 | `mise run verify`  | Every CI check a stock dev machine can run, in CI's order — run before opening a PR |
 | `mise run verify-all` | `verify` plus the CI jobs needing clang, netns, podman/docker, k3d or musl-gcc |

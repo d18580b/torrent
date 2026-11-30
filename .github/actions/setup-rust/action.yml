@@ -23,8 +23,8 @@ inputs:
       names, before anything builds. Empty installs none up front: a job that
       builds nothing needs none, and any cargo run in the checkout still makes
       rustup fetch that one. Any other value is refused, so no job names
-      a version that file would silently override. The rustfmt nightly and
-      the MSRV are installed by their own mise tasks.
+      a version that file would silently override. The rustfmt nightly is
+      installed by its own mise task.
     required: false
     default: rust-toolchain.toml
   cache-prefix:
@@ -32,15 +32,6 @@ inputs:
       Key prefix for the cargo registry and target cache, one per job so jobs
       that build different feature sets do not evict each other's target/.
       Empty disables the cache.
-    required: false
-    default: ''
-  cache-key-file:
-    description: >-
-      One more file pattern whose contents the cache key hashes, beside
-      Cargo.lock, rust-toolchain.toml and `rustc -V`, for a job whose
-      compiler or build those do not determine (the msrv job's comes from
-      Cargo.toml's rust-version). An exact key hit is never re-saved, so
-      whatever picks the compiler has to be in the key.
     required: false
     default: ''
 
@@ -95,7 +86,7 @@ runs:
           target
         # The runner's architecture is in the key: an arm64 job restoring an
         # x64 job's target/ would rebuild everything and never save its own.
-        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml', inputs.cache-key-file || 'rust-toolchain.toml') }}
+        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
         restore-keys: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-
 
     # cargo-binstall lets mise fetch prebuilt convco and cargo-deny binaries
