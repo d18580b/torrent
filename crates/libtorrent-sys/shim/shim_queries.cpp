@@ -154,6 +154,30 @@ extern "C" void lt_torrent_details_free(struct lt_torrent_details* d) {
     d->save_path_len = 0;
 }
 
+extern "C" int lt_torrent_download_counters(lt_session* s, lt_handle h,
+                                            struct lt_download_counters* out,
+                                            char* err_out, int err_len)
+{
+    if (!s || !out) { set_err(err_out, err_len, "null arg"); return LT_ERR; }
+    LT_SHIM_TRY
+    auto th = s->lookup(h);
+    if (!th.is_valid()) { set_err(err_out, err_len, LT_ERR_UNKNOWN_HANDLE_MSG); return LT_ERR; }
+    // The wanted and done counts are only exact with this flag; the rest are
+    // always filled.
+    auto const st = th.status(lt::torrent_handle::query_accurate_download_counters);
+    out->total_download = static_cast<std::uint64_t>(st.total_download);
+    out->total_payload_download = static_cast<std::uint64_t>(st.total_payload_download);
+    out->all_time_download = static_cast<std::uint64_t>(st.all_time_download);
+    out->total_done = static_cast<std::uint64_t>(st.total_done);
+    out->total_wanted = static_cast<std::uint64_t>(st.total_wanted);
+    out->total_wanted_done = static_cast<std::uint64_t>(st.total_wanted_done);
+    out->failed_bytes = static_cast<std::uint64_t>(st.total_failed_bytes);
+    out->redundant_bytes = static_cast<std::uint64_t>(st.total_redundant_bytes);
+    out->download_payload_rate = static_cast<std::uint64_t>(st.download_payload_rate);
+    return LT_OK;
+    LT_SHIM_CATCH_HANDLE(err_out, err_len, LT_ERR)
+}
+
 extern "C" int lt_torrent_files(lt_session* s, lt_handle h,
                                 std::size_t start, std::size_t limit,
                                 struct lt_torrent_file_list* out,

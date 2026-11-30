@@ -12003,7 +12003,7 @@
           "pool"
         ],
         "summary": "Apply a mutation plan.",
-        "description": "Performs every step not yet done, in order, and waits for the last: a\nlarge delete or a cross-device move can run for minutes. Each step is\njournalled before it is attempted, and applying stops at the first failure\n— answering `200` with `status: failed` and the plan's steps saying which\nand why. A `failed` plan can be applied again to retry, unless a step is\nstill `in_progress`: its outcome is unknown, nothing marks it resolved, and\nevery apply refuses the plan with `409`. Rescan, discard the plan, and\nbuild a new one.\n\nA plan that deletes data applies only with its `confirm_token`: not a\nsecurity control, but a guard against applying the wrong plan id. Refused\nwith `403 mutations-disabled` unless `[pool] allow_mutations` is set.",
+        "description": "Performs every step not yet done, in order, and waits for the last: a\nlarge delete or a cross-device move can run for minutes. Each step is\njournalled before it is attempted, and applying stops at the first failure\n— answering `200` with `status: failed` and the plan's steps saying which\nand why — or when the index refuses to record a batch's outcomes, where no\nstep need be `failed`. A `failed` plan can be applied again to retry, unless a step is\nstill `in_progress`: its outcome is unknown, nothing marks it resolved, and\nevery apply refuses the plan with `409`. Rescan, discard the plan, and\nbuild a new one.\n\nA plan that deletes data applies only with its `confirm_token`: not a\nsecurity control, but a guard against applying the wrong plan id. Refused\nwith `403 mutations-disabled` unless `[pool] allow_mutations` is set.",
         "operationId": "apply_plan",
         "parameters": [
           {
@@ -14675,7 +14675,7 @@
             "maximum": 4294967295.0,
             "minimum": 0.0,
             "format": "uint32",
-            "description": "Steps that failed; an apply stops at the first."
+            "description": "Steps that failed; an apply stops at the first. An apply that stopped\nwith no step failed, because the index refused to record a batch's\noutcomes, counts one here too."
           },
           "skipped": {
             "type": "integer",
@@ -14686,7 +14686,7 @@
           },
           "status": {
             "$ref": "#/components/schemas/PlanStatus",
-            "description": "Where the plan stands now: `applied`; `failed` when a step failed —\nthe plan's steps then show which, and why; or `applying` when a\ndaemon shutdown stopped the apply between steps, which the next boot\nre-drives."
+            "description": "Where the plan stands now: `applied`; `failed` when a step failed —\nthe plan's steps then show which, and why — or when the index refused\nto record a batch's outcomes; or `applying` when a daemon shutdown\nstopped the apply between steps, which the next boot re-drives.\n\nFor refused outcomes the daemon's log has the cause, and no step need\nbe `failed` or carry an `error`: each outcome is written again on its\nown, and from the first refused again the steps stay `in_progress`."
           }
         },
         "type": "object",

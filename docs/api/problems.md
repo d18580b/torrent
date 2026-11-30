@@ -332,13 +332,14 @@ run at all, for example because the index could not be locked. `detail` names
 the failure.
 
 It is also the answer, on every apply, for a `failed` plan with a step still
-`in_progress`: that step's outcome is unknown, because a run died mid-batch or
-a move's wait was cut off, and nothing marks it resolved. Applying it again
+`in_progress`: that step's outcome is unknown, because a run died mid-batch, a
+move's wait was cut off, or the index refused the write recording the outcome
+in a run that did not die, and nothing marks it resolved. Applying it again
 never succeeds. Inspect the step's `src` (and `dst` for a move), rescan, then
 discard the plan and build a new one.
 
-A run that starts and then stops on a failing step is **not** this problem.
-It answers `200` with an `ApplyOutcome` whose `status` is `failed`, and the
+A run that starts and then stops, on a failing step or because the index
+refused to record a batch's outcomes, is **not** this problem. It answers `200` with an `ApplyOutcome` whose `status` is `failed`, and the
 plan's steps show how far it got. Apply it again to retry, unless a step is
 still `in_progress`, as above.
 

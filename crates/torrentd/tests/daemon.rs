@@ -42,6 +42,12 @@ mod pool;
 mod restarts;
 #[path = "daemon/serving.rs"]
 mod serving;
+#[path = "daemon/tracker.rs"]
+mod tracker;
+
+// The `.torrent` builder the engine's own integration tests use.
+#[path = "../../torrentd-engine/tests/support/mod.rs"]
+mod support;
 
 /// Minimal blocking HTTP/1.1 client: sends `Connection: close` and reads the
 /// whole response to EOF. Returns `(status, body)`.

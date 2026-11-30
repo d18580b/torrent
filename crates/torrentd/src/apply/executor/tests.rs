@@ -12,6 +12,7 @@ use crate::apply::test_support::one_orphan_delete_plan;
 use crate::apply::test_support::service;
 use crate::apply::test_support::statuses;
 use crate::apply::test_support::write;
+use crate::config::Config;
 
 /// Another process holding the index's write lock, as a CLI `pool scan`
 /// beside the daemon did for its whole run, made every journal write fail
@@ -76,6 +77,292 @@ fn a_step_the_journal_cannot_record_as_started_is_not_run() {
     let out = apply(&pool, &source, &state, plan_id, &|| false).unwrap();
     assert_eq!((out.done, out.status.as_str()), (1, "applied"), "{out:?}");
     assert!(!orphan.exists());
+}
+
+/// A delete plan over three orphans, one journal batch, and a connection of
+/// its own to the index for the triggers that refuse its writes.
+fn three_orphan_plan(dir: &Path) -> (Arc<PoolService>, i64, [PathBuf; 3], rusqlite::Connection) {
+    let root = dir.join("pool");
+    let orphans = [
+        write(&root, "junk/a.bin", 8),
+        write(&root, "junk/b.bin", 8),
+        write(&root, "junk/c.bin", 8),
+    ];
+    let pool = service(dir, true);
+    pool.scan().unwrap();
+    let plan_id = delete_plan(&pool);
+    let steps = pool.with_store(|st| st.plan_steps(plan_id)).unwrap();
+    let srcs: Vec<_> = steps.iter().map(|s| PathBuf::from(&s.src)).collect();
+    assert_eq!(srcs, orphans);
+    (pool, plan_id, orphans, index_connection(dir))
+}
+
+fn index_connection(dir: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(Config::minimal_for_tests(dir, true).pool_db_path()).unwrap()
+}
+
+/// Refuse each outcome write `when` holds for: the writes to a step already
+/// `in_progress`, so never the start write.
+fn refuse_outcomes(other: &rusqlite::Connection, when: &str) {
+    other
+        .execute_batch(&format!(
+            "CREATE TRIGGER outcome_refuses BEFORE UPDATE OF status ON plan_step
+                 WHEN OLD.status = 'in_progress' AND {when}
+                 BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;"
+        ))
+        .unwrap();
+}
+
+/// Refuse a three-step batch's outcome write once, and none after it.
+/// `total_changes()` counts rolled-back rows too, so it tells the first
+/// attempt at the last step, 4 past the mark, from the second, 6 past it.
+fn refuse_first_outcome_write(other: &rusqlite::Connection) {
+    other
+        .execute_batch(
+            "CREATE TABLE mark (at INTEGER);
+             CREATE TRIGGER started AFTER UPDATE OF status ON plan_step
+                 WHEN NEW.status = 'in_progress' AND NEW.seq = 2
+                 BEGIN INSERT INTO mark VALUES (total_changes()); END;",
+        )
+        .unwrap();
+    refuse_outcomes(
+        other,
+        "OLD.seq = 2 AND total_changes() < (SELECT at FROM mark) + 5",
+    );
+}
+
+fn plan_status_of(pool: &PoolService, plan_id: i64) -> String {
+    let plan = pool.with_store(|st| st.plan(plan_id)).unwrap();
+    plan.unwrap().status
+}
+
+fn metered(pool: &PoolService) -> Arc<crate::metrics_sink::PromSink> {
+    let metrics = Arc::new(crate::metrics_sink::PromSink::new());
+    pool.set_metrics(metrics.clone());
+    metrics
+}
+
+/// What `run` returns, and what it logged.
+fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+    let log = crate::tracing_init::Buf::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = torrentd_engine::testing::with_subscriber(subscriber, run);
+    (out, log.text())
+}
+
+/// How many plan failures `metrics` counted as `step_failed`.
+fn step_failures(metrics: &crate::metrics_sink::PromSink) -> String {
+    let text = String::from_utf8(metrics.render()).unwrap();
+    let series = "torrentd_pool_plan_failures_total{kind=\"step_failed\"} ";
+    let count = text.lines().find_map(|l| l.strip_prefix(series));
+    count.unwrap_or("0").to_owned()
+}
+
+/// A batch whose outcomes cannot be recorded ends the plan there: `failed`,
+/// never `applied` over `in_progress` steps, with the next batch not run.
+/// Applied again it says what is unknown, and it can be discarded.
+#[test]
+fn a_batch_whose_outcomes_cannot_be_recorded_fails_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    for i in 0..=JOURNAL_BATCH {
+        write(&root, &format!("junk/f{i:03}.bin"), 1);
+    }
+    let pool = service(dir.path(), true);
+    pool.scan().unwrap();
+    let plan_id = delete_plan(&pool);
+    let steps = pool.with_store(|st| st.plan_steps(plan_id)).unwrap();
+    let last = PathBuf::from(&steps[JOURNAL_BATCH].src);
+    let other = index_connection(dir.path());
+    refuse_outcomes(&other, "1");
+
+    let (source, state) = engine_and_state();
+    let out = apply(&pool, &source, &state, plan_id, &|| false).unwrap();
+    assert_eq!(
+        (out.done, out.failed, out.status.as_str()),
+        (JOURNAL_BATCH, 1, "failed"),
+        "{out:?}"
+    );
+    assert!(last.exists(), "the next batch ran");
+    let now = statuses(&pool, plan_id);
+    assert!(
+        now[..JOURNAL_BATCH].iter().all(|s| s == "in_progress"),
+        "{now:?}"
+    );
+    assert_eq!(now[JOURNAL_BATCH], "pending");
+    assert_eq!(plan_status_of(&pool, plan_id), "failed");
+
+    other.execute_batch("DROP TRIGGER outcome_refuses").unwrap();
+    let e = apply(&pool, &source, &state, plan_id, &|| false).unwrap_err();
+    assert!(e.contains("outcome is unknown"), "{e}");
+    assert!(last.exists(), "a refused apply ran a step");
+    let deleted = pool.with_store_mut(|st| st.delete_plan(plan_id)).unwrap();
+    assert_eq!(deleted, torrentd_pool::store::PlanDelete::Deleted);
+}
+
+/// Where the batch's one commit fails but its steps can be written one at a
+/// time, the journal is true again, so the `failed` plan resumes: applied
+/// again it re-runs nothing.
+#[test]
+fn a_plan_whose_outcomes_land_one_at_a_time_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, orphans, other) = three_orphan_plan(dir.path());
+    refuse_first_outcome_write(&other);
+    let metrics = metered(&pool);
+
+    let (source, state) = engine_and_state();
+    let out = apply(&pool, &source, &state, plan_id, &|| false).unwrap();
+    assert_eq!(
+        (out.done, out.failed, out.status.as_str()),
+        (3, 1, "failed"),
+        "{out:?}"
+    );
+    assert_eq!(step_failures(&metrics), "1");
+    assert_eq!(statuses(&pool, plan_id), ["done", "done", "done"]);
+    assert!(orphans.iter().all(|o| !o.exists()));
+
+    let out = apply(&pool, &source, &state, plan_id, &|| false).unwrap();
+    assert_eq!(
+        (out.done, out.skipped, out.status.as_str()),
+        (0, 3, "applied"),
+        "{out:?}"
+    );
+}
+
+/// Only the steps from the one whose row cannot be written on are left
+/// unknown.
+#[test]
+fn outcomes_written_before_a_refused_one_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, _, other) = three_orphan_plan(dir.path());
+    refuse_outcomes(&other, "OLD.seq = 1");
+
+    let (source, state) = engine_and_state();
+    let out = apply(&pool, &source, &state, plan_id, &|| false).unwrap();
+    assert_eq!(
+        (out.done, out.failed, out.status.as_str()),
+        (3, 1, "failed"),
+        "{out:?}"
+    );
+    assert_eq!(
+        statuses(&pool, plan_id),
+        ["done", "in_progress", "in_progress"]
+    );
+}
+
+/// A step that failed on its own account is counted once, and keeps its
+/// reason, when its batch's outcome write fails as well.
+#[test]
+fn a_failed_step_is_counted_once_when_its_outcome_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, orphans, other) = three_orphan_plan(dir.path());
+    // Changed after the scan, so its delete is refused.
+    std::fs::write(&orphans[1], vec![1u8; 16]).unwrap();
+    refuse_outcomes(&other, "NEW.status = 'pending'");
+    let metrics = metered(&pool);
+
+    let (source, state) = engine_and_state();
+    let out = apply(&pool, &source, &state, plan_id, &|| false).unwrap();
+    assert_eq!(
+        (out.done, out.failed, out.status.as_str()),
+        (1, 1, "failed"),
+        "{out:?}"
+    );
+    assert_eq!(step_failures(&metrics), "1");
+    assert_eq!(statuses(&pool, plan_id), ["done", "failed", "in_progress"]);
+    let steps = pool.with_store(|st| st.plan_steps(plan_id)).unwrap();
+    assert!(steps[1].error.is_some(), "the step's reason was lost");
+}
+
+/// A shutdown inside a batch whose outcomes cannot be recorded does not
+/// leave the plan `applying`: the boot would refuse it, not resume it.
+#[test]
+fn a_shutdown_whose_outcomes_cannot_be_recorded_fails_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, orphans, other) = three_orphan_plan(dir.path());
+    refuse_outcomes(&other, "1");
+
+    let (source, state) = engine_and_state();
+    let stop = || !orphans[0].exists();
+    let metrics = metered(&pool);
+    let (out, log) = logged(|| apply(&pool, &source, &state, plan_id, &stop).unwrap());
+    assert_eq!(
+        (out.done, out.failed, out.status.as_str()),
+        (1, 1, "failed"),
+        "{out:?}"
+    );
+    assert_eq!(step_failures(&metrics), "1");
+    assert!(
+        log.contains("the plan is failed, and the next boot will not resume it"),
+        "{log}"
+    );
+    assert!(orphans[1].exists() && orphans[2].exists());
+    assert_eq!(plan_status_of(&pool, plan_id), "failed");
+}
+
+/// The same shutdown with every outcome recorded on the second attempt is a
+/// clean stop: the plan stays `applying`, and the boot re-drive finishes it.
+#[test]
+fn a_shutdown_whose_outcomes_land_one_at_a_time_resumes_at_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, orphans, other) = three_orphan_plan(dir.path());
+    refuse_first_outcome_write(&other);
+
+    let (source, state) = engine_and_state();
+    let stop = || !orphans[0].exists();
+    let metrics = metered(&pool);
+    let (out, log) = logged(|| apply(&pool, &source, &state, plan_id, &stop).unwrap());
+    assert_eq!(
+        (out.done, out.failed, out.status.as_str()),
+        (1, 0, "applying"),
+        "{out:?}"
+    );
+    assert_eq!(step_failures(&metrics), "0");
+    assert!(
+        log.contains("outcomes; the plan resumes at the next boot"),
+        "{log}"
+    );
+    assert_eq!(statuses(&pool, plan_id), ["done", "pending", "pending"]);
+    assert_eq!(plan_status_of(&pool, plan_id), "applying");
+
+    let out = apply_inner(&pool, &source, &state, plan_id, true, &|| false).unwrap();
+    assert_eq!(
+        (out.done, out.skipped, out.status.as_str()),
+        (2, 1, "applied"),
+        "{out:?}"
+    );
+}
+
+/// With the plan's own status unwritable too, the apply is an error and the
+/// plan stays `applying`; the boot re-drive runs nothing and parks it.
+#[test]
+fn a_plan_whose_failure_cannot_be_recorded_is_parked_by_the_redrive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, _, other) = three_orphan_plan(dir.path());
+    refuse_outcomes(&other, "1");
+    other
+        .execute_batch(
+            "CREATE TRIGGER plan_refuses BEFORE UPDATE OF status ON plan
+                 WHEN OLD.status = 'applying'
+                 BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;",
+        )
+        .unwrap();
+
+    let (source, state) = engine_and_state();
+    let e = apply(&pool, &source, &state, plan_id, &|| false).unwrap_err();
+    assert!(e.contains("journal unavailable"), "{e}");
+    assert_eq!(plan_status_of(&pool, plan_id), "applying");
+
+    other
+        .execute_batch("DROP TRIGGER outcome_refuses; DROP TRIGGER plan_refuses;")
+        .unwrap();
+    let e = apply_inner(&pool, &source, &state, plan_id, true, &|| false).unwrap_err();
+    assert!(e.contains("2 more of its steps"), "{e}");
+    assert_eq!(plan_status_of(&pool, plan_id), "failed");
 }
 
 /// A delete plan over 2,000 files journals in batches: the writer commits

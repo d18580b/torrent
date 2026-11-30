@@ -44,7 +44,7 @@ pub(crate) fn status_flags(s: *mut lt_session, h: lt_handle) -> u32 {
     panic!("no state update reported handle {h}");
 }
 
-/// Whatever the caller passes, every add leaves the torrent in upload mode
+/// Whatever the caller passes, every add without the download opt-in leaves the torrent in upload mode
 /// with none of the flags that could lift it.
 #[test]
 fn every_add_forces_upload_mode_and_clears_the_forbidden_flags() {

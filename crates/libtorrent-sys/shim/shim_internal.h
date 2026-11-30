@@ -101,6 +101,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lt = libtorrent;
@@ -274,6 +275,13 @@ struct lt_session {
     std::unordered_map<std::uintptr_t, lt::torrent_handle> handles_by_id;
     std::unordered_map<lt::sha1_hash, std::uintptr_t> ids_by_ih;
 
+    // The ids whose add opted in to downloading. The shim's own record, never
+    // derived from a torrent's flags or its resume data: lt_torrent_set_download
+    // checks it before it lifts upload mode, so a torrent added without the
+    // opt-in has no way out of it. Guarded by handle_mutex; an id leaves it
+    // with its handles_by_id entry.
+    std::unordered_set<std::uintptr_t> download_ids;
+
     std::mutex alert_mutex;
     std::deque<lt_alert_union> ready_alerts;
 
@@ -311,6 +319,7 @@ struct lt_session {
                     || (!authoritative && stored->second.is_valid()));
             if (keep) return it->second;
             if (stored != handles_by_id.end()) handles_by_id.erase(stored);
+            download_ids.erase(it->second);
             ids_by_ih.erase(it);
         }
         std::uintptr_t id = next_handle_id.fetch_add(1, std::memory_order_relaxed);
@@ -349,6 +358,7 @@ struct lt_session {
         auto it = ids_by_ih.find(ih);
         if (it == ids_by_ih.end()) return;
         handles_by_id.erase(it->second);
+        download_ids.erase(it->second);
         ids_by_ih.erase(it);
     }
 
@@ -365,7 +375,39 @@ struct lt_session {
         if (stored != handles_by_id.end()
             && !(stored->second == h) && stored->second.is_valid()) return;
         if (stored != handles_by_id.end()) handles_by_id.erase(stored);
+        download_ids.erase(it->second);
         ids_by_ih.erase(it);
+    }
+
+    // The download opt-in of one id (see download_ids).
+    void opt_in_download(std::uintptr_t id) {
+        if (id == 0) return;
+        std::lock_guard<std::mutex> lk(handle_mutex);
+        download_ids.insert(id);
+    }
+
+    bool may_download(std::uintptr_t id) {
+        std::lock_guard<std::mutex> lk(handle_mutex);
+        return download_ids.count(id) != 0;
+    }
+
+    // Returns whether torrent `h` had opted in, under any of its ids. A v2-only
+    // magnet whose metadata proves hybrid changes torrent_key, so a later add
+    // of it registers a second id for the torrent that opted in under the
+    // first.
+    bool revoke_download(const lt::torrent_handle& h) {
+        std::lock_guard<std::mutex> lk(handle_mutex);
+        bool revoked = false;
+        for (auto it = download_ids.begin(); it != download_ids.end();) {
+            auto const stored = handles_by_id.find(*it);
+            if (stored != handles_by_id.end() && stored->second == h) {
+                it = download_ids.erase(it);
+                revoked = true;
+            } else {
+                ++it;
+            }
+        }
+        return revoked;
     }
 };
 
@@ -379,8 +421,13 @@ namespace lt_shim {
 lt::torrent_flags_t translate_torrent_flags(std::uint32_t caller_flags);
 
 // shim_session_add.cpp: the flags no torrent this daemon holds may carry.
-// Every add clears them; lt_torrent_enforce_no_download clears them again.
+// Every add clears them, opted in to downloading or not;
+// lt_torrent_enforce_no_download clears them again.
 extern const lt::torrent_flags_t forbidden_torrent_flags;
+
+// shim_torrent_ops.cpp: the add paths' no-download invariant, put back on a
+// live torrent.
+void enforce_no_download_live(lt::torrent_handle const& th);
 
 // shim_session_add.cpp: replace the metadata's trackers with the caller's.
 void apply_tracker_override(lt::add_torrent_params& atp,

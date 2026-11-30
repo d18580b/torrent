@@ -29,6 +29,15 @@ lt::resume_data_flags_t build_resume_flags(std::uint32_t flags) {
 
 }  // namespace
 
+namespace lt_shim {
+
+void enforce_no_download_live(lt::torrent_handle const& th) {
+    th.unset_flags(forbidden_torrent_flags);
+    th.set_flags(lt::torrent_flags::upload_mode);
+}
+
+}  // namespace lt_shim
+
 extern "C" int lt_remove_torrent(lt_session* s, lt_handle h, int delete_files) {
     if (!s) return LT_ERR;
     LT_SHIM_TRY
@@ -102,10 +111,28 @@ extern "C" int lt_torrent_enforce_no_download(lt_session* s, lt_handle h) {
     LT_SHIM_TRY
     auto th = s->lookup(h);
     if (!th.is_valid()) return LT_ERR;
-    // The add paths' invariant, put back on a live torrent. It takes no
-    // flags, so it can only ever narrow what the torrent may do.
-    th.unset_flags(forbidden_torrent_flags);
-    th.set_flags(lt::torrent_flags::upload_mode);
+    // It takes no flags, so it can only ever narrow what the torrent may do.
+    // The opt-in goes first, so a throw below cannot leave it standing.
+    s->revoke_download(th);
+    enforce_no_download_live(th);
+    return LT_OK;
+    LT_SHIM_CATCH(nullptr, 0, LT_ERR)
+}
+
+extern "C" int lt_torrent_set_download(lt_session* s, lt_handle h, int enable) {
+    if (!s) return LT_ERR;
+    LT_SHIM_TRY
+    auto th = s->lookup(h);
+    if (!th.is_valid()) return LT_ERR;
+    if (!enable) {
+        enforce_no_download_live(th);
+        return LT_OK;
+    }
+    // Upload mode is the write protection of every library file, so it lifts
+    // only for a torrent whose own add opted in. Seed mode was cleared by that
+    // add, and libtorrent never sets it again.
+    if (!s->may_download(h)) return LT_ERR;
+    th.unset_flags(forbidden_torrent_flags | lt::torrent_flags::upload_mode);
     return LT_OK;
     LT_SHIM_CATCH(nullptr, 0, LT_ERR)
 }

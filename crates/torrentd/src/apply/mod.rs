@@ -7,7 +7,8 @@
 //!   database, attempted, then marked again, a batch of up to
 //!   [`JOURNAL_BATCH`](executor::JOURNAL_BATCH) delete steps per commit. A stop between batches leaves
 //!   a plan in `applying` with a known last-completed step, which startup
-//!   re-drives; a crash inside a batch leaves its steps `in_progress`.
+//!   re-drives; a crash inside a batch, or a journal that refuses its
+//!   outcomes, leaves its steps `in_progress`.
 //! * **Adopted payload moves through libtorrent.** `move_storage` keeps the
 //!   session's view of where the data lives consistent with reality; moving the
 //!   files underneath a seeding torrent does not. The step is attempted only
