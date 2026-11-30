@@ -236,6 +236,11 @@ that way is not run: it fails with `not started: the plan journal could not
 record the step`, and nothing it would have moved is touched. A
 `failed` plan can be applied again.
 
+Applying also stops, as `failed`, when the index refuses to record a batch's
+outcomes, even if every step succeeded. Each outcome is then written again on
+its own. If all of them land, applying the plan again resumes it; if not, the
+steps still `in_progress` are unknown, as [after a crash](#after-a-crash).
+
 The journal is written a batch at a time. Every journal write is a commit
 of the index under `synchronous=FULL`, a WAL fsync each, and writing two per
 step cost a 200,000-file delete 400,000 fsyncs before any of its own. Up to
