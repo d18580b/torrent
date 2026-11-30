@@ -287,9 +287,10 @@ run = [
 # natpmpc. No distribution's packages are relied on for those: `netns-tools`
 # builds both from release tarballs pinned by digest, with the two netfilter
 # libraries miniupnpd links, all static and under target/, so the suite needs
-# only a C compiler, make, pkg-config, tar, xz, bzip2 and curl of the host,
-# and tests one miniupnpd everywhere. A finished build is kept until the task
-# changes the pins its stamp holds.
+# only a C compiler, make, pkg-config, tar, gzip, xz, bzip2, sha256sum and curl
+# of the host, and tests one miniupnpd everywhere. A finished build is kept
+# until anything in the task's script changes, a pin or a build command: its
+# stamp holds the whole script.
 [tasks.netns-tools]
 description = "Build the pinned miniupnpd and natpmpc the netns suite runs, into target/netns-tools"
 run = '''
@@ -301,7 +302,14 @@ sources='libmnl-1.0.5.tar.bz2 274b9b919ef3152bfb3da3a13c950dd60d6e2bcd54230ffeca
 libnftnl-1.3.2.tar.xz c97abc3409f8fa396b4462b2bb7f147a3a47a4ddc97cfa0b2f18890c9cfde8b0 https://www.netfilter.org/pub/libnftnl
 miniupnpd-2.3.9.tar.gz 66cb3c3d697ab2bb3a61d3c48628166d6ba328d7c2dbeb95898fdf2a3202af7b https://miniupnp.tuxfamily.org/files http://miniupnp.free.fr/files
 libnatpmp-20230423.tar.gz 0684ed2c8406437e7519a1bd20ea83780db871b3a3a5d752311ba3e889dbfc70 https://miniupnp.tuxfamily.org/files http://miniupnp.free.fr/files'
-if [ -f "$root/stamp" ] && [ "$(cat "$root/stamp")" = "$sources" ]; then
+# This task as mise.toml has it, not as `mise tasks info` prints it: that holds
+# run statistics. Empty, its heading renamed, it would match any build.
+recipe=$(sed -n '/^\[tasks\.netns-tools\]$/,/^\[tasks\.test-netns\]$/p' mise.toml)
+if [ -z "$recipe" ]; then
+  echo "::error::no [tasks.netns-tools] in mise.toml"
+  exit 1
+fi
+if [ -f "$root/stamp" ] && [ "$(cat "$root/stamp")" = "$recipe" ]; then
   exit 0
 fi
 rm -rf "$root"
@@ -339,7 +347,7 @@ make -s -C "$work/libnatpmp-20230423" natpmpc-static
 cp "$work/miniupnpd-2.3.9/miniupnpd" "$root/bin/miniupnpd"
 cp "$work/libnatpmp-20230423/natpmpc-static" "$root/bin/natpmpc"
 rm -rf "$work" "$root/prefix"
-printf '%s\n' "$sources" > "$root/stamp"
+printf '%s\n' "$recipe" > "$root/stamp"
 '''
 
 [tasks.test-netns]

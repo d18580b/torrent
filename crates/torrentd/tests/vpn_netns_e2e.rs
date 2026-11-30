@@ -2133,6 +2133,10 @@ fn sockaddr_in(addr: &str, port: u16) -> libc::sockaddr_in {
     }
 }
 
+/// [`tcp_peer`]'s and [`utp_handshake`]'s error for a port nothing is behind: a
+/// connect, or a SYN, refused or left unanswered. Every other failure differs.
+const UNANSWERED: &str = "refused or unanswered";
+
 /// A TCP connection from `src`, an outside address, to `port` on the
 /// provider's public address, over which the daemon answered a handshake for
 /// [`IH`]; or why there is none.
@@ -2159,9 +2163,12 @@ fn tcp_peer(outside: &Peer, src: &'static str, port: u16) -> Result<TcpStream, S
             let bound = libc::bind(fd, (&raw const from).cast(), len);
             (bound, libc::connect(fd, (&raw const to).cast(), len))
         };
-        if bound != 0 || connected != 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(format!("bind {bound}, connect {connected}: {err}"));
+        let err = std::io::Error::last_os_error();
+        match (bound, connected, err.raw_os_error()) {
+            (0, 0, _) => {}
+            // EINPROGRESS is how the send timeout ends a connect.
+            (0, _, Some(libc::ECONNREFUSED | libc::EINPROGRESS)) => return Err(UNANSWERED.into()),
+            _ => return Err(format!("bind {bound}, connect {connected}: {err}")),
         }
         let mut reply = [0u8; 68];
         conn.write_all(&handshake(src)).map_err(|e| e.to_string())?;
@@ -2236,17 +2243,16 @@ fn utp_handshake(outside: &Peer, port: u16) -> Result<(), String> {
         for _ in 0..4 {
             sock.send(&utp_packet(UTP_SYN, id, 1, 0, b""))
                 .map_err(|e| format!("send the SYN: {e}"))?;
-            if let Ok(n) = sock.recv(&mut buf) {
-                match utp_parse(&buf[..n]) {
-                    Some((UTP_STATE, got, seq, _)) if got == id => {
-                        acked = Some(seq.wrapping_sub(1));
-                        break;
-                    }
-                    other => return Err(format!("the SYN's answer: {other:?}")),
+            match sock.recv(&mut buf).map(|n| utp_parse(&buf[..n])) {
+                Ok(Some((UTP_STATE, got, seq, _))) if got == id => {
+                    acked = Some(seq.wrapping_sub(1));
+                    break;
                 }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ECONNREFUSED | libc::EAGAIN)) => {}
+                other => return Err(format!("the SYN's answer: {other:?}")),
             }
         }
-        let mut ack = acked.ok_or("the SYN went unanswered")?;
+        let mut ack = acked.ok_or(UNANSWERED)?;
         let mut reply = Vec::new();
         for _ in 0..16 {
             if reply.is_empty() {
@@ -2353,10 +2359,10 @@ fn assert_reachable_on(outside: &Peer, announced: &Announced, since: usize, port
 
 /// Nothing outside reaches the daemon on `port`, over TCP or uTP.
 fn assert_unreachable_on(outside: &Peer, port: u16) {
-    let tcp = tcp_peer(outside, OUTSIDE_TCP, port);
-    assert!(tcp.is_err(), "port {port} answers over TCP");
+    let tcp = tcp_peer(outside, OUTSIDE_TCP, port).map(drop);
+    assert_eq!(tcp, Err(UNANSWERED.into()), "port {port} over TCP");
     let utp = utp_handshake(outside, port);
-    assert!(utp.is_err(), "port {port} answers over uTP");
+    assert_eq!(utp, Err(UNANSWERED.into()), "port {port} over uTP");
 }
 
 /// A Proton-shaped gateway that forwards for real, with a torrent loaded and
