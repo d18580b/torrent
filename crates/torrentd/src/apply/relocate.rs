@@ -11,6 +11,7 @@ use torrentd_engine::StateMap;
 use torrentd_engine::StorageMove;
 use torrentd_pool::model::PlanStepRow;
 use torrentd_pool::AdoptionState;
+use torrentd_pool::PlanSpec;
 use tracing::info;
 use tracing::warn;
 
@@ -250,14 +251,19 @@ pub(super) enum Interrupted {
 ///
 /// A source still whole, with nothing at the destination, never moved.
 /// Anything between is not guessed at.
+///
+/// The torrent is the one `spec`, the plan's stored request, names. Neither
+/// directory identifies it: the process may have died before or after the
+/// base was recorded, and other torrents may be based at either.
 pub(super) fn settle_interrupted(
     pool: &PoolService,
     source: &Arc<dyn AlertSource>,
     state: &StateMap,
+    spec: &str,
     step: &PlanStepRow,
     stop: StopCheck<'_>,
 ) -> Interrupted {
-    match settle(pool, source, state, step, stop) {
+    match settle(pool, source, state, spec, step, stop) {
         Ok(settled) => settled,
         Err(MoveFailure::CutOff(_)) => Interrupted::Stopped,
         Err(MoveFailure::Step(StepFailure::Failed(e) | StepFailure::Unknown(e))) => {
@@ -270,6 +276,7 @@ fn settle(
     pool: &PoolService,
     source: &Arc<dyn AlertSource>,
     state: &StateMap,
+    spec: &str,
     step: &PlanStepRow,
     stop: StopCheck<'_>,
 ) -> Result<Interrupted, MoveFailure> {
@@ -280,9 +287,9 @@ fn settle(
     let (src_dir, dst_dir) = (Path::new(&step.src), Path::new(dst));
     let root = managed_root_of(pool, dst_dir)
         .ok_or_else(|| format!("destination {dst} is outside every managed root"))?;
-    // At the destination where the base was recorded before the process died.
-    let infohash =
-        torrent_at(pool, src_dir).or_else(|e| torrent_at(pool, dst_dir).map_err(|_| e))?;
+    let Ok(PlanSpec::Relocate { infohash, .. }) = serde_json::from_str(spec) else {
+        return Err("the plan's stored request names no torrent to relocate".into());
+    };
     let files: Vec<_> = pool
         .with_store(|s| s.torrent_files(&infohash))
         .map_err(|e| format!("could not read torrent {infohash}'s file list: {e}"))?
@@ -308,6 +315,14 @@ fn settle(
         return Err(format!("torrent {infohash} has no files to look for").into());
     }
     if whole(src_dir) && none(dst_dir) {
+        // Run again, the step moves whichever torrent is based at the source.
+        if torrent_at(pool, src_dir)? != infohash {
+            return Err(format!(
+                "another torrent than {infohash}, which the plan relocates, is based at {}",
+                src_dir.display()
+            )
+            .into());
+        }
         return Ok(Interrupted::NotMoved);
     }
     if !(whole(dst_dir) && none(src_dir)) {
@@ -453,10 +468,12 @@ fn copy_part_file(src: &Path, dst: &Path, dst_dir: &std::fs::File) -> std::io::R
 /// before the step is journaled done.
 ///
 /// Across devices libtorrent copies each file and removes the source, and
-/// nothing it does makes the copy durable: without this, a power loss after
-/// the journal write could leave the destination empty or missing while
-/// the source is gone. Inside one filesystem the move is a rename, and the
-/// files' fsyncs find nothing dirty. A failure here comes after the move
+/// the shim has made each copy and its directories durable before that, so
+/// the fsyncs here find nothing dirty but what was carried afterwards (a part
+/// file). Inside one filesystem the move is a rename with no fsync behind
+/// it: without this, a power loss after the journal write could undo it, and
+/// leave the payload somewhere the journal says it left. A failure here
+/// comes after the move
 /// happened, so it is [`StepFailure::Unknown`], never `failed`, which would
 /// invite a retry over a payload that already left the source.
 fn make_durable(
@@ -632,8 +649,14 @@ fn record_new_base(pool: &PoolService, infohash: &str, dir: &Path) {
 /// Not a limit on the move. One inside one filesystem is a rename and lands
 /// almost immediately; across filesystems libtorrent copies, for as long as
 /// the payload takes, and a wait that gave up on it left a move that then
-/// landed with nothing recorded. Asking the session is for the report that
-/// was dropped: its save path changes only once the move is done.
+/// landed with nothing recorded. Asking the session is for a success whose
+/// report was dropped: its save path changes only once the move is done.
+///
+/// It cannot find a *failure* whose report was dropped. The save path stays
+/// at the source then, exactly as while libtorrent is copying, and nothing
+/// the engine reports tells the two apart, so that wait ends only at a
+/// shutdown or the torrent's removal. Each time it asks in vain it warns,
+/// naming the restart that settles the step.
 const STORAGE_MOVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 const STORAGE_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -719,7 +742,8 @@ fn await_storage_move_within(
         // pool work a bounded drain and then closes the session under it.
         // Waiting on regardless only meant the cut-off went unrecorded, the
         // step left `in_progress` with nothing saying why. Give the move a
-        // short grace, then stop, say so, and park the step with the reason.
+        // short grace, then stop, say so, and leave the step `in_progress`
+        // with the reason, for the next boot to settle.
         if cut_off_at.is_none() && stop() {
             cut_off_at = Some(std::time::Instant::now() + stop_grace);
             info!(
@@ -758,12 +782,16 @@ fn await_storage_move_within(
                     );
                     return Ok(path);
                 }
-                _ => info!(
+                _ => warn!(
                     target: "torrentd::pool::apply",
                     infohash = %hash,
+                    src,
                     dst,
                     waited_secs = started.elapsed().as_secs(),
-                    "libtorrent is still moving the payload",
+                    "libtorrent has reported no outcome of the move: it is still copying, or \
+                     the report of its failure was dropped. If nothing is being written to \
+                     the destination, restart the daemon, and the boot settles the step by \
+                     where the payload is",
                 ),
             }
             ask_at = std::time::Instant::now() + within;

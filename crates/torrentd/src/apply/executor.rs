@@ -8,6 +8,7 @@ use torrentd_engine::StateMap;
 use torrentd_pool::model::ops;
 use torrentd_pool::model::plan_status;
 use torrentd_pool::model::step_status;
+use torrentd_pool::model::PlanRow;
 use torrentd_pool::model::PlanStepRow;
 use tracing::error;
 use tracing::info;
@@ -90,7 +91,7 @@ pub(super) fn apply_inner(
     // Only the boot's re-drive: an API apply that finds a move `in_progress`
     // may be looking at one another apply is waiting on right now.
     if resume {
-        settle_moves(pool, source, state, plan_id, &mut steps, stop)?;
+        settle_moves(pool, source, state, &plan, &mut steps, stop)?;
     }
 
     if let Some(stuck) = steps.iter().find(|s| s.status == step_status::IN_PROGRESS) {
@@ -477,10 +478,11 @@ fn settle_moves(
     pool: &PoolService,
     source: &Arc<dyn AlertSource>,
     state: &StateMap,
-    plan_id: i64,
+    plan: &PlanRow,
     steps: &mut [PlanStepRow],
     stop: StopCheck<'_>,
 ) -> Result<(), String> {
+    let plan_id = plan.id;
     for step in steps
         .iter_mut()
         .filter(|s| s.op == ops::MOVE_TORRENT && s.status == step_status::IN_PROGRESS)
@@ -488,7 +490,7 @@ fn settle_moves(
         if stop() {
             return Err(SHUTTING_DOWN.into());
         }
-        let status = match settle_interrupted(pool, source, state, step, stop) {
+        let status = match settle_interrupted(pool, source, state, &plan.spec, step, stop) {
             Interrupted::Landed => step_status::DONE,
             Interrupted::NotMoved => step_status::PENDING,
             Interrupted::Stopped => return Err(SHUTTING_DOWN.into()),

@@ -21,6 +21,16 @@ use crate::apply::test_support::unclaimed_loaded_on;
 use crate::apply::test_support::write;
 use crate::config::Config;
 
+/// [`relocate_plan`], stored with its request as the API stores it.
+fn stored_relocate_plan(pool: &PoolService, ih: &str) -> i64 {
+    let spec = PlanSpec::Relocate {
+        infohash: ih.to_owned(),
+        dest_root_id: pool.roots()[0].0,
+        dest_rel: "new".into(),
+    };
+    pool.create_plan(&spec).unwrap().expect("plan builds")
+}
+
 /// Index `T` with its payload at `old/T/a.bin`, matched, and mark it
 /// adopted as an adoption into a profile would.
 fn adopted_at_old(pool: &PoolService, root: &Path, ih: &str) {
@@ -157,7 +167,7 @@ fn unowned_relocate(dir: &Path) -> (Arc<PoolService>, i64, PathBuf) {
         Some(&root.join("old")),
         &[("T/a.bin", 100)],
     );
-    let plan_id = relocate_plan(&pool, &ih);
+    let plan_id = stored_relocate_plan(&pool, &ih);
     (pool, plan_id, src_file)
 }
 
@@ -641,7 +651,7 @@ fn loaded_session(
     StateMap,
 ) {
     add_and_rematch(pool, ih, "T", Some(&root.join("old")), &[("T/a.bin", 100)]);
-    let plan_id = relocate_plan(pool, ih);
+    let plan_id = stored_relocate_plan(pool, ih);
     let mock = Arc::new(torrentd_engine::MockEngine::new());
     let hash = libtorrent_safe::InfoHash::from_hex(ih).unwrap();
     let handle = mock.register_handle(hash);
@@ -1232,6 +1242,32 @@ fn a_storage_move_whose_report_was_dropped_is_confirmed_by_the_session() {
     );
 }
 
+/// What asking the session cannot find: a failure whose report was dropped
+/// leaves the torrent at the source, as a move still copying does. The wait
+/// goes on past any number of asks, and a shutdown is what ends it.
+#[test]
+fn a_storage_move_whose_failure_report_was_dropped_is_waited_for_until_a_stop() {
+    let hash = libtorrent_safe::InfoHash([9; 20]);
+    let state = state_with(hash);
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let asks = || asked.load(std::sync::atomic::Ordering::SeqCst);
+    let ended = await_storage_move_within(
+        &state,
+        &hash,
+        "/pool/old/T",
+        "/pool/new/T",
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+        &|| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some("/pool/old/T".to_owned())
+        },
+        &|| asks() >= 3,
+    );
+    assert!(matches!(ended, Err(MoveFailure::CutOff(_))), "{ended:?}");
+    assert_eq!(asks(), 3);
+}
+
 /// A state map holding one torrent, at `hash`, with no move reported.
 fn state_with(hash: libtorrent_safe::InfoHash) -> StateMap {
     let state = StateMap::new();
@@ -1375,12 +1411,16 @@ fn a_move_a_shutdown_cut_off_is_left_for_the_next_boot() {
 
 /// A relocate a dead process left `in_progress`, as the next boot's re-drive
 /// finds it: the plan `applying`, `T` loaded at `held_at`, and the payload
-/// wherever `place` puts it under the root. Re-drives it.
-fn redrive_interrupted(
-    dir: &Path,
-    held_at: &str,
-    place: impl FnOnce(&Path),
-) -> (Arc<PoolService>, i64, Arc<torrentd_engine::MockEngine>) {
+/// wherever `place` puts it under the root.
+struct Boot {
+    pool: Arc<PoolService>,
+    plan_id: i64,
+    mock: Arc<torrentd_engine::MockEngine>,
+    source: Arc<dyn AlertSource>,
+    state: StateMap,
+}
+
+fn interrupted(dir: &Path, held_at: &str, place: impl FnOnce(&Path)) -> Boot {
     let root = dir.join("pool");
     write(&root, "old/T/a.bin", 100);
     let pool = service(dir, true);
@@ -1393,14 +1433,69 @@ fn redrive_interrupted(
     })
     .unwrap();
     place(&root);
-    let hash = libtorrent_safe::InfoHash::from_hex(&ih).unwrap();
+    Boot {
+        pool,
+        plan_id,
+        mock,
+        source,
+        state,
+    }
+}
+
+impl Boot {
+    fn redrive(&self, stop: StopCheck<'_>) {
+        let plans = crate::apply::unfinished_at_boot(&self.pool);
+        crate::apply::recovery::resume_unfinished(
+            &self.pool,
+            &self.source,
+            &self.state,
+            &plans,
+            stop,
+        );
+    }
+
+    /// The plan is `status`, its step still `in_progress`, and `T` still
+    /// based at the source.
+    fn assert_unsettled(&self, status: &str) {
+        let (plan, steps) = plan_state(&self.pool, self.plan_id);
+        assert_eq!(
+            (plan.as_str(), steps.as_slice()),
+            (status, &["in_progress".to_owned()][..])
+        );
+        let base = self
+            .pool
+            .with_store(|s| s.adoption_base(&"ab".repeat(20)))
+            .unwrap();
+        assert_eq!(base.map(|(_, b)| b), Some("old".to_owned()));
+    }
+}
+
+/// Re-drive [`interrupted`]'s plan, with a move it asks for landing at once.
+fn redrive_interrupted(
+    dir: &Path,
+    held_at: &str,
+    place: impl FnOnce(&Path),
+) -> (Arc<PoolService>, i64, Arc<torrentd_engine::MockEngine>) {
+    let boot = interrupted(dir, held_at, place);
+    redrive_landing(&boot, dir);
+    (boot.pool, boot.plan_id, boot.mock)
+}
+
+fn redrive_landing(boot: &Boot, dir: &Path) {
+    let root = dir.join("pool");
+    let hash = libtorrent_safe::InfoHash::from_hex(&"ab".repeat(20)).unwrap();
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
-        // libtorrent's part: a move asked for lands at once.
-        let (done, state, mock, root) = (&done, &state, &mock, &root);
+        let (done, state, root) = (&done, &boot.state, &root);
+        // Not the engine's recorded call, which an earlier re-drive may have
+        // made: a report ahead of this move's `Pending` would be overwritten.
+        state.update(&hash, |t| t.storage_move = None);
         s.spawn(move || {
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                if moved_storage(mock) {
+                if matches!(
+                    state.get(&hash).and_then(|t| t.storage_move),
+                    Some(StorageMove::Pending)
+                ) {
                     std::fs::create_dir_all(root.join("new")).unwrap();
                     if root.join("old/T").exists() && !root.join("new/T").exists() {
                         std::fs::rename(root.join("old/T"), root.join("new/T")).unwrap();
@@ -1415,11 +1510,9 @@ fn redrive_interrupted(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         });
-        let plans = crate::apply::unfinished_at_boot(&pool);
-        crate::apply::recovery::resume_unfinished(&pool, &source, state, &plans, &|| false);
+        boot.redrive(&|| false);
         done.store(true, std::sync::atomic::Ordering::SeqCst);
     });
-    (pool, plan_id, mock)
 }
 
 /// Rename the payload under `root` to the destination, as a move that landed.
@@ -1531,6 +1624,147 @@ fn a_landed_move_whose_session_is_elsewhere_is_parked() {
     let (pool, plan_id, mock) = redrive_interrupted(dir.path(), "elsewhere", land);
     assert_eq!(plan_state(&pool, plan_id).0, "failed");
     assert!(!moved_storage(&mock));
+}
+
+/// The process can also die between the base being recorded and the journal
+/// write: the base names the destination already, and the step is finished.
+#[test]
+fn a_landed_move_whose_base_was_recorded_is_settled() {
+    for held_at in ["old", "new"] {
+        let dir = tempfile::tempdir().unwrap();
+        let boot = interrupted(dir.path(), held_at, land);
+        record_new_base(&boot.pool, &"ab".repeat(20), &dir.path().join("pool/new"));
+        redrive_landing(&boot, dir.path());
+        assert_settled(&boot.pool, boot.plan_id, dir.path());
+        assert_eq!(moved_storage(&boot.mock), held_at == "old");
+    }
+}
+
+/// Base another torrent, `U`, whose whole payload is there, at `at`.
+fn another_based_at(pool: &PoolService, root: &Path, at: &str) -> String {
+    let ih = "cd".repeat(20);
+    write(root, &format!("{at}/U/b.bin"), 50);
+    add_and_rematch(pool, &ih, "U", Some(&root.join(at)), &[("U/b.bin", 50)]);
+    rebase(pool, &ih, Some(at));
+    ih
+}
+
+/// Set where the index bases `ih`, or that it is based nowhere.
+fn rebase(pool: &PoolService, ih: &str, at: Option<&str>) {
+    let root_id = at.map(|_| pool.roots()[0].0);
+    pool.with_store(|s| s.set_adoption(ih, AdoptionState::Matched, root_id, at, None, None, None))
+        .unwrap();
+    let base = pool.with_store(|s| s.adoption_base(ih)).unwrap();
+    assert_eq!(base.map(|(_, b)| b).as_deref(), at);
+}
+
+/// A destination other torrents use is one the planner allows. Which torrent
+/// landed there is read from the plan, not from who is based there.
+#[test]
+fn a_landed_move_into_a_directory_another_torrent_uses_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    let boot = interrupted(dir.path(), "new", land);
+    let other = another_based_at(&boot.pool, &root, "new");
+    record_new_base(&boot.pool, &"ab".repeat(20), &root.join("new"));
+    redrive_landing(&boot, dir.path());
+    assert_settled(&boot.pool, boot.plan_id, dir.path());
+    let base = boot.pool.with_store(|s| s.adoption_base(&other)).unwrap();
+    assert_eq!(base.map(|(_, b)| b), Some("new".to_owned()));
+}
+
+/// A plan whose torrent is in neither place is not settled by a whole torrent
+/// that happens to be based at the destination.
+#[test]
+fn another_torrent_at_the_destination_does_not_settle_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    let boot = interrupted(dir.path(), "old", |root| {
+        std::fs::remove_dir_all(root.join("old")).unwrap()
+    });
+    another_based_at(&boot.pool, &root, "new");
+    rebase(&boot.pool, &"ab".repeat(20), None);
+    redrive_landing(&boot, dir.path());
+    let (status, steps) = plan_state(&boot.pool, boot.plan_id);
+    assert_eq!(
+        (status.as_str(), steps.as_slice()),
+        ("failed", &["in_progress".to_owned()][..])
+    );
+    assert!(!moved_storage(&boot.mock), "{:?}", boot.mock.calls());
+}
+
+/// A step that never moved is not run again where the torrent based at its
+/// source is another one, which is the one it would move.
+#[test]
+fn an_interrupted_move_is_not_run_on_another_torrent_at_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    let boot = interrupted(dir.path(), "old", |_| {});
+    another_based_at(&boot.pool, &root, "old");
+    rebase(&boot.pool, &"ab".repeat(20), None);
+    redrive_landing(&boot, dir.path());
+    let (status, steps) = plan_state(&boot.pool, boot.plan_id);
+    assert_eq!(
+        (status.as_str(), steps.as_slice()),
+        ("failed", &["in_progress".to_owned()][..])
+    );
+    assert!(!moved_storage(&boot.mock), "{:?}", boot.mock.calls());
+}
+
+/// A landed move of a torrent a profile owns but did not load is for a human:
+/// its session's record of the source cannot be brought along from here.
+#[test]
+fn a_landed_move_whose_profile_did_not_load_is_parked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut boot = interrupted(dir.path(), "old", land);
+    (boot.source, boot.state) = engine_and_state();
+    assign(&boot.pool, dir.path(), &"ab".repeat(20));
+    boot.redrive(&|| false);
+    boot.assert_unsettled("failed");
+}
+
+/// A shutdown during the settle's own move, or before a step is looked at,
+/// leaves the plan `applying` and unrecorded for the boot after.
+#[test]
+fn a_shutdown_leaves_an_interrupted_move_for_the_next_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = interrupted(dir.path(), "old", land);
+
+    // Latched after the re-drive's own look, so the step's is the one it meets.
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    boot.redrive(&|| looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0);
+    boot.assert_unsettled("applying");
+    assert!(!moved_storage(&boot.mock), "{:?}", boot.mock.calls());
+
+    // Latched once the settle asks for the move, whose report never comes.
+    boot.redrive(&|| moved_storage(&boot.mock));
+    assert!(moved_storage(&boot.mock));
+    boot.assert_unsettled("applying");
+
+    redrive_landing(&boot, dir.path());
+    assert_settled(&boot.pool, boot.plan_id, dir.path());
+}
+
+/// A session libtorrent could not move onto the landed payload is parked with
+/// nothing recorded: it still serves from the source.
+#[test]
+fn a_landed_move_whose_session_cannot_follow_it_is_parked() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = interrupted(dir.path(), "old", land);
+    let hash = libtorrent_safe::InfoHash::from_hex(&"ab".repeat(20)).unwrap();
+    // libtorrent's report, in place by the time the wait first looks again.
+    boot.redrive(&|| {
+        if moved_storage(&boot.mock) {
+            boot.state.update(&hash, |t| {
+                t.storage_move = Some(StorageMove::Failed {
+                    message: "no space".into(),
+                })
+            });
+        }
+        false
+    });
+    assert!(moved_storage(&boot.mock));
+    boot.assert_unsettled("failed");
 }
 
 /// An unowned directory's rename that outlived its process is recorded too.
