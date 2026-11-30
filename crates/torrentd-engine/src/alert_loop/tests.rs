@@ -481,6 +481,12 @@ fn listen_failed_on(endpoint: &str) -> Alert {
     }
 }
 
+/// The listen outcomes of a session that listens on the port it was last
+/// confirmed on: a [`MockEngine`] opens no socket the kernel could be asked of.
+fn listening_events() -> Arc<ListenEvents> {
+    Arc::new(ListenEvents::with_probe(|_, _| Ok(true)))
+}
+
 /// The binds `engine` was asked for, in order.
 fn applied_binds(engine: &MockEngine) -> Vec<String> {
     engine
@@ -582,7 +588,7 @@ fn a_rebind_failure_on_the_only_session_is_reverted_and_not_fatal() {
     use crate::port_forward::RenewOutcome;
 
     let engine = Arc::new(MockEngine::new());
-    let events = Arc::new(ListenEvents::new());
+    let events = listening_events();
     let seen: Arc<parking_lot::Mutex<Vec<ShutdownReason>>> = Arc::default();
     let handle = builder_with(Arc::clone(&engine))
         .fatal_listen_failure(true)
@@ -633,7 +639,7 @@ fn a_rebind_failure_on_the_only_session_is_reverted_and_not_fatal() {
 #[test]
 fn a_rebind_whose_revert_also_fails_is_fatal_on_the_only_session() {
     let engine = Arc::new(MockEngine::new());
-    let events = Arc::new(ListenEvents::new());
+    let events = listening_events();
     let handle = builder_with(Arc::clone(&engine))
         .fatal_listen_failure(true)
         .listen_events(Arc::clone(&events))
@@ -660,7 +666,7 @@ fn a_rebind_whose_revert_also_fails_is_fatal_on_the_only_session() {
 #[test]
 fn a_late_failure_for_the_new_port_during_the_revert_is_not_fatal() {
     let engine = Arc::new(MockEngine::new());
-    let events = Arc::new(ListenEvents::new());
+    let events = listening_events();
     let handle = builder_with(Arc::clone(&engine))
         .fatal_listen_failure(true)
         .listen_events(Arc::clone(&events))
@@ -702,7 +708,7 @@ fn an_ipv6_failure_beside_an_ipv4_success_on_the_new_port_is_rebound_and_not_fat
     use crate::port_forward::RenewOutcome;
 
     let engine = Arc::new(MockEngine::new());
-    let events = Arc::new(ListenEvents::new());
+    let events = listening_events();
     let handle = builder_with(Arc::clone(&engine))
         .fatal_listen_failure(true)
         .listen_events(Arc::clone(&events))
