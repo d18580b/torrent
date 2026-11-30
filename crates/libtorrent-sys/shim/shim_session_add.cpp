@@ -293,13 +293,34 @@ void enforce_no_download(lt::torrent_flags_t& f) {
     f |= lt::torrent_flags::upload_mode;
 }
 
-lt::torrent_flags_t build_torrent_flags(std::uint32_t caller_flags) {
+// What an lt_add_torrent_*_download add applies instead, equally last: the
+// same flags off, and upload_mode and seed_mode off with them. Neither the
+// caller's bits nor the resume data can put any of them back.
+//
+// duplicate_is_error, because without it an add of a torrent the session
+// already holds succeeds and hands that torrent back: the opt-in would be
+// recorded against a torrent whose own add never asked for it.
+void allow_download(lt::torrent_flags_t& f) {
+    f &= ~(forbidden_torrent_flags
+           | lt::torrent_flags::upload_mode
+           | lt::torrent_flags::seed_mode);
+    f |= lt::torrent_flags::duplicate_is_error;
+}
+
+// The only two flag policies an add can end with. `download` comes from which
+// entry point was called, never from a flag bit or the resume data.
+void apply_download_policy(lt::torrent_flags_t& f, bool download) {
+    if (download) allow_download(f);
+    else enforce_no_download(f);
+}
+
+lt::torrent_flags_t build_torrent_flags(std::uint32_t caller_flags, bool download) {
     // Start from a quiet default: not paused, not auto-managed, but with
     // update_subscribe so state_update_alert reaches us.
     lt::torrent_flags_t f = lt::torrent_flags::update_subscribe
                           | lt::torrent_flags::duplicate_is_error
                           | translate_torrent_flags(caller_flags);
-    enforce_no_download(f);
+    apply_download_policy(f, download);
     return f;
 }
 
@@ -481,10 +502,10 @@ void drop_web_seeds(lt::add_torrent_params& atp)
 
 void apply_add_params_common(lt::add_torrent_params& atp,
                              const char* save_path,
-                             std::uint32_t flags)
+                             std::uint32_t flags, bool download)
 {
     if (save_path && *save_path) atp.save_path = save_path;
-    atp.flags = build_torrent_flags(flags);
+    atp.flags = build_torrent_flags(flags, download);
     drop_web_seeds(atp);
 }
 
@@ -512,71 +533,100 @@ void apply_tracker_override(lt::add_torrent_params& atp,
 
 }  // namespace lt_shim
 
-extern "C" lt_handle lt_add_torrent_file(lt_session* s,
-                                         const uint8_t* data, size_t len,
-                                         const char* save_path, uint32_t flags,
-                                         const char* const* tracker_urls,
-                                         const int* tracker_tiers, size_t num_trackers,
-                                         uint8_t* infohash_out,
-                                         char* err_out, int err_len)
+namespace {
+
+// Register what session::add_torrent returned, with its download opt-in.
+//
+// A resume add without the opt-in does not set duplicate_is_error, so `h` may
+// be a torrent the session already held, and that one may have opted in. No
+// add without the opt-in returns a torrent that can download: it loses the
+// opt-in and goes back under the invariant.
+lt_handle finish_add(lt_session* s, lt::torrent_handle const& h, bool download,
+                     std::uint8_t* infohash_out)
+{
+    if (infohash_out) {
+        auto ih = torrent_key(h.info_hashes());
+        std::memcpy(infohash_out, ih.data(), 20);
+    }
+    auto const id = s->register_handle(h, /*authoritative=*/true);
+    if (download) {
+        s->opt_in_download(id);
+    } else if (s->revoke_download(h)) {
+        enforce_no_download_live(h);
+    }
+    return id;
+}
+
+lt_handle add_torrent_file(lt_session* s,
+                           const uint8_t* data, size_t len,
+                           const char* save_path, uint32_t flags, bool download,
+                           const char* const* tracker_urls,
+                           const int* tracker_tiers, size_t num_trackers,
+                           uint8_t* infohash_out,
+                           char* err_out, int err_len)
 {
     if (!s || !data) { set_err(err_out, err_len, "null arg"); return 0; }
     LT_SHIM_TRY
     lt::add_torrent_params atp;
     atp.ti = std::make_shared<lt::torrent_info>(
         reinterpret_cast<const char*>(data), buffer_len(len));
-    apply_add_params_common(atp, save_path, flags);
+    apply_add_params_common(atp, save_path, flags, download);
     apply_tracker_override(atp, tracker_urls, tracker_tiers, num_trackers);
 
     lt::error_code ec;
     lt::torrent_handle h = s->ses.add_torrent(std::move(atp), ec);
     if (ec) { set_err(err_out, err_len, ec.message()); return 0; }
     if (!h.is_valid()) { set_err(err_out, err_len, "invalid handle"); return 0; }
-    if (infohash_out) {
-        auto ih = torrent_key(h.info_hashes());
-        std::memcpy(infohash_out, ih.data(), 20);
-    }
-    return s->register_handle(h, /*authoritative=*/true);
+    return finish_add(s, h, download, infohash_out);
     LT_SHIM_CATCH(err_out, err_len, 0)
 }
 
-extern "C" lt_handle lt_add_torrent_magnet(lt_session* s,
-                                           const char* uri,
-                                           const char* save_path, uint32_t flags,
-                                           uint8_t* infohash_out,
-                                           char* err_out, int err_len)
+lt_handle add_torrent_magnet(lt_session* s,
+                             const char* uri,
+                             const char* save_path, uint32_t flags, bool download,
+                             uint8_t* infohash_out,
+                             char* err_out, int err_len)
 {
     if (!s || !uri) { set_err(err_out, err_len, "null arg"); return 0; }
     LT_SHIM_TRY
     lt::error_code ec;
     lt::add_torrent_params atp = lt::parse_magnet_uri(uri, ec);
     if (ec) { set_err(err_out, err_len, ec.message()); return 0; }
-    apply_add_params_common(atp, save_path, flags);
+    apply_add_params_common(atp, save_path, flags, download);
 
     lt::torrent_handle h = s->ses.add_torrent(std::move(atp), ec);
     if (ec) { set_err(err_out, err_len, ec.message()); return 0; }
     if (!h.is_valid()) { set_err(err_out, err_len, "invalid handle"); return 0; }
-    if (infohash_out) {
-        auto ih = torrent_key(h.info_hashes());
-        std::memcpy(infohash_out, ih.data(), 20);
-    }
-    return s->register_handle(h, /*authoritative=*/true);
+    return finish_add(s, h, download, infohash_out);
     LT_SHIM_CATCH(err_out, err_len, 0)
 }
 
-extern "C" lt_handle lt_add_torrent_resume_ex(lt_session* s,
-                                              const uint8_t* resume_buf, size_t resume_len,
-                                              const uint8_t* torrent_buf, size_t torrent_len,
-                                              const char* save_path_override,
-                                              uint32_t flags_set, uint32_t flags_clear,
-                                              uint8_t* infohash_out,
-                                              char* err_out, int err_len)
+// Whether the resume data itself carries seed mode, decoded under the limits
+// read_resume_data decodes it with. Any integer but 0 counts, as there.
+bool resume_says_seed_mode(lt::span<char const> resume)
+{
+    lt::load_torrent_limits const cfg{};
+    lt::error_code ec;
+    lt::bdecode_node const rd = lt::bdecode(resume, ec, nullptr,
+                                            cfg.max_decode_depth,
+                                            cfg.max_decode_tokens);
+    return !ec && rd.type() == lt::bdecode_node::dict_t
+        && rd.dict_find_int_value("seed_mode", 0) != 0;
+}
+
+lt_handle add_torrent_resume(lt_session* s,
+                             const uint8_t* resume_buf, size_t resume_len,
+                             const uint8_t* torrent_buf, size_t torrent_len,
+                             const char* save_path_override,
+                             uint32_t flags_set, uint32_t flags_clear, bool download,
+                             uint8_t* infohash_out,
+                             char* err_out, int err_len)
 {
     if (!s || !resume_buf) { set_err(err_out, err_len, "null arg"); return 0; }
     LT_SHIM_TRY
     lt::error_code ec;
-    lt::add_torrent_params atp = lt::read_resume_data(
-        lt::span<char const>(reinterpret_cast<const char*>(resume_buf), resume_len), ec);
+    lt::span<char const> const resume(reinterpret_cast<const char*>(resume_buf), resume_len);
+    lt::add_torrent_params atp = lt::read_resume_data(resume, ec);
     if (ec) { set_err(err_out, err_len, ec.message()); return 0; }
 
     // Resume data only carries the info dict when save_resume_data was called
@@ -590,6 +640,20 @@ extern "C" lt_handle lt_add_torrent_resume_ex(lt_session* s,
     }
 
     if (save_path_override && *save_path_override) atp.save_path = save_path_override;
+
+    // Seed mode's piece list is a claim nothing checked yet: libtorrent hashes
+    // each piece only as it first serves it. Out of seed mode libtorrent would
+    // take that list as pieces it has verified, and never hash or fetch any of
+    // them, so an add that clears seed mode drops it: whatever is on disk is
+    // checked in full instead. The resume data is asked rather than atp.flags:
+    // read_resume_data clears seed mode itself when a file priority is 0, and
+    // keeps the list.
+    if (download && (resume_says_seed_mode(resume)
+                     || (flags_set & LT_TF_SEED_MODE))) {
+        atp.have_pieces.clear();
+        atp.verified_pieces.clear();
+        atp.unfinished_pieces.clear();
+    }
 
     // Order matters: set then clear, so a caller can clear a broad group and
     // re-set one bit within it. Translation only — see translate_torrent_flags.
@@ -611,17 +675,90 @@ extern "C" lt_handle lt_add_torrent_resume_ex(lt_session* s,
     // .fastresume carrying auto_managed=1 would otherwise have libtorrent lift
     // upload mode after optimistic_disk_retry, and our own resume saves would
     // then persist the bit for every later restart.
-    enforce_no_download(atp.flags);
+    apply_download_policy(atp.flags, download);
 
     lt::torrent_handle h = s->ses.add_torrent(std::move(atp), ec);
     if (ec) { set_err(err_out, err_len, ec.message()); return 0; }
     if (!h.is_valid()) { set_err(err_out, err_len, "invalid handle"); return 0; }
-    if (infohash_out) {
-        auto ih = torrent_key(h.info_hashes());
-        std::memcpy(infohash_out, ih.data(), 20);
-    }
-    return s->register_handle(h, /*authoritative=*/true);
+    return finish_add(s, h, download, infohash_out);
     LT_SHIM_CATCH(err_out, err_len, 0)
+}
+
+}  // namespace
+
+extern "C" lt_handle lt_add_torrent_file(lt_session* s,
+                                         const uint8_t* data, size_t len,
+                                         const char* save_path, uint32_t flags,
+                                         const char* const* tracker_urls,
+                                         const int* tracker_tiers, size_t num_trackers,
+                                         uint8_t* infohash_out,
+                                         char* err_out, int err_len)
+{
+    return add_torrent_file(s, data, len, save_path, flags, /*download=*/false,
+                            tracker_urls, tracker_tiers, num_trackers,
+                            infohash_out, err_out, err_len);
+}
+
+extern "C" lt_handle lt_add_torrent_file_download(lt_session* s,
+                                                  const uint8_t* data, size_t len,
+                                                  const char* save_path, uint32_t flags,
+                                                  const char* const* tracker_urls,
+                                                  const int* tracker_tiers,
+                                                  size_t num_trackers,
+                                                  uint8_t* infohash_out,
+                                                  char* err_out, int err_len)
+{
+    return add_torrent_file(s, data, len, save_path, flags, /*download=*/true,
+                            tracker_urls, tracker_tiers, num_trackers,
+                            infohash_out, err_out, err_len);
+}
+
+extern "C" lt_handle lt_add_torrent_magnet(lt_session* s,
+                                           const char* uri,
+                                           const char* save_path, uint32_t flags,
+                                           uint8_t* infohash_out,
+                                           char* err_out, int err_len)
+{
+    return add_torrent_magnet(s, uri, save_path, flags, /*download=*/false,
+                              infohash_out, err_out, err_len);
+}
+
+extern "C" lt_handle lt_add_torrent_magnet_download(lt_session* s,
+                                                    const char* uri,
+                                                    const char* save_path, uint32_t flags,
+                                                    uint8_t* infohash_out,
+                                                    char* err_out, int err_len)
+{
+    return add_torrent_magnet(s, uri, save_path, flags, /*download=*/true,
+                              infohash_out, err_out, err_len);
+}
+
+extern "C" lt_handle lt_add_torrent_resume_ex(lt_session* s,
+                                              const uint8_t* resume_buf, size_t resume_len,
+                                              const uint8_t* torrent_buf, size_t torrent_len,
+                                              const char* save_path_override,
+                                              uint32_t flags_set, uint32_t flags_clear,
+                                              uint8_t* infohash_out,
+                                              char* err_out, int err_len)
+{
+    return add_torrent_resume(s, resume_buf, resume_len, torrent_buf, torrent_len,
+                              save_path_override, flags_set, flags_clear,
+                              /*download=*/false, infohash_out, err_out, err_len);
+}
+
+extern "C" lt_handle lt_add_torrent_resume_download(lt_session* s,
+                                                    const uint8_t* resume_buf,
+                                                    size_t resume_len,
+                                                    const uint8_t* torrent_buf,
+                                                    size_t torrent_len,
+                                                    const char* save_path_override,
+                                                    uint32_t flags_set, uint32_t flags_clear,
+                                                    uint8_t* infohash_out,
+                                                    char* err_out, int err_len)
+{
+    return add_torrent_resume(s, resume_buf, resume_len, torrent_buf, torrent_len,
+                              save_path_override, flags_set, flags_clear,
+                              /*download=*/true, infohash_out, err_out, err_len);
 }
 
 extern "C" int lt_add_info_hashes(const char* magnet_uri,

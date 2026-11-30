@@ -73,9 +73,10 @@ typedef uintptr_t lt_handle;
 #define LT_TF_UPLOAD_MODE     (1u << 6)
 #define LT_TF_APPLY_IP_FILTER (1u << 7)
 /* The flags below can each take a torrent out of upload mode, or make it
- * request pieces once it is out. Every lt_add_torrent_* clears them and sets
- * LT_TF_UPLOAD_MODE whatever the caller passes; they are named here so the
- * caller can say the same thing, and so a status view can report them. */
+ * request pieces once it is out. Every lt_add_torrent_* clears them whatever
+ * the caller passes, and all but the lt_add_torrent_*_download ones set
+ * LT_TF_UPLOAD_MODE; they are named here so the caller can say the same thing,
+ * and so a status view can report them. */
 #define LT_TF_SHARE_MODE          (1u << 8)
 #define LT_TF_SUPER_SEEDING       (1u << 9)
 #define LT_TF_SEQUENTIAL_DOWNLOAD (1u << 10)
@@ -296,6 +297,40 @@ lt_handle   lt_add_torrent_resume_ex(lt_session* s,
                                      uint8_t* infohash_out,
                                      char* err_out, int err_len);
 
+/* The download opt-in: each adds exactly as the function it is named after,
+ * except that the torrent may download. Whatever the caller's flags or the
+ * resume data say, LT_TF_UPLOAD_MODE and LT_TF_SEED_MODE are cleared rather
+ * than the first being forced, and the other flags every add clears are still
+ * cleared. Web seeds are dropped as on every add. Resume data that says seed
+ * mode (or a resume add whose flags_set does) lists pieces nothing has hashed,
+ * so its piece list is dropped and the payload on disk is checked in full.
+ *
+ * The opt-in belongs to the torrent these return and to nothing else: no flag
+ * bit and no resume data grants it, it is not written into resume data, and it
+ * ends with the torrent's removal, with lt_torrent_enforce_no_download, or
+ * with an lt_add_torrent_* call that returns the same torrent. A torrent the
+ * session already holds is refused (0, err_out populated), so none can gain
+ * the opt-in after its add. */
+lt_handle   lt_add_torrent_file_download(lt_session* s,
+                                         const uint8_t* data, size_t len,
+                                         const char* save_path, uint32_t flags,
+                                         const char* const* tracker_urls,
+                                         const int* tracker_tiers, size_t num_trackers,
+                                         uint8_t* infohash_out,
+                                         char* err_out, int err_len);
+lt_handle   lt_add_torrent_magnet_download(lt_session* s,
+                                           const char* uri,
+                                           const char* save_path, uint32_t flags,
+                                           uint8_t* infohash_out,
+                                           char* err_out, int err_len);
+lt_handle   lt_add_torrent_resume_download(lt_session* s,
+                                           const uint8_t* resume_buf, size_t resume_len,
+                                           const uint8_t* torrent_buf, size_t torrent_len,
+                                           const char* save_path_override,
+                                           uint32_t flags_set, uint32_t flags_clear,
+                                           uint8_t* infohash_out,
+                                           char* err_out, int err_len);
+
 /* Remove torrent `h` from the session and forget its handle; `h` names
  * nothing afterwards. With `delete_files` non-zero libtorrent also deletes the
  * torrent's payload from its save path. Asynchronous: the removal completes
@@ -328,8 +363,22 @@ int         lt_torrent_unset_flags(lt_session* s, lt_handle h, uint32_t flags);
  * pieces (LT_TF_AUTO_MANAGED, LT_TF_SHARE_MODE, LT_TF_SUPER_SEEDING,
  * LT_TF_SEQUENTIAL_DOWNLOAD, LT_TF_STOP_WHEN_READY), then set
  * LT_TF_UPLOAD_MODE. It takes no flags: it can never lift upload mode or set
- * anything else. LT_ERR for a null session or an unknown handle. */
+ * anything else. It also ends the torrent's download opt-in, so
+ * lt_torrent_set_download cannot lift upload mode again. LT_ERR for a null
+ * session or an unknown handle. */
 int         lt_torrent_enforce_no_download(lt_session* s, lt_handle h);
+
+/* Stop or restart the downloading of a torrent added with the download opt-in
+ * (lt_add_torrent_*_download). With `enable` 0 the torrent goes back under the
+ * no-download invariant but keeps its opt-in; with `enable` non-zero upload
+ * mode, and every flag an add clears, is cleared again, which is also how a
+ * torrent libtorrent itself put into upload mode after a failed write is
+ * restarted.
+ *
+ * Enabling a torrent that has no opt-in returns LT_ERR and changes nothing, so
+ * a torrent added without one has no way out of upload mode. LT_ERR too for a
+ * null session or an unknown handle. */
+int         lt_torrent_set_download(lt_session* s, lt_handle h, int enable);
 
 /* Move a torrent's payload to `new_path`, letting libtorrent perform the move
  * so its own storage state stays consistent. Completion arrives as
@@ -563,6 +612,42 @@ int         lt_torrent_details(lt_session* s, lt_handle h,
  * struct. */
 void        lt_torrent_details_free(struct lt_torrent_details* d);
 
+/* What one torrent has downloaded and has left to download, in bytes unless
+ * said otherwise. Each is libtorrent's torrent_status field of the same name
+ * (failed_bytes and redundant_bytes: total_failed_bytes and
+ * total_redundant_bytes). */
+struct lt_download_counters {
+    /* Received from peers since the torrent last started announcing:
+     * protocol overhead included, and payload alone. libtorrent zeroes these
+     * two, failed_bytes and redundant_bytes each time announcing restarts in
+     * the same session, as when a pause ends or a recheck completes, so a
+     * caller summing any of them must expect it to fall. */
+    uint64_t total_download;
+    uint64_t total_payload_download;
+    /* Payload received over the torrent's whole life; resume data keeps it. */
+    uint64_t all_time_download;
+    /* Pieces the torrent has, blocks not yet a whole piece included. */
+    uint64_t total_done;
+    /* The size of what the file priorities ask for, and how much is had. */
+    uint64_t total_wanted;
+    uint64_t total_wanted_done;
+    /* Received and thrown away: a piece that failed its hash, and data the
+     * torrent already had or never asked for. Both zeroed when
+     * total_download is. */
+    uint64_t failed_bytes;
+    uint64_t redundant_bytes;
+    /* Payload bytes/sec now. */
+    uint64_t download_payload_rate;
+};
+
+/* Fill *out with torrent `h`'s download counters, opted in to downloading or
+ * not. Blocks on the session's thread. Returns LT_OK / LT_ERR (err_out
+ * populated; LT_ERR_UNKNOWN_HANDLE_MSG for an unknown handle). On LT_ERR *out
+ * is untouched. Nothing to free. */
+int         lt_torrent_download_counters(lt_session* s, lt_handle h,
+                                         struct lt_download_counters* out,
+                                         char* err_out, int err_len);
+
 /* One file of a torrent in a session, in file-index order.
  *
  * `path` is torrent-relative and '/'-separated, at its full length:
@@ -731,9 +816,9 @@ size_t      lt_ffi_last_error(int call, char* out, size_t cap);
 
 /* These exist so a test can prove the no-download invariant against a real
  * peer, and nothing in the daemon calls them: the daemon never dials a peer
- * by address, and the status view carries no download counter because a
- * torrent this daemon adds never downloads. libtorrent-safe exposes them only
- * under its `test-api` feature. */
+ * by address, and reads what a torrent received through
+ * lt_torrent_download_counters. libtorrent-safe exposes them only under its
+ * `test-api` feature. */
 
 /* Hand torrent `h` the peer at `ip`:`port` (a numeric IPv4 or IPv6 address)
  * to connect to, as torrent_handle::connect_peer does. Asynchronous: the
@@ -744,8 +829,9 @@ int         lt_test_connect_peer(lt_session* s, lt_handle h,
                                  const char* ip, uint16_t port);
 
 /* Write torrent `h`'s `total_payload_download` to *out: the payload bytes it
- * has received from peers since it was added to this session, protocol
- * overhead and metadata excluded. Blocks on the session's thread. LT_OK, or
+ * has received from peers since it last started announcing (a resume after a
+ * pause, or a recheck, zeroes it), protocol overhead and metadata excluded.
+ * Blocks on the session's thread. LT_OK, or
  * LT_ERR for a null argument or an unknown handle (*out untouched). */
 int         lt_test_total_payload_download(lt_session* s, lt_handle h,
                                            uint64_t* out);
