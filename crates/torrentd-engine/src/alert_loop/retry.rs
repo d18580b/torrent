@@ -284,7 +284,9 @@ pub(super) fn execute_due_retries(
 /// without backing off: a restart into a full disk fetches blocks only to
 /// throw them away, and one held back for an hour after space returned is
 /// idle for nothing. A quota, and a write refused for any other reason, cannot
-/// be asked about, so each restart is an attempt and backs off.
+/// be asked about. A restart is an attempt, and backs off: libtorrent reports
+/// a write to a mapped file that faults as a full disk whatever the fault, so
+/// a failing disk has room and would otherwise be restarted every minute.
 ///
 /// A restart changes no pause, so a paused download stays paused.
 fn restart_download(
@@ -336,11 +338,7 @@ fn restart_download(
             s.phase = TorrentPhase::Downloading;
         }
     });
-    if stop == WriteStop::NoSpace {
-        defer_retry(state, clock, &handle.infohash);
-    } else {
-        back_off_if_armed(state, clock, &handle.infohash);
-    }
+    back_off_if_armed(state, clock, &handle.infohash);
 }
 
 /// The free space a download is restarted at, where it has that much left to

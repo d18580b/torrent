@@ -86,11 +86,14 @@ fn a_full_disk_restarts_its_download_once_it_has_room() {
         };
         assert_eq!(st.phase, phase, "{path}");
         let retry = st.retry.unwrap();
-        assert_eq!(retry.attempts, 3);
-        assert_eq!(
-            retry.next_attempt,
-            clock.now() + crate::state::RetryState::INITIAL_DELAY
-        );
+        // Asking is no attempt; restarting is.
+        let (attempts, delay) = if restarted {
+            (4, crate::state::RetryState::delay_for_attempt(4))
+        } else {
+            (3, crate::state::RetryState::INITIAL_DELAY)
+        };
+        assert_eq!(retry.attempts, attempts, "{path}");
+        assert_eq!(retry.next_attempt, clock.now() + delay, "{path}");
     }
 }
 
