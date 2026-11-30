@@ -525,9 +525,9 @@ where
                             ));
                         }
                         Ok(m) => {
-                            info!(profile_id = %p.id, tunnel_ip = %ip, gateway = %gateway, forwarded_port = m.port, gateway_epoch = m.epoch, "NAT-PMP port negotiated");
+                            info!(profile_id = %p.id, tunnel_ip = %ip, gateway = %gateway, forwarded_port = m.port, gateway_epoch = m.epoch.secs, "NAT-PMP port negotiated");
                             forwarded_port = Some(m.port);
-                            forwarded_epoch = m.epoch;
+                            forwarded_epoch = m.epoch.secs;
                             m.port
                         }
                         Err(e) => {
@@ -1056,7 +1056,7 @@ mod profile_construction_tests {
         );
         let health = out.up[0].health();
         assert_eq!(health.forwarded_port, Some(51413));
-        assert_eq!(health.forwarded_epoch, 77);
+        assert_eq!(health.forwarded_epoch.map(|e| e.secs), Some(77));
         assert_eq!(health.tunnel_ip, Some(TUNNEL_IP));
     }
 

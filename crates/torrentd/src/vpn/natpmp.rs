@@ -24,6 +24,8 @@ use std::net::UdpSocket;
 use std::time::Duration;
 use std::time::Instant;
 
+use torrentd_engine::port_forward::gateway_rebooted;
+use torrentd_engine::GatewayEpoch;
 use torrentd_engine::MapResult;
 use torrentd_engine::PortForwardError;
 use torrentd_engine::PortForwarder;
@@ -141,7 +143,7 @@ impl NatpmpForwarder {
         sock: &UdpSocket,
         opcode: u8,
         req: &PortMapRequest,
-    ) -> Result<Mapped, PortForwardError> {
+    ) -> Result<(Mapped, GatewayEpoch), PortForwardError> {
         let msg = encode_request(
             opcode,
             req.internal_port,
@@ -150,7 +152,10 @@ impl NatpmpForwarder {
         );
         let answer = exchange(sock, &msg, &self.timeouts, |b| answers(b, opcode))?;
         match answer {
-            Some(buf) => decode_response(&buf, opcode),
+            Some(buf) => {
+                let mapped = decode_response(&buf, opcode)?;
+                Ok((mapped, GatewayEpoch::now(mapped.epoch)))
+            }
             None => Err(PortForwardError::Timeout {
                 gateway: req.gateway,
             }),
@@ -289,6 +294,34 @@ impl PortForwarder for NatpmpForwarder {
         if req.lifetime_secs == 0 {
             return Err(PortForwardError::ZeroLifetime);
         }
+        // A gateway that restarted between the two answers holds only the
+        // second mapping, and RFC 6886 §3.6 has the client renew both at
+        // once. Asked again a second time at most: what a gateway that keeps
+        // restarting holds is the next renewal's to find.
+        if let Some(mapped) = self.map_pair(req, false)? {
+            return Ok(mapped);
+        }
+        warn!(
+            target: "torrentd::vpn::natpmp",
+            gateway = %req.gateway,
+            "NAT-PMP gateway restarted between the TCP and the UDP mapping; asking for both again",
+        );
+        self.map_pair(req, true)?.ok_or(PortForwardError::Timeout {
+            gateway: req.gateway,
+        })
+    }
+}
+
+impl NatpmpForwarder {
+    /// Map TCP, then UDP, on a socket of their own, so that no reply to an
+    /// earlier pair can answer this one. `None` when the UDP answer's epoch
+    /// says the gateway restarted after the TCP one, unless `settle`, which
+    /// takes the pair as it is.
+    fn map_pair(
+        &self,
+        req: &PortMapRequest,
+        settle: bool,
+    ) -> Result<Option<MapResult>, PortForwardError> {
         // Bind to the tunnel IP so the request never leaves the tunnel.
         let sock = UdpSocket::bind((req.bind_ip, 0))
             .map_err(|e| PortForwardError::Io(format!("bind {}: {e}", req.bind_ip)))?;
@@ -299,7 +332,7 @@ impl PortForwarder for NatpmpForwarder {
         // authoritative. Then send the same request for UDP (uTP): libtorrent
         // binds both to one listen port, and Proton's gateway answers the
         // pair with one external port.
-        let tcp = self.map_one(&sock, OP_MAP_TCP, req)?;
+        let (tcp, mut epoch) = self.map_one(&sock, OP_MAP_TCP, req)?;
         let tcp_port = tcp.port;
         // A standard gateway forwards to the internal port, which the session
         // listens on and announces. Nothing is deleted here: the mapping
@@ -313,13 +346,20 @@ impl PortForwarder for NatpmpForwarder {
             });
         }
         let mut lifetime_secs = tcp.lifetime_secs;
-        let udp_mapped = match self.map_one(&sock, OP_MAP_UDP, req) {
-            Ok(udp) if udp.port == tcp_port => {
+        let udp = self.map_one(&sock, OP_MAP_UDP, req);
+        if let Ok((_, seen)) = udp {
+            if gateway_rebooted(Some(epoch), seen) && !settle {
+                return Ok(None);
+            }
+            epoch = seen;
+        }
+        let udp_mapped = match udp {
+            Ok((udp, _)) if udp.port == tcp_port => {
                 // The renewal is due when the first of the two leases is.
                 lifetime_secs = lifetime_secs.min(udp.lifetime_secs);
                 true
             }
-            Ok(Mapped { port: udp_port, .. }) => {
+            Ok((Mapped { port: udp_port, .. }, _)) => {
                 // The gateway put it elsewhere. A UDP mapping on a different port is useless (we can't split the listen port), so
                 // release it rather than leave it orphaned until the lease ends.
                 //
@@ -362,12 +402,12 @@ impl PortForwarder for NatpmpForwarder {
                 false
             }
         };
-        Ok(MapResult {
+        Ok(Some(MapResult {
             port: tcp_port,
-            epoch: tcp.epoch,
+            epoch,
             udp_mapped,
             lifetime_secs,
-        })
+        }))
     }
 }
 
@@ -979,6 +1019,59 @@ mod tests {
         let fwd = test_forwarder(gw_port);
         fwd.unmap(&loopback_req()).unwrap();
         server.join().unwrap();
+    }
+
+    /// `success_response` with the gateway epoch `epoch`.
+    fn response_at(req_opcode: u8, external: u16, epoch: u32) -> [u8; 16] {
+        let mut r = success_response(req_opcode, external);
+        r[4..8].copy_from_slice(&epoch.to_be_bytes());
+        r
+    }
+
+    /// Answer one request per epoch of `epochs`, and return their opcodes.
+    fn gateway_with_epochs(epochs: &'static [u32]) -> (u16, thread::JoinHandle<Vec<u8>>) {
+        let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let gw_port = gw.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            epochs
+                .iter()
+                .map(|&epoch| {
+                    let mut buf = [0u8; 12];
+                    let (_n, peer) = gw.recv_from(&mut buf).unwrap();
+                    gw.send_to(&response_at(buf[1], 40001, epoch), peer)
+                        .unwrap();
+                    buf[1]
+                })
+                .collect()
+        });
+        (gw_port, server)
+    }
+
+    /// A gateway that restarts between the two answers lost the TCP mapping
+    /// it had just granted, and its UDP answer's epoch says so: both are asked
+    /// for again at once, and the epoch reported is the last answer's. Only
+    /// the TCP answer's epoch was read, and the loss stood until the next
+    /// renewal.
+    #[test]
+    fn a_gateway_restart_between_the_two_answers_maps_both_again() {
+        let (gw_port, server) = gateway_with_epochs(&[5000, 1, 1, 2]);
+        let m = test_forwarder(gw_port).map(&loopback_req()).unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            [OP_MAP_TCP, OP_MAP_UDP, OP_MAP_TCP, OP_MAP_UDP]
+        );
+        assert!(m.udp_mapped);
+        assert_eq!(m.epoch.secs, 2);
+    }
+
+    /// One that restarts every time is taken as it is after the second pair.
+    #[test]
+    fn a_gateway_that_keeps_restarting_is_asked_twice_and_no_more() {
+        let (gw_port, server) = gateway_with_epochs(&[5000, 1, 5000, 1]);
+        let m = test_forwarder(gw_port).map(&loopback_req()).unwrap();
+        assert_eq!(server.join().unwrap().len(), 4);
+        assert_eq!(m.epoch.secs, 1);
     }
 
     /// A late duplicate of the mapping's own answer, arriving while a delete

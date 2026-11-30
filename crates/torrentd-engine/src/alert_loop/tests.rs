@@ -559,7 +559,7 @@ fn renew_onto_40001(
             lifetime_secs: 60,
         },
         6881,
-        0,
+        None,
         RebindTarget {
             tunnel_ip,
             iface: "wg0",
@@ -605,6 +605,7 @@ fn a_rebind_failure_on_the_only_session_is_reverted_and_not_fatal() {
                 previous: 6881,
                 new: 40001,
                 reason: RebindFailure::ListenFailed(msg),
+                ..
             } if msg == "address already in use"
         ),
         "got {out:?}",

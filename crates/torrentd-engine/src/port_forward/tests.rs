@@ -146,7 +146,15 @@ fn renew_unchanged_does_not_rebind() {
     let fwd = MockForwarder::with_ports([6881]);
     let eng = MockEngine::new();
     let (p, listen) = (ProfileId::new("p"), attached());
-    let out = renew_and_rebind(&fwd, &eng, &req(), 6881, 0, target(&p, &listen), port_free);
+    let out = renew_and_rebind(
+        &fwd,
+        &eng,
+        &req(),
+        6881,
+        None,
+        target(&p, &listen),
+        port_free,
+    );
     assert!(matches!(
         out,
         RenewOutcome::Unchanged {
@@ -169,7 +177,15 @@ fn renew_changed_rebinds_the_live_session_and_leaves_the_reannounce_to_the_calle
     let eng = Arc::new(MockEngine::new());
     let (p, listen) = (ProfileId::new("p"), attached());
     let session = answer_rebind(&eng, &listen, &p, "10.2.0.2:40001", None);
-    let out = renew_and_rebind(&fwd, &*eng, &req(), 6881, 0, target(&p, &listen), port_free);
+    let out = renew_and_rebind(
+        &fwd,
+        &*eng,
+        &req(),
+        6881,
+        None,
+        target(&p, &listen),
+        port_free,
+    );
     session.join().unwrap();
     assert!(
         matches!(
@@ -197,13 +213,22 @@ fn a_refused_rebind_reannounces_nothing() {
     let eng = MockEngine::new();
     eng.inject_error("apply_settings", EngineError::Shutdown);
     let (p, listen) = (ProfileId::new("p"), attached());
-    let out = renew_and_rebind(&fwd, &eng, &req(), 6881, 0, target(&p, &listen), port_free);
+    let out = renew_and_rebind(
+        &fwd,
+        &eng,
+        &req(),
+        6881,
+        None,
+        target(&p, &listen),
+        port_free,
+    );
     assert!(matches!(
         out,
         RenewOutcome::RebindFailed {
             previous: 6881,
             new: 40001,
             reason: RebindFailure::Apply,
+            ..
         }
     ));
     assert!(reannounced(&eng).is_empty());
@@ -217,7 +242,7 @@ fn a_new_port_another_profile_holds_is_not_bound() {
     let fwd = MockForwarder::with_ports([40001]);
     let eng = MockEngine::new();
     let (p, listen) = (ProfileId::new("p"), attached());
-    let out = renew_and_rebind(&fwd, &eng, &req(), 6881, 0, target(&p, &listen), |p| {
+    let out = renew_and_rebind(&fwd, &eng, &req(), 6881, None, target(&p, &listen), |p| {
         p == 40001
     });
     assert!(
@@ -246,7 +271,7 @@ fn an_unchanged_port_another_profile_now_holds_is_reported() {
     let fwd = MockForwarder::with_ports([40001]);
     let eng = MockEngine::new();
     let (p, listen) = (ProfileId::new("p"), attached());
-    let out = renew_and_rebind(&fwd, &eng, &req(), 40001, 0, target(&p, &listen), |p| {
+    let out = renew_and_rebind(&fwd, &eng, &req(), 40001, None, target(&p, &listen), |p| {
         p == 40001
     });
     assert!(
@@ -271,14 +296,20 @@ fn a_port_taken_renewal_carries_the_gateways_epoch() {
     fwd.push_ok_epoch(40001, 7);
     let eng = MockEngine::new();
     let (p, listen) = (ProfileId::new("p"), attached());
-    let out = renew_and_rebind(&fwd, &eng, &req(), 6881, 500, target(&p, &listen), |p| {
-        p == 40001
-    });
+    let out = renew_and_rebind(
+        &fwd,
+        &eng,
+        &req(),
+        6881,
+        seen_ago(500, 30),
+        target(&p, &listen),
+        |p| p == 40001,
+    );
     assert!(
         matches!(
             out,
             RenewOutcome::PortTaken {
-                epoch: 7,
+                epoch: GatewayEpoch { secs: 7, .. },
                 rebooted: true,
                 ..
             }
@@ -325,7 +356,15 @@ fn a_rebind_the_session_fails_to_listen_on_is_reverted_and_not_announced() {
         ],
     );
     let revert = answer_revert(&eng, &listen, &p, "10.2.0.2:6881");
-    let out = renew_and_rebind(&fwd, &*eng, &req(), 6881, 0, target(&p, &listen), port_free);
+    let out = renew_and_rebind(
+        &fwd,
+        &*eng,
+        &req(),
+        6881,
+        None,
+        target(&p, &listen),
+        port_free,
+    );
     session.join().unwrap();
     revert.join().unwrap();
     assert!(
@@ -339,6 +378,7 @@ fn a_rebind_the_session_fails_to_listen_on_is_reverted_and_not_announced() {
                 previous: 6881,
                 new: 40001,
                 reason: RebindFailure::ListenFailed(msg),
+                ..
             } if msg == "address already in use"
         ),
         "got {out:?}",
@@ -385,7 +425,7 @@ fn a_rebind_with_no_listen_outcome_times_out_and_is_reverted() {
         &eng,
         &req(),
         6881,
-        0,
+        None,
         RebindTarget {
             timeout: Duration::from_millis(50),
             ..target(&p, &listen)
@@ -410,7 +450,15 @@ fn no_rebind_is_attempted_before_listen_outcomes_are_published() {
     let fwd = MockForwarder::with_ports([40001]);
     let eng = MockEngine::new();
     let (p, listen) = (ProfileId::new("p"), ListenEvents::new());
-    let out = renew_and_rebind(&fwd, &eng, &req(), 6881, 0, target(&p, &listen), port_free);
+    let out = renew_and_rebind(
+        &fwd,
+        &eng,
+        &req(),
+        6881,
+        None,
+        target(&p, &listen),
+        port_free,
+    );
     assert!(matches!(
         out,
         RenewOutcome::RebindFailed {
@@ -435,7 +483,7 @@ fn no_rebind_is_attempted_once_the_profile_is_fenced() {
         &eng,
         &req(),
         6881,
-        0,
+        None,
         RebindTarget {
             fenced: &fenced,
             ..target(&p, &listen)
@@ -448,6 +496,7 @@ fn no_rebind_is_attempted_once_the_profile_is_fenced() {
             previous: 6881,
             new: 40001,
             reason: RebindFailure::Fenced,
+            ..
         }
     ));
     assert!(applied_binds(&eng).is_empty(), "the session is left alone");
@@ -479,7 +528,15 @@ fn a_tcp_only_mapping_is_reported() {
     fwd.push_ok_tcp_only(6881);
     let eng = MockEngine::new();
     let (p, listen) = (ProfileId::new("p"), attached());
-    let out = renew_and_rebind(&fwd, &eng, &req(), 6881, 0, target(&p, &listen), port_free);
+    let out = renew_and_rebind(
+        &fwd,
+        &eng,
+        &req(),
+        6881,
+        None,
+        target(&p, &listen),
+        port_free,
+    );
     assert!(matches!(
         out,
         RenewOutcome::Unchanged {
@@ -495,7 +552,15 @@ fn renew_failure_keeps_previous_and_never_pauses() {
     fwd.push_err(PortForwardError::Gateway(3));
     let eng = MockEngine::new();
     let (p, listen) = (ProfileId::new("p"), attached());
-    let out = renew_and_rebind(&fwd, &eng, &req(), 6881, 0, target(&p, &listen), port_free);
+    let out = renew_and_rebind(
+        &fwd,
+        &eng,
+        &req(),
+        6881,
+        None,
+        target(&p, &listen),
+        port_free,
+    );
     assert!(matches!(out, RenewOutcome::RenewFailed(_)));
     // Renewal failure must not rebind and must never pause torrents.
     assert!(eng.calls().iter().all(|c| !matches!(
@@ -504,11 +569,84 @@ fn renew_failure_keeps_previous_and_never_pauses() {
     )));
 }
 
+/// An epoch `secs` received `ago` seconds ago.
+fn seen_ago(secs: u32, ago: u64) -> Option<GatewayEpoch> {
+    Some(GatewayEpoch {
+        secs,
+        at: Instant::now() - Duration::from_secs(ago),
+    })
+}
+
+/// RFC 6886 §3.6 at its edges, for a baseline of 1000: after 80 seconds the
+/// conservative estimate is 1070, and 1068 is still within the two seconds it
+/// allows. Read as "went backwards", a gateway that restarted and counted
+/// past the old epoch was missed, and one whose epoch slipped a second counted.
 #[test]
-fn gateway_rebooted_only_on_epoch_regression() {
-    assert!(!gateway_rebooted(0, 5)); // no baseline yet
-    assert!(!gateway_rebooted(100, 160)); // epoch advanced (normal)
-    assert!(gateway_rebooted(100, 50)); // epoch went backwards → reboot
+fn gateway_rebooted_follows_the_seven_eighths_rule() {
+    let at = Instant::now();
+    let seen = |secs, after| GatewayEpoch {
+        secs,
+        at: at + Duration::from_secs(after),
+    };
+    let rebooted = |before, now, after| gateway_rebooted(Some(seen(before, 0)), seen(now, after));
+
+    assert!(!gateway_rebooted(None, seen(5, 0)), "no baseline yet");
+    assert!(!rebooted(1000, 1080, 80), "kept pace");
+    assert!(
+        !rebooted(1000, 1068, 80),
+        "an eighth slow, less two seconds"
+    );
+    assert!(rebooted(1000, 1067, 80), "one second slower");
+    assert!(rebooted(100, 50, 30), "went backwards");
+    assert!(
+        !rebooted(1000, 998, 0),
+        "a two-second step back is tolerated"
+    );
+    assert!(rebooted(1000, 997, 0), "three seconds back");
+    // Restarted five seconds into a 30s interval, and past the old epoch.
+    assert!(rebooted(10, 25, 30));
+    // A baseline of 0 is a gateway that has just booted, and is a baseline.
+    assert!(rebooted(0, 10, 30));
+    assert!(!rebooted(u32::MAX - 10, u32::MAX, 10));
+}
+
+/// Every rebind that does not take still carries the epoch the gateway
+/// answered with: the fenced, the unobserved and the refused one alike.
+#[test]
+fn a_failed_rebind_carries_the_gateways_epoch() {
+    let p = ProfileId::new("p");
+    let (observed, unobserved) = (attached(), Arc::new(ListenEvents::new()));
+    let fenced = || true;
+    let cases = [
+        RebindTarget {
+            fenced: &fenced,
+            ..target(&p, &observed)
+        },
+        target(&p, &unobserved),
+        target(&p, &observed),
+    ];
+    for t in cases {
+        let fwd = MockForwarder::new();
+        fwd.push_ok_epoch(40001, 7);
+        let eng = MockEngine::new();
+        eng.inject_error("apply_settings", EngineError::Shutdown);
+        let out = renew_and_rebind(&fwd, &eng, &req(), 6881, seen_ago(500, 30), t, port_free);
+        assert!(
+            matches!(
+                out,
+                RenewOutcome::RebindFailed {
+                    epoch: GatewayEpoch { secs: 7, .. },
+                    rebooted: true,
+                    ..
+                }
+            ),
+            "got {out:?}"
+        );
+        assert!(matches!(
+            out.epoch(),
+            Some((GatewayEpoch { secs: 7, .. }, true))
+        ));
+    }
 }
 
 #[test]
@@ -523,7 +661,7 @@ fn renew_surfaces_gateway_reboot_without_extra_work() {
         &eng,
         &req(),
         6881,
-        500,
+        seen_ago(500, 30),
         target(&p, &listen),
         port_free,
     );
@@ -531,7 +669,7 @@ fn renew_surfaces_gateway_reboot_without_extra_work() {
         out,
         RenewOutcome::Unchanged {
             port: 6881,
-            epoch: 40,
+            epoch: GatewayEpoch { secs: 40, .. },
             rebooted: true,
             ..
         }

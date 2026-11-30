@@ -15,6 +15,7 @@ use std::sync::Weak;
 
 use parking_lot::Mutex;
 use torrentd_engine::EngineError;
+use torrentd_engine::GatewayEpoch;
 use torrentd_engine::InfoHash;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::ProfileConfig;
@@ -77,10 +78,10 @@ pub struct ProfileHealth {
     /// Current NAT-PMP-negotiated listening port (natpmp profiles only; `None`
     /// for static profiles).
     pub forwarded_port: Option<u16>,
-    /// Last gateway epoch seen for this profile's mapping (natpmp only; `0` when
-    /// unknown). A drop in this value across renewals means the gateway
-    /// rebooted (RFC 6886 §3.6).
-    pub forwarded_epoch: u32,
+    /// Last gateway epoch seen for this profile's mapping, and when (natpmp
+    /// only; `None` when unknown): what the next renewal's is judged against
+    /// (`torrentd_engine::port_forward::gateway_rebooted`).
+    pub forwarded_epoch: Option<GatewayEpoch>,
     /// Whether the last port-forward renewal succeeded. Always `true` for
     /// static profiles (nothing to renew).
     pub port_forward_ok: bool,
@@ -232,6 +233,7 @@ impl ProfileEntry {
         // `None` for a host profile, which has no tunnel to lose.
         tunnel_ip: Option<IpAddr>,
         forwarded_port: Option<u16>,
+        // As of now: the negotiation has just read it. 0 is none known.
         forwarded_epoch: u32,
     ) -> Self {
         Self {
@@ -246,7 +248,7 @@ impl ProfileEntry {
                 fence_generation: 0,
                 fence_reason: None,
                 forwarded_port,
-                forwarded_epoch,
+                forwarded_epoch: (forwarded_epoch != 0).then(|| GatewayEpoch::now(forwarded_epoch)),
                 port_forward_ok: true,
             }),
             resuming: Mutex::new(None),

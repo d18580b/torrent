@@ -87,6 +87,7 @@ pub use policy::seed_flags;
 pub use policy::verify_flags;
 pub use policy::TrackerRefusal;
 pub use port_forward::renew_and_rebind;
+pub use port_forward::GatewayEpoch;
 pub use port_forward::MapResult;
 #[cfg(any(test, feature = "test-support"))]
 pub use port_forward::MockForwarder;

@@ -709,38 +709,39 @@ pub(crate) fn record_outcome(
 ) -> bool {
     let profile_id = e.id();
     let labels = [("profile_id", profile_id.as_str())];
+    // Whatever became of the port, the gateway answered, so its epoch is
+    // current and a reboot it shows is counted once, against this baseline.
+    if let Some((epoch, rebooted)) = outcome.epoch() {
+        e.update_health(|h| h.forwarded_epoch = Some(epoch));
+        if rebooted {
+            metrics.inc_counter("profile_vpn_gateway_reboots_total", &labels);
+            info!(
+                target: "torrentd::port_forward_monitor",
+                profile_id = %profile_id, gateway_epoch = epoch.secs,
+                "NAT-PMP gateway rebooted (its epoch fell behind); this renewal asked for the mapping \
+                 again",
+            );
+        }
+    }
     match outcome {
         RenewOutcome::Unchanged {
-            port,
-            epoch,
-            rebooted,
-            udp_mapped,
-            ..
+            port, udp_mapped, ..
         } => {
             metrics.inc_counter("profile_port_forward_renewals_total", &labels);
             metrics.set_gauge("profile_port_forward_up", 1.0, &labels);
             metrics.set_gauge("profile_forwarded_port", port as f64, &labels);
             record_udp(metrics, &labels, udp_mapped);
             e.update_health(|h| {
-                h.forwarded_epoch = epoch;
                 h.port_forward_ok = true;
             });
-            if rebooted {
-                metrics.inc_counter("profile_vpn_gateway_reboots_total", &labels);
-                info!(
-                    target: "torrentd::port_forward_monitor",
-                    profile_id = %profile_id, gateway_epoch = epoch,
-                    "NAT-PMP gateway rebooted; mapping re-established on the same port",
-                );
-            }
             true
         }
         RenewOutcome::Rebound {
             previous,
             new,
             epoch,
-            rebooted,
             udp_mapped,
+            rebooted,
             ..
         } => {
             metrics.inc_counter("profile_port_forward_renewals_total", &labels);
@@ -750,44 +751,25 @@ pub(crate) fn record_outcome(
             record_udp(metrics, &labels, udp_mapped);
             e.update_health(|h| {
                 h.forwarded_port = Some(new);
-                h.forwarded_epoch = epoch;
                 h.port_forward_ok = true;
             });
-            if rebooted {
-                metrics.inc_counter("profile_vpn_gateway_reboots_total", &labels);
-            }
             info!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %profile_id, previous_port = previous, forwarded_port = new,
-                gateway_epoch = epoch, gateway_rebooted = rebooted,
+                gateway_epoch = epoch.secs, gateway_rebooted = rebooted,
                 "NAT-PMP port changed; rebound live session, reannouncing its torrents",
             );
             true
         }
-        RenewOutcome::PortTaken {
-            previous,
-            new,
-            epoch,
-            rebooted,
-        } => {
+        RenewOutcome::PortTaken { previous, new, .. } => {
             metrics.inc_counter(
                 FAILURES,
                 &[("profile_id", profile_id.as_str()), ("stage", "port_taken")],
             );
             metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
-            // The gateway answered, so its epoch is current whatever the port.
             e.update_health(|h| {
-                h.forwarded_epoch = epoch;
                 h.port_forward_ok = false;
             });
-            if rebooted {
-                metrics.inc_counter("profile_vpn_gateway_reboots_total", &labels);
-                info!(
-                    target: "torrentd::port_forward_monitor",
-                    profile_id = %profile_id, gateway_epoch = epoch,
-                    "NAT-PMP gateway rebooted (its epoch went backwards)",
-                );
-            }
             if previous == new {
                 warn!(
                     target: "torrentd::port_forward_monitor",
@@ -815,6 +797,7 @@ pub(crate) fn record_outcome(
             previous,
             new,
             reason: RebindFailure::Unobserved,
+            ..
         } => {
             metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
             e.update_health(|h| h.port_forward_ok = false);
@@ -836,6 +819,7 @@ pub(crate) fn record_outcome(
             previous,
             new,
             reason: RebindFailure::Fenced,
+            ..
         } => {
             metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
             e.update_health(|h| h.port_forward_ok = false);
@@ -851,6 +835,7 @@ pub(crate) fn record_outcome(
             previous,
             new,
             reason,
+            ..
         } => {
             metrics.inc_counter(
                 FAILURES,
@@ -937,6 +922,7 @@ mod tests {
 
     use libtorrent_safe::InfoHash;
     use torrentd_engine::metrics::MetricCall;
+    use torrentd_engine::GatewayEpoch;
     use torrentd_engine::MockEngine;
     use torrentd_engine::MockForwarder;
     use torrentd_engine::PortForwardError;
@@ -1435,7 +1421,7 @@ mod tests {
             other.update_health(|h| h.forwarded_port = Some(self.port));
             Ok(torrentd_engine::MapResult {
                 port: self.port,
-                epoch: 1,
+                epoch: GatewayEpoch::now(1),
                 udp_mapped: true,
                 lifetime_secs: LEASE_SECS,
             })
@@ -1495,7 +1481,7 @@ mod tests {
             e.update_health(|h| h.status = ProfileStatus::VpnDown);
             Ok(torrentd_engine::MapResult {
                 port: self.port,
-                epoch: 1,
+                epoch: GatewayEpoch::now(1),
                 udp_mapped: true,
                 lifetime_secs: LEASE_SECS,
             })
@@ -1626,7 +1612,7 @@ mod tests {
     #[test]
     fn a_port_taken_renewal_records_the_gateways_epoch() {
         let (entry, _) = natpmp_entry("acct_a", 40001);
-        entry.update_health(|h| h.forwarded_epoch = 500);
+        entry.update_health(|h| h.forwarded_epoch = Some(GatewayEpoch::now(500)));
         let sink = RecordingSink::new();
         assert!(!record_outcome(
             &entry,
@@ -1634,13 +1620,48 @@ mod tests {
             RenewOutcome::PortTaken {
                 previous: 40001,
                 new: 40002,
-                epoch: 7,
+                epoch: GatewayEpoch::now(7),
                 rebooted: true,
             },
         ));
-        assert_eq!(entry.health().forwarded_epoch, 7);
+        assert_eq!(entry.health().forwarded_epoch.map(|e| e.secs), Some(7));
         assert_eq!(entry.health().forwarded_port, Some(40001), "not rebound");
         assert_eq!(sink.count_for("profile_vpn_gateway_reboots_total"), 1);
+    }
+
+    /// A rebind that fails keeps the epoch the gateway answered with, and its
+    /// reboot is counted once: the retry is judged against the new epoch.
+    /// Dropped, the reboot went uncounted until a rebind took.
+    #[test]
+    fn a_failed_rebind_records_the_gateways_epoch() {
+        for reason in [
+            RebindFailure::Apply,
+            RebindFailure::Unobserved,
+            RebindFailure::Fenced,
+        ] {
+            let (entry, _) = natpmp_entry("acct_a", 40001);
+            entry.update_health(|h| h.forwarded_epoch = Some(GatewayEpoch::now(500)));
+            let sink = RecordingSink::new();
+            let fwd = MockForwarder::new();
+            fwd.push_ok_epoch(40002, 7);
+            assert!(!record_outcome(
+                &entry,
+                &sink,
+                RenewOutcome::RebindFailed {
+                    previous: 40001,
+                    new: 40002,
+                    epoch: GatewayEpoch::now(7),
+                    rebooted: true,
+                    reason,
+                },
+            ));
+            assert_eq!(entry.health().forwarded_epoch.map(|e| e.secs), Some(7));
+            assert_eq!(entry.health().forwarded_port, Some(40001), "not rebound");
+
+            // The retry, from the same gateway.
+            assert!(!refresh_during_boot(&entry, &fwd, &sink, &BTreeSet::new()));
+            assert_eq!(sink.count_for("profile_vpn_gateway_reboots_total"), 1);
+        }
     }
 
     #[test]
@@ -1706,6 +1727,8 @@ mod tests {
             RenewOutcome::RebindFailed {
                 previous: 6881,
                 new: 40001,
+                epoch: GatewayEpoch::now(1),
+                rebooted: false,
                 reason: RebindFailure::Apply,
             },
         ));

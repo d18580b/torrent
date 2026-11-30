@@ -161,13 +161,31 @@ pub enum PortForwardError {
     ZeroLifetime,
 }
 
+/// A gateway's epoch, the seconds since it last lost its mapping state (RFC
+/// 6886 §3.6), and when the response that carried it was received.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GatewayEpoch {
+    pub secs: u32,
+    pub at: Instant,
+}
+
+impl GatewayEpoch {
+    /// `secs`, in a response received now.
+    pub fn now(secs: u32) -> Self {
+        Self {
+            secs,
+            at: Instant::now(),
+        }
+    }
+}
+
 /// A successful NAT-PMP mapping: the gateway-assigned public port plus the
-/// gateway's epoch (seconds since it booted, RFC 6886 §3.6). A drop in `epoch`
-/// across calls means the gateway rebooted and lost every mapping.
+/// gateway's epoch, from the last response of the exchange. What an epoch says
+/// across calls is [`gateway_rebooted`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MapResult {
     pub port: u16,
-    pub epoch: u32,
+    pub epoch: GatewayEpoch,
     /// Whether the UDP (uTP) mapping landed on `port` too. `false` means
     /// the session is reachable over TCP only: the UDP request failed, or
     /// the gateway put it on another port.
@@ -206,24 +224,35 @@ pub trait PortForwarder: Send + Sync + std::fmt::Debug {
     fn map(&self, req: &PortMapRequest) -> Result<MapResult, PortForwardError>;
 }
 
-/// Whether the gateway rebooted between two renewals: its epoch went backwards
-/// (RFC 6886 §3.6). A zero `previous_epoch` means "no baseline yet" (the first
-/// renewal), which is not treated as a reboot.
-pub fn gateway_rebooted(previous_epoch: u32, epoch: u32) -> bool {
-    previous_epoch != 0 && epoch < previous_epoch
+/// Whether the gateway lost its mapping state between two responses, by RFC
+/// 6886 §3.6: the client expects the epoch to have advanced by at least 7/8 of
+/// the time its own clock measured, so that a gateway clock up to an eighth slow
+/// is no reboot, and one more than two seconds behind that expectation is. An
+/// epoch that went backwards is only the plainest case; a gateway that restarted
+/// and has since counted past the last epoch seen is behind it too.
+///
+/// `None` is no baseline yet, which is not a reboot.
+pub fn gateway_rebooted(previous: Option<GatewayEpoch>, seen: GatewayEpoch) -> bool {
+    const SLACK_MS: u128 = 2_000;
+    let Some(previous) = previous else {
+        return false;
+    };
+    let elapsed = seen.at.saturating_duration_since(previous.at);
+    let expected_ms = u128::from(previous.secs) * 1_000 + elapsed.as_millis() * 7 / 8;
+    u128::from(seen.secs) * 1_000 + SLACK_MS < expected_ms
 }
 
 /// Outcome of a single renewal attempt. The monitor maps this onto metrics and
 /// profile health; keeping it separate keeps `renew_and_rebind` pure. Successful
 /// variants carry the gateway `epoch` (so the caller can persist it for the
-/// next comparison) and `rebooted` (whether the epoch regressed this cycle —
+/// next comparison) and `rebooted` (whether [`gateway_rebooted`] says so of it —
 /// the mapping was already re-created by the same `map` call).
 #[derive(Debug)]
 pub enum RenewOutcome {
     /// Renewed; the mapped port is unchanged from what the session is bound to.
     Unchanged {
         port: u16,
-        epoch: u32,
+        epoch: GatewayEpoch,
         rebooted: bool,
         udp_mapped: bool,
         lifetime_secs: u32,
@@ -235,7 +264,7 @@ pub enum RenewOutcome {
     Rebound {
         previous: u16,
         new: u16,
-        epoch: u32,
+        epoch: GatewayEpoch,
         rebooted: bool,
         udp_mapped: bool,
         lifetime_secs: u32,
@@ -244,9 +273,15 @@ pub enum RenewOutcome {
     /// Renewed with a new port but the session was not confirmed listening
     /// on it. The listen interface is put back on the old port wherever it
     /// was changed, and nothing is to be reannounced.
+    ///
+    /// The gateway did answer, so `epoch` and `rebooted` are its, as for
+    /// [`RenewOutcome::PortTaken`]: dropped, a reboot goes unseen for as long as
+    /// the rebinds keep failing.
     RebindFailed {
         previous: u16,
         new: u16,
+        epoch: GatewayEpoch,
+        rebooted: bool,
         reason: RebindFailure,
     },
     /// Renewed onto a port that another profile already listens on. When
@@ -263,11 +298,33 @@ pub enum RenewOutcome {
     PortTaken {
         previous: u16,
         new: u16,
-        epoch: u32,
+        epoch: GatewayEpoch,
         rebooted: bool,
     },
     /// The renewal request itself failed; the previous mapping is kept.
     RenewFailed(PortForwardError),
+}
+
+impl RenewOutcome {
+    /// The epoch the gateway answered with and whether it says the gateway
+    /// rebooted, whatever became of the port; `None` when it did not answer.
+    pub fn epoch(&self) -> Option<(GatewayEpoch, bool)> {
+        match *self {
+            RenewOutcome::Unchanged {
+                epoch, rebooted, ..
+            }
+            | RenewOutcome::Rebound {
+                epoch, rebooted, ..
+            }
+            | RenewOutcome::RebindFailed {
+                epoch, rebooted, ..
+            }
+            | RenewOutcome::PortTaken {
+                epoch, rebooted, ..
+            } => Some((epoch, rebooted)),
+            RenewOutcome::RenewFailed(_) => None,
+        }
+    }
 }
 
 /// Why a rebind to a new port did not take.
@@ -605,7 +662,7 @@ pub struct Reannounce {
 ///   again, and one handed `previous_port` is `Unchanged` and applies
 ///   nothing.
 ///
-/// A gateway reboot (epoch regression vs `previous_epoch`) needs no special
+/// A gateway reboot ([`gateway_rebooted`] against `previous_epoch`) needs no special
 /// recovery here: the `map` call that observed it already re-created the
 /// dropped mapping, so we only surface `rebooted` for the monitor to count
 /// and log.
@@ -614,7 +671,7 @@ pub fn renew_and_rebind(
     engine: &dyn TorrentEngine,
     req: &PortMapRequest,
     previous_port: u16,
-    previous_epoch: u32,
+    previous_epoch: Option<GatewayEpoch>,
     target: RebindTarget<'_>,
     port_taken: impl Fn(u16) -> bool,
 ) -> RenewOutcome {
@@ -652,6 +709,8 @@ pub fn renew_and_rebind(
             let failed = |reason| RenewOutcome::RebindFailed {
                 previous: previous_port,
                 new: port,
+                epoch,
+                rebooted,
                 reason,
             };
             if (target.fenced)() {
@@ -766,7 +825,7 @@ impl MockForwarder {
     pub fn push_ok_epoch(&self, port: u16, epoch: u32) {
         self.push_result(Ok(MapResult {
             port,
-            epoch,
+            epoch: GatewayEpoch::now(epoch),
             udp_mapped: true,
             lifetime_secs: Self::LIFETIME_SECS,
         }));
@@ -776,7 +835,7 @@ impl MockForwarder {
     pub fn push_ok_lifetime(&self, port: u16, lifetime_secs: u32) {
         self.push_result(Ok(MapResult {
             port,
-            epoch: 0,
+            epoch: GatewayEpoch::now(0),
             udp_mapped: true,
             lifetime_secs,
         }));
@@ -786,7 +845,7 @@ impl MockForwarder {
     pub fn push_ok_tcp_only(&self, port: u16) {
         self.push_result(Ok(MapResult {
             port,
-            epoch: 0,
+            epoch: GatewayEpoch::now(0),
             udp_mapped: false,
             lifetime_secs: Self::LIFETIME_SECS,
         }));
