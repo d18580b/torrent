@@ -327,8 +327,10 @@ pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &Handle
     } else if d.is_taking() && running && upload_mode && !forbidden {
         // Upload mode nobody here set: the failed write's alert was lost.
         // Left alone, nothing would ever restart it.
-        ctx.state
-            .update_download(&ctx.profile_id, h, |d| d.stopped = Some(WriteStop::Refused));
+        ctx.state.update_download(&ctx.profile_id, h, |d| {
+            d.stopped = Some(WriteStop::Refused);
+            d.recheck = true;
+        });
         let now = ctx.clock.now();
         ctx.state.update(&h.infohash, |st| {
             st.retry.get_or_insert_with(|| RetryState::first(now));

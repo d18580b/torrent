@@ -634,7 +634,8 @@ fn an_upload_mode_nobody_explains_is_retried() {
     w.status(h, 3, TorrentFlags::UPLOAD_MODE | TorrentFlags::PAUSED);
     assert!(w.download(h).unwrap().is_taking());
     w.status(h, 3, TorrentFlags::UPLOAD_MODE);
-    assert_eq!(w.download(h).unwrap().stopped, Some(WriteStop::Refused));
+    let d = w.download(h).unwrap();
+    assert_eq!((d.stopped, d.recheck), (Some(WriteStop::Refused), true));
     let retry = w.state.get(&h.infohash).unwrap().retry.unwrap();
     assert_eq!(
         retry.next_attempt,
