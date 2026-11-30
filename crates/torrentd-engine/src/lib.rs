@@ -77,6 +77,7 @@ pub use mock::HeldCall;
 pub use mock::MockEngine;
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::RecordedCall;
+pub use policy::apply_download_settings;
 pub use policy::check_trackers;
 pub use policy::discovery_guards;
 pub use policy::forbidden;

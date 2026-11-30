@@ -129,6 +129,9 @@ impl TorrentEngine for FaultEngine {
     fn add_torrent(&self, params: AddParams) -> Result<TorrentHandle, EngineError> {
         self.inner.add_torrent(params)
     }
+    fn add_torrent_download(&self, params: AddParams) -> Result<TorrentHandle, EngineError> {
+        self.inner.add_torrent_download(params)
+    }
     fn remove_torrent(&self, h: TorrentHandle, delete_files: bool) -> Result<(), EngineError> {
         self.inner.remove_torrent(h, delete_files)
     }
@@ -178,6 +181,15 @@ impl TorrentEngine for FaultEngine {
     }
     fn enforce_no_download(&self, h: TorrentHandle) -> Result<(), EngineError> {
         self.inner.enforce_no_download(h)
+    }
+    fn set_download(&self, h: TorrentHandle, enable: bool) -> Result<(), EngineError> {
+        self.inner.set_download(h, enable)
+    }
+    fn download_counters(
+        &self,
+        h: TorrentHandle,
+    ) -> Result<libtorrent_safe::DownloadCounters, EngineError> {
+        self.inner.download_counters(h)
     }
     fn move_storage(
         &self,

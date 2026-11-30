@@ -206,6 +206,19 @@ pub struct Settings {
     pub send_buffer_low_watermark: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alert_queue_size: Option<u32>,
+    /// Seconds an outstanding block request may wait before the peer counts
+    /// as having timed out on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_timeout: Option<u32>,
+    /// Seconds without any message before a peer is dropped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_timeout: Option<u32>,
+    /// Seconds a peer neither side is interested in is kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inactivity_timeout: Option<u32>,
+    /// Failed connections after which a peer is not dialled again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_failcount: Option<u32>,
     /// libtorrent's `close_redundant_connections` (default true): drop a
     /// connection on which neither side can want a piece from the other.
     ///

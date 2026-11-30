@@ -44,6 +44,7 @@ use libtorrent_safe::alert::TorrentStatusView;
 use libtorrent_safe::AddParams;
 use libtorrent_safe::Alert;
 use libtorrent_safe::AlertKind;
+use libtorrent_safe::DownloadCounters;
 use libtorrent_safe::FilePage;
 use libtorrent_safe::InfoHash;
 use libtorrent_safe::MoveFlags;
@@ -64,6 +65,7 @@ use crate::engine::TorrentEngine;
 #[derive(Debug, Clone)]
 pub enum RecordedCall {
     AddTorrent(AddParamsSummary),
+    AddTorrentDownload(AddParamsSummary),
     RemoveTorrent {
         handle: TorrentHandle,
         delete_files: bool,
@@ -93,6 +95,10 @@ pub enum RecordedCall {
         flags: TorrentFlags,
     },
     EnforceNoDownload(TorrentHandle),
+    SetDownload {
+        handle: TorrentHandle,
+        enable: bool,
+    },
     MoveStorage {
         handle: TorrentHandle,
         new_path: String,
@@ -285,6 +291,11 @@ pub struct MockEngine {
     /// infohash → the status `torrent_statuses` reports for it. Unset: the
     /// torrent is left out.
     statuses: DashMap<InfoHash, TorrentStatusView>,
+    /// infohash → what `download_counters` returns. Unset: all zero.
+    counters: DashMap<InfoHash, DownloadCounters>,
+    /// The torrents `add_torrent_download` opted in, less those
+    /// `enforce_no_download` has put back, as the shim records them.
+    opted_in: DashMap<TorrentHandle, ()>,
     /// Whether `pause_session` is in force.
     session_paused: AtomicBool,
     /// What `alert_translate_errors` returns. See
@@ -320,6 +331,8 @@ impl MockEngine {
             largest_files_copy: AtomicUsize::new(0),
             trackers: DashMap::new(),
             statuses: DashMap::new(),
+            counters: DashMap::new(),
+            opted_in: DashMap::new(),
             session_paused: AtomicBool::new(false),
             translate_errors: AtomicU64::new(0),
         }
@@ -482,6 +495,11 @@ impl MockEngine {
         self.statuses.insert(status.handle.infohash, status);
     }
 
+    /// What `download_counters` returns for `h` from now on.
+    pub fn set_download_counters(&self, h: TorrentHandle, counters: DownloadCounters) {
+        self.counters.insert(h.infohash, counters);
+    }
+
     /// What `torrent_details` returns for a handle nothing was preloaded for:
     /// a torrent that has no metadata yet, saved at `/`.
     pub fn default_details() -> TorrentDetails {
@@ -497,34 +515,7 @@ impl MockEngine {
 
     // --- internal -----------------------------------------------------------
 
-    fn record(&self, c: RecordedCall) {
-        if self.recording.load(Ordering::SeqCst) {
-            self.calls.lock().push(c);
-        }
-    }
-
-    fn check_error(&self, op: &'static str) -> Result<(), EngineError> {
-        if let Some((_, (entered, release))) = self.holds.remove(op) {
-            // ignore-result: a dropped `HeldCall` waits for nobody.
-            let _ = entered.send(());
-            // Returns on a release and on a dropped `HeldCall` alike.
-            // ignore-result: both mean the call goes on.
-            let _ = release.lock().recv();
-        }
-        if self.panic_inject.remove(op).is_some() {
-            panic!("mock injected panic on `{op}`");
-        }
-        if let Some((_, err)) = self.error_inject.remove(op) {
-            return Err(err);
-        }
-        Ok(())
-    }
-}
-
-impl TorrentEngine for MockEngine {
-    fn add_torrent(&self, params: AddParams) -> Result<TorrentHandle, EngineError> {
-        self.record(RecordedCall::AddTorrent((&params).into()));
-        self.check_error("add_torrent")?;
+    fn add(&self, params: AddParams) -> Result<TorrentHandle, EngineError> {
         // The key the params name where libtorrent can read one, as the real
         // session reports it (`libtorrent_safe::add_info_hashes`), so a
         // caller comparing the handle's infohash with the one it filed the
@@ -566,6 +557,45 @@ impl TorrentEngine for MockEngine {
                 message: None,
             });
         }
+        Ok(h)
+    }
+
+    fn record(&self, c: RecordedCall) {
+        if self.recording.load(Ordering::SeqCst) {
+            self.calls.lock().push(c);
+        }
+    }
+
+    fn check_error(&self, op: &'static str) -> Result<(), EngineError> {
+        if let Some((_, (entered, release))) = self.holds.remove(op) {
+            // ignore-result: a dropped `HeldCall` waits for nobody.
+            let _ = entered.send(());
+            // Returns on a release and on a dropped `HeldCall` alike.
+            // ignore-result: both mean the call goes on.
+            let _ = release.lock().recv();
+        }
+        if self.panic_inject.remove(op).is_some() {
+            panic!("mock injected panic on `{op}`");
+        }
+        if let Some((_, err)) = self.error_inject.remove(op) {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl TorrentEngine for MockEngine {
+    fn add_torrent(&self, params: AddParams) -> Result<TorrentHandle, EngineError> {
+        self.record(RecordedCall::AddTorrent((&params).into()));
+        self.check_error("add_torrent")?;
+        self.add(params)
+    }
+
+    fn add_torrent_download(&self, params: AddParams) -> Result<TorrentHandle, EngineError> {
+        self.record(RecordedCall::AddTorrentDownload((&params).into()));
+        self.check_error("add_torrent_download")?;
+        let h = self.add(params)?;
+        self.opted_in.insert(h, ());
         Ok(h)
     }
 
@@ -666,7 +696,30 @@ impl TorrentEngine for MockEngine {
 
     fn enforce_no_download(&self, h: TorrentHandle) -> Result<(), EngineError> {
         self.record(RecordedCall::EnforceNoDownload(h));
-        self.check_error("enforce_no_download")
+        self.check_error("enforce_no_download")?;
+        self.opted_in.remove(&h);
+        Ok(())
+    }
+
+    /// Refuses to enable a torrent that has not opted in, as the shim does.
+    fn set_download(&self, h: TorrentHandle, enable: bool) -> Result<(), EngineError> {
+        self.record(RecordedCall::SetDownload { handle: h, enable });
+        self.check_error("set_download")?;
+        if enable && !self.opted_in.contains_key(&h) {
+            return Err(EngineError::Safe(libtorrent_safe::Error::TorrentNotFound(
+                h.infohash,
+            )));
+        }
+        Ok(())
+    }
+
+    /// What `set_download_counters` preloaded. Not recorded: it is a query.
+    fn download_counters(&self, h: TorrentHandle) -> Result<DownloadCounters, EngineError> {
+        self.check_error("download_counters")?;
+        Ok(self
+            .counters
+            .get(&h.infohash)
+            .map_or_else(Default::default, |c| *c))
     }
 
     fn move_storage(

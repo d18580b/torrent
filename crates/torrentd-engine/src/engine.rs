@@ -12,6 +12,7 @@ use std::sync::Arc;
 pub use libtorrent_safe::alert::TorrentStatusView;
 pub use libtorrent_safe::AddParams;
 pub use libtorrent_safe::Alert;
+pub use libtorrent_safe::DownloadCounters;
 pub use libtorrent_safe::FilePage;
 pub use libtorrent_safe::InfoHash;
 pub use libtorrent_safe::MoveFlags;
@@ -61,6 +62,11 @@ pub enum EngineError {
 ///     `state_update_alert` and `session_stats_alert` respectively.
 pub trait TorrentEngine: Send + Sync + std::fmt::Debug {
     fn add_torrent(&self, params: AddParams) -> Result<TorrentHandle, EngineError>;
+    /// Add a torrent with the download opt-in, out of upload mode. Only
+    /// [`crate::downloads`] calls this: it keeps the record of the opt-in
+    /// that the alert loop and the next boot read, and a torrent added here
+    /// without one is put back into upload mode by its first status.
+    fn add_torrent_download(&self, params: AddParams) -> Result<TorrentHandle, EngineError>;
     fn remove_torrent(&self, h: TorrentHandle, delete_files: bool) -> Result<(), EngineError>;
     fn pause_torrent(&self, h: TorrentHandle) -> Result<(), EngineError>;
     fn resume_torrent(&self, h: TorrentHandle) -> Result<(), EngineError>;
@@ -93,6 +99,12 @@ pub trait TorrentEngine: Send + Sync + std::fmt::Debug {
     /// it can never lift upload mode. For a status that shows the invariant
     /// lapsed.
     fn enforce_no_download(&self, h: TorrentHandle) -> Result<(), EngineError>;
+    /// Stop or restart the downloading of a torrent added with
+    /// [`TorrentEngine::add_torrent_download`]; stopping keeps its opt-in.
+    /// Restarting a torrent without the opt-in fails and changes nothing.
+    fn set_download(&self, h: TorrentHandle, enable: bool) -> Result<(), EngineError>;
+    /// What a torrent has downloaded and has left to download. Synchronous.
+    fn download_counters(&self, h: TorrentHandle) -> Result<DownloadCounters, EngineError>;
     /// Relocate a torrent's payload via libtorrent, so its storage state stays
     /// consistent. Asynchronous: `Alert::StorageMoved{,Failed}`.
     fn move_storage(
@@ -185,6 +197,9 @@ impl<T: TorrentEngine + ?Sized> TorrentEngine for Arc<T> {
     fn add_torrent(&self, params: AddParams) -> Result<TorrentHandle, EngineError> {
         (**self).add_torrent(params)
     }
+    fn add_torrent_download(&self, params: AddParams) -> Result<TorrentHandle, EngineError> {
+        (**self).add_torrent_download(params)
+    }
     fn remove_torrent(&self, h: TorrentHandle, delete_files: bool) -> Result<(), EngineError> {
         (**self).remove_torrent(h, delete_files)
     }
@@ -223,6 +238,12 @@ impl<T: TorrentEngine + ?Sized> TorrentEngine for Arc<T> {
     }
     fn enforce_no_download(&self, h: TorrentHandle) -> Result<(), EngineError> {
         (**self).enforce_no_download(h)
+    }
+    fn set_download(&self, h: TorrentHandle, enable: bool) -> Result<(), EngineError> {
+        (**self).set_download(h, enable)
+    }
+    fn download_counters(&self, h: TorrentHandle) -> Result<DownloadCounters, EngineError> {
+        (**self).download_counters(h)
     }
     fn move_storage(
         &self,

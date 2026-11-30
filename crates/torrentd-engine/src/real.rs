@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use libtorrent_safe::alert::TorrentStatusView;
 use libtorrent_safe::AddParams;
 use libtorrent_safe::Alert;
+use libtorrent_safe::DownloadCounters;
 use libtorrent_safe::FilePage;
 use libtorrent_safe::InfoHash;
 use libtorrent_safe::MoveFlags;
@@ -113,6 +114,15 @@ impl TorrentEngine for RealEngine {
         Ok(h)
     }
 
+    #[instrument(skip_all, fields(op = "add_torrent_download"))]
+    fn add_torrent_download(&self, params: AddParams) -> Result<TorrentHandle, EngineError> {
+        let session = self.session()?;
+        let h = session.add_torrent_download(params)?;
+        self.held.lock().insert(h.infohash, h);
+        drop(session);
+        Ok(h)
+    }
+
     #[instrument(skip_all, fields(op = "remove_torrent", infohash = %h.infohash, delete_files))]
     fn remove_torrent(&self, h: TorrentHandle, delete_files: bool) -> Result<(), EngineError> {
         let session = self.session()?;
@@ -177,6 +187,16 @@ impl TorrentEngine for RealEngine {
     #[instrument(skip_all, fields(op = "enforce_no_download", infohash = %h.infohash))]
     fn enforce_no_download(&self, h: TorrentHandle) -> Result<(), EngineError> {
         Ok(self.session()?.enforce_no_download(h)?)
+    }
+
+    #[instrument(skip_all, fields(op = "set_download", infohash = %h.infohash, enable))]
+    fn set_download(&self, h: TorrentHandle, enable: bool) -> Result<(), EngineError> {
+        Ok(self.session()?.set_download(h, enable)?)
+    }
+
+    #[instrument(skip_all, fields(op = "download_counters", infohash = %h.infohash))]
+    fn download_counters(&self, h: TorrentHandle) -> Result<DownloadCounters, EngineError> {
+        Ok(self.session()?.download_counters(h)?)
     }
 
     #[instrument(skip_all, fields(op = "move_storage", infohash = %h.infohash, new_path))]

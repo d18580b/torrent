@@ -160,6 +160,22 @@ pub fn resume_flags_clear() -> TorrentFlags {
     forbidden()
 }
 
+/// Adjust a session's settings for a profile that may download, in place.
+///
+/// The base every session starts from is libtorrent's seeding preset
+/// (`Settings::server_seed_overrides`). It drops a peer that is quiet for 20
+/// seconds, times a block request out after 10, and never dials a peer again
+/// once one connection to it failed, all of which suit a seed, whose peers
+/// come to it, and starve a download of its sources. Those four go back to
+/// libtorrent's general defaults. Nothing else changes, and the settings of a
+/// profile this is not called for are not touched.
+pub fn apply_download_settings(settings: &mut libtorrent_safe::Settings) {
+    settings.request_timeout = Some(60);
+    settings.peer_timeout = Some(120);
+    settings.inactivity_timeout = Some(600);
+    settings.max_failcount = Some(3);
+}
+
 /// Why [`check_trackers`] refused an add.
 #[derive(Debug, thiserror::Error)]
 pub enum TrackerRefusal {
@@ -287,6 +303,31 @@ mod tests {
             allowed_tracker_urls: vec![],
             upload_rate_limit: None,
         }
+    }
+
+    /// The download settings are the four the seeding preset gets wrong for a
+    /// download, and the base a seed-only profile uses sets none of them.
+    #[test]
+    fn download_settings_change_only_the_peer_timeouts() {
+        let json = |s: &libtorrent_safe::Settings| -> serde_json::Value {
+            serde_json::from_str(&s.to_shim_json().unwrap()).unwrap()
+        };
+        let base = libtorrent_safe::Settings::server_seed_overrides();
+        let seed_only = json(&base);
+        let mut s = base;
+        apply_download_settings(&mut s);
+        let mut download = json(&s);
+        let set = download.as_object_mut().unwrap();
+        for (key, value) in [
+            ("request_timeout", 60),
+            ("peer_timeout", 120),
+            ("inactivity_timeout", 600),
+            ("max_failcount", 3),
+        ] {
+            assert!(seed_only.get(key).is_none(), "{key} in the seed-only base");
+            assert_eq!(set.remove(key), Some(value.into()), "{key}");
+        }
+        assert_eq!(download, seed_only);
     }
 
     #[test]
