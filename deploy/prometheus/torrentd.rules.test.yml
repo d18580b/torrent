@@ -652,7 +652,7 @@ tests:
               severity: warning
               profile_id: acct_a
             exp_annotations:
-              summary: "Profile acct_a holds no NAT-PMP lease; incoming connections are not forwarded"
+              summary: "Profile acct_a has no working NAT-PMP forward: the lease was not renewed, or its session is not confirmed listening on the forwarded port; incoming connections may not reach it"
 
   # Each stage fires its own alert and leaves the other quiet.
   - interval: 1m
@@ -693,7 +693,7 @@ tests:
               profile_id: acct_a
               stage: rebind
             exp_annotations:
-              summary: "Profile acct_a's session could not be rebound to the port the gateway forwarded; it still listens on the old one"
+              summary: "Profile acct_a's session was not confirmed listening on the port the gateway forwarded; incoming connections may not reach it until a retry confirms it"
       - eval_time: 3m
         alertname: TorrentdPortForwardRenewFailed
         exp_alerts: []
@@ -734,8 +734,8 @@ tests:
         alertname: TorrentdPortForwardRebindFailed
         exp_alerts: []
 
-  # A rebind that failed during the boot scans: the session listens on a port
-  # the gateway no longer forwards, though the lease is held.
+  # A rebind that failed during the boot scans: the lease is held, but the
+  # session is not confirmed listening on the port it forwards.
   - interval: 1m
     input_series:
       - series: 'torrentd_profile_port_forward_failures_total{profile_id="acct_a", stage="rebind"}'
@@ -755,7 +755,7 @@ tests:
               profile_id: acct_a
               stage: rebind
             exp_annotations:
-              summary: "Profile acct_a's session could not be rebound to the port the gateway forwarded; it still listens on the old one"
+              summary: "Profile acct_a's session was not confirmed listening on the port the gateway forwarded; incoming connections may not reach it until a retry confirms it"
       - eval_time: 30m
         alertname: TorrentdPortForwardRebindFailed
         exp_alerts:
@@ -764,7 +764,7 @@ tests:
               profile_id: acct_a
               stage: rebind
             exp_annotations:
-              summary: "Profile acct_a's session could not be rebound to the port the gateway forwarded; it still listens on the old one"
+              summary: "Profile acct_a's session was not confirmed listening on the port the gateway forwarded; incoming connections may not reach it until a retry confirms it"
       - eval_time: 30m
         alertname: TorrentdPortForwardRenewFailed
         exp_alerts: []

@@ -481,6 +481,12 @@ fn listen_failed_on(endpoint: &str) -> Alert {
     }
 }
 
+/// The listen outcomes of a session that listens on the port it was last
+/// confirmed on: a [`MockEngine`] opens no socket the kernel could be asked of.
+fn listening_events() -> Arc<ListenEvents> {
+    Arc::new(ListenEvents::with_probe(|_, _| Ok(true)))
+}
+
 /// The binds `engine` was asked for, in order.
 fn applied_binds(engine: &MockEngine) -> Vec<String> {
     engine
@@ -582,7 +588,7 @@ fn a_rebind_failure_on_the_only_session_is_reverted_and_not_fatal() {
     use crate::port_forward::RenewOutcome;
 
     let engine = Arc::new(MockEngine::new());
-    let events = Arc::new(ListenEvents::new());
+    let events = listening_events();
     let seen: Arc<parking_lot::Mutex<Vec<ShutdownReason>>> = Arc::default();
     let handle = builder_with(Arc::clone(&engine))
         .fatal_listen_failure(true)
@@ -633,7 +639,7 @@ fn a_rebind_failure_on_the_only_session_is_reverted_and_not_fatal() {
 #[test]
 fn a_rebind_whose_revert_also_fails_is_fatal_on_the_only_session() {
     let engine = Arc::new(MockEngine::new());
-    let events = Arc::new(ListenEvents::new());
+    let events = listening_events();
     let handle = builder_with(Arc::clone(&engine))
         .fatal_listen_failure(true)
         .listen_events(Arc::clone(&events))
@@ -660,7 +666,7 @@ fn a_rebind_whose_revert_also_fails_is_fatal_on_the_only_session() {
 #[test]
 fn a_late_failure_for_the_new_port_during_the_revert_is_not_fatal() {
     let engine = Arc::new(MockEngine::new());
-    let events = Arc::new(ListenEvents::new());
+    let events = listening_events();
     let handle = builder_with(Arc::clone(&engine))
         .fatal_listen_failure(true)
         .listen_events(Arc::clone(&events))
@@ -702,7 +708,7 @@ fn an_ipv6_failure_beside_an_ipv4_success_on_the_new_port_is_rebound_and_not_fat
     use crate::port_forward::RenewOutcome;
 
     let engine = Arc::new(MockEngine::new());
-    let events = Arc::new(ListenEvents::new());
+    let events = listening_events();
     let handle = builder_with(Arc::clone(&engine))
         .fatal_listen_failure(true)
         .listen_events(Arc::clone(&events))
@@ -838,6 +844,97 @@ fn a_listen_socket_on_the_wrong_device_is_fatal_with_any_number_of_sessions() {
     assert!(
         closed < paused && paused < saved,
         "sockets closed, then the session paused, then the drain: {calls:?}"
+    );
+}
+
+/// The window before `on_fatal` fires, which is what stops the monitor's
+/// renewals: one answered in it finds no listener, the alert loop having
+/// closed the sockets, and reopens none. Run from within `on_fatal` itself,
+/// on the loop's own thread, so it is inside that window.
+#[test]
+fn a_renewal_answered_before_the_monitor_stops_does_not_reopen_the_sockets() {
+    use crate::port_forward::RebindFailure;
+    use crate::port_forward::RenewOutcome;
+
+    let engine = Arc::new(MockEngine::new());
+    // What the kernel says once the loop has closed the sockets.
+    let events = Arc::new(ListenEvents::with_probe(|_, _| Ok(false)));
+    events.attach();
+    engine.push_alert(listen_succeeded_alert("10.2.0.2:6881"));
+    let out: Arc<parking_lot::Mutex<Option<RenewOutcome>>> = Arc::default();
+    let handle = builder_with(Arc::clone(&engine))
+        .fatal_listen_failure(false)
+        .shutdown_deadline(Duration::from_millis(200))
+        .listen_events(Arc::clone(&events))
+        .listen_device_check(Arc::new(|_: &ProfileId, _: &str| {
+            Err("udp socket held to eth0, not wg0".to_string())
+        }) as ListenDeviceCheck)
+        .on_fatal({
+            let (engine, events, out) =
+                (Arc::clone(&engine), Arc::clone(&events), Arc::clone(&out));
+            Arc::new(move |_| *out.lock() = Some(renew_onto_40001(&engine, &events)))
+                as FatalCallback
+        })
+        .spawn();
+    handle.join().expect("loop thread panicked");
+
+    assert!(
+        matches!(
+            &*out.lock(),
+            Some(RenewOutcome::RebindFailed {
+                reason: RebindFailure::Fenced,
+                ..
+            })
+        ),
+        "got {out:?}",
+    );
+    assert_eq!(
+        applied_binds(&engine),
+        vec![String::new()],
+        "the close is the last word on the profile's sockets",
+    );
+}
+
+/// A rebind onto a socket held to the wrong device is not reverted: the
+/// revert would open the previous port's sockets after the close, with no
+/// later check of their device.
+#[test]
+fn a_rebind_onto_the_wrong_device_is_not_reverted() {
+    let engine = Arc::new(MockEngine::new());
+    let events = listening_events();
+    let handle = builder_with(Arc::clone(&engine))
+        .fatal_listen_failure(false)
+        .shutdown_deadline(Duration::from_millis(200))
+        .listen_events(Arc::clone(&events))
+        .listen_device_check(Arc::new(|_: &ProfileId, _: &str| {
+            Err("udp socket held to eth0, not wg0".to_string())
+        }) as ListenDeviceCheck)
+        .spawn();
+    assert!(wait_for(|| events.is_attached()));
+    let session = std::thread::spawn({
+        let engine = Arc::clone(&engine);
+        move || {
+            assert!(wait_for(|| applied_binds(&engine).len() == 1));
+            engine.push_alert(listen_succeeded_alert("10.2.0.2:40001"));
+        }
+    });
+    let out = renew_onto_40001(&engine, &events);
+    session.join().expect("session thread panicked");
+    handle.join().expect("loop thread panicked");
+
+    assert!(
+        matches!(
+            &out,
+            crate::port_forward::RenewOutcome::RebindFailed {
+                reason: crate::port_forward::RebindFailure::ListenFailed(_),
+                ..
+            }
+        ),
+        "got {out:?}",
+    );
+    assert_eq!(
+        applied_binds(&engine),
+        vec!["wg0:40001".to_string(), String::new()],
     );
 }
 

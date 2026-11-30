@@ -28,6 +28,7 @@
 //! publishes each one into a [`ListenEvents`] the renewal waits on.
 
 use std::collections::VecDeque;
+use std::io;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
@@ -261,7 +262,7 @@ pub fn gateway_rebooted(previous: Option<GatewayEpoch>, seen: GatewayEpoch) -> b
 /// the mapping was already re-created by the same `map` call).
 #[derive(Debug)]
 pub enum RenewOutcome {
-    /// Renewed; the mapped port is unchanged from what the session is bound to.
+    /// Renewed; the mapped port is unchanged and the session listens on it.
     Unchanged {
         port: u16,
         epoch: GatewayEpoch,
@@ -269,6 +270,19 @@ pub enum RenewOutcome {
         udp_mapped: bool,
         udp_unanswered: bool,
         lifetime_secs: u32,
+    },
+    /// Renewed with the port unchanged, which the session was not listening
+    /// on and, its sockets reopened, now is. Its torrents are the caller's to
+    /// reannounce, as for [`RenewOutcome::Rebound`]: a session with no listen
+    /// socket announces nothing.
+    Relistened {
+        port: u16,
+        epoch: GatewayEpoch,
+        rebooted: bool,
+        udp_mapped: bool,
+        udp_unanswered: bool,
+        lifetime_secs: u32,
+        detected: Instant,
     },
     /// Renewed with a new port and the live session was rebound. Its torrents
     /// are the caller's to reannounce, paced (the daemon's `pacing` module);
@@ -285,7 +299,9 @@ pub enum RenewOutcome {
     },
     /// Renewed with a new port but the session was not confirmed listening
     /// on it. The listen interface is put back on the old port wherever it
-    /// was changed, and nothing is to be reannounced.
+    /// was changed, and nothing is to be reannounced. Where `new` is
+    /// `previous`, the session was not confirmed listening on the port it
+    /// already had.
     ///
     /// The gateway did answer, so `epoch` and `rebooted` are its, as for
     /// [`RenewOutcome::PortTaken`]: dropped, a reboot goes unseen for as long as
@@ -328,6 +344,9 @@ impl RenewOutcome {
             RenewOutcome::Unchanged {
                 epoch, rebooted, ..
             }
+            | RenewOutcome::Relistened {
+                epoch, rebooted, ..
+            }
             | RenewOutcome::Rebound {
                 epoch, rebooted, ..
             }
@@ -346,6 +365,7 @@ impl RenewOutcome {
     pub fn lifetime_secs(&self) -> Option<u32> {
         match *self {
             RenewOutcome::Unchanged { lifetime_secs, .. }
+            | RenewOutcome::Relistened { lifetime_secs, .. }
             | RenewOutcome::Rebound { lifetime_secs, .. }
             | RenewOutcome::RebindFailed { lifetime_secs, .. }
             | RenewOutcome::PortTaken { lifetime_secs, .. } => Some(lifetime_secs),
@@ -370,8 +390,12 @@ pub enum RebindFailure {
     TimedOut,
     /// The profile was fenced while the gateway was answering, so the
     /// session was left alone: a fenced profile is not moved onto a new port
-    /// or reannounced.
+    /// or reannounced. Also the alert loop having closed the stream
+    /// ([`ListenEvents::close`]) before the new listen interface was set.
     Fenced,
+    /// Whether the session listens on the unchanged port could not be read;
+    /// the message is the kernel's. The session was left alone.
+    Unchecked(String),
 }
 
 impl std::fmt::Display for RebindFailure {
@@ -382,6 +406,9 @@ impl std::fmt::Display for RebindFailure {
             RebindFailure::ListenFailed(msg) => write!(f, "listen failed: {msg}"),
             RebindFailure::TimedOut => f.write_str("no listen outcome for the new port in time"),
             RebindFailure::Fenced => f.write_str("the profile was fenced during the renewal"),
+            RebindFailure::Unchecked(msg) => {
+                write!(f, "could not read this process's sockets: {msg}")
+            }
         }
     }
 }
@@ -468,11 +495,42 @@ pub struct ListenEvents {
     attached: AtomicBool,
     log: Mutex<ListenLog>,
     published: Condvar,
+    probe: ListenProbe,
+    closed: Mutex<bool>,
+}
+
+type ListenProbeFn = dyn Fn(SocketAddr, &str) -> io::Result<bool> + Send + Sync;
+
+/// How [`ListenEvents::listening`] asks; the kernel, outside tests.
+struct ListenProbe(Box<ListenProbeFn>);
+
+impl Default for ListenProbe {
+    fn default() -> Self {
+        Self(Box::new(crate::handlers::listen::listening_on))
+    }
+}
+
+impl std::fmt::Debug for ListenProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ListenProbe")
+    }
 }
 
 impl ListenEvents {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A stream whose [`ListenEvents::listening`] answers with `probe`, for a
+    /// test whose session opens no sockets.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_probe(
+        probe: impl Fn(SocketAddr, &str) -> io::Result<bool> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            probe: ListenProbe(Box::new(probe)),
+            ..Self::default()
+        }
     }
 
     /// Mark a publisher as running. The alert loop calls this once a drain
@@ -486,6 +544,35 @@ impl ListenEvents {
     /// Whether a publisher is running and has cleared its boot backlog.
     pub fn is_attached(&self) -> bool {
         self.attached.load(Ordering::Acquire)
+    }
+
+    /// Mark the stream closed, for good: no renewal sets a listen interface
+    /// from here on, a revert included. The alert loop calls this before it
+    /// closes the sockets of a profile it found on the wrong device. The
+    /// daemon is stopping by then, so nothing would check the device of a
+    /// socket opened after it.
+    pub fn close(&self) {
+        *self.closed.lock() = true;
+    }
+
+    /// Set `engine`'s listen interface, unless the stream is closed. The lock
+    /// is held across the set, so one that got in before [`ListenEvents::close`]
+    /// is queued on the session ahead of the close that follows it.
+    fn apply_unless_closed(
+        &self,
+        engine: &dyn TorrentEngine,
+        listen_interfaces: String,
+    ) -> Result<(), RebindFailure> {
+        let closed = self.closed.lock();
+        if *closed {
+            return Err(RebindFailure::Fenced);
+        }
+        engine
+            .apply_settings(&Settings {
+                listen_interfaces: Some(listen_interfaces),
+                ..Default::default()
+            })
+            .map_err(|_| RebindFailure::Apply)
     }
 
     /// Record a listen outcome for `profile`. `endpoint` is the alert's
@@ -532,6 +619,13 @@ impl ListenEvents {
             .rebinding
             .iter()
             .any(|(p, port)| p == profile && *port == endpoint.port())
+    }
+
+    /// Whether the session listens on `endpoint` through the tunnel device
+    /// `iface`, as the kernel holds it and whatever was published. A failed
+    /// read is neither answer.
+    pub fn listening(&self, endpoint: SocketAddr, iface: &str) -> io::Result<bool> {
+        (self.probe.0)(endpoint, iface)
     }
 
     /// A position in the stream: [`ListenEvents::wait_for`] considers only
@@ -671,23 +765,36 @@ pub struct Reannounce {
 /// both rebound onto one port before either saw the other are reported on
 /// the next renewal instead of standing unseen.
 ///
+/// An unchanged port is [`RenewOutcome::Unchanged`] only if the session
+/// listens on it ([`ListenEvents::listening`]): what the kernel holds is
+/// asked, since a revert that failed, a listen that failed at boot, and a
+/// reopen that closed a socket unreported all look alike from here. Where it
+/// does not, the sockets are reopened on that port and the outcome waited for
+/// as for a rebind: [`RenewOutcome::Relistened`] once confirmed, else
+/// [`RenewOutcome::RebindFailed`] with `new` equal to `previous`, which the
+/// next renewal tries again. A listen failure of that reopen is not marked as
+/// a rebind's, so with one live session it is fatal, as the revert's is.
+///
 /// The checks run in this order once the gateway answers: `port_taken`, then
-/// whether the port changed, then `target.fenced`, then whether listen
-/// outcomes are published. So a taken port is [`RenewOutcome::PortTaken`]
-/// even when it is the port already bound, and a fenced or unobserved
-/// profile with an unchanged port is still [`RenewOutcome::Unchanged`].
+/// whether the port changed and the session listens on it, then
+/// `target.fenced`, then whether listen outcomes are published. So a taken
+/// port is [`RenewOutcome::PortTaken`] even when it is the port already
+/// bound, and a fenced or unobserved profile that listens on an unchanged
+/// port is still [`RenewOutcome::Unchanged`].
 ///
 /// Edge cases of an unconfirmed rebind:
 ///
 /// - The session refusing the new `listen_interfaces`
-///   ([`RebindFailure::Apply`]) changed nothing, so nothing is reverted.
+///   ([`RebindFailure::Apply`]) changed nothing, so nothing is reverted; it
+///   had at most been emptied first, where nothing listened anyway.
 /// - The revert is best effort, and its outcome is not part of the result:
 ///   a revert the session refuses, or whose outcome does not arrive within
 ///   `target.timeout`, still returns `RebindFailed` with the rebind's own
-///   reason. The session may then be listening on neither port: only a
-///   later renewal handed a port other than `previous_port` applies one
-///   again, and one handed `previous_port` is `Unchanged` and applies
-///   nothing.
+///   reason. The session may then be listening on neither port, and the next
+///   renewal, whichever port it is handed, finds that and reopens the
+///   sockets.
+/// - Once the alert loop has closed `target.listen` ([`ListenEvents::close`]),
+///   neither the new port, the reopen nor the revert is applied.
 ///
 /// A gateway reboot ([`gateway_rebooted`] against `previous_epoch`) needs no special
 /// recovery here: the `map` call that observed it already re-created the
@@ -726,16 +833,6 @@ pub fn renew_and_rebind(
                     lifetime_secs,
                 };
             }
-            if port == previous_port {
-                return RenewOutcome::Unchanged {
-                    port,
-                    epoch,
-                    rebooted,
-                    udp_mapped,
-                    udp_unanswered,
-                    lifetime_secs,
-                };
-            }
             let failed = |reason| RenewOutcome::RebindFailed {
                 previous: previous_port,
                 new: port,
@@ -744,15 +841,34 @@ pub fn renew_and_rebind(
                 lifetime_secs,
                 reason,
             };
+            let listening = target
+                .listen
+                .listening(SocketAddr::new(tunnel_ip, previous_port), iface);
+            if port == previous_port {
+                match &listening {
+                    Ok(true) => {
+                        return RenewOutcome::Unchanged {
+                            port,
+                            epoch,
+                            rebooted,
+                            udp_mapped,
+                            udp_unanswered,
+                            lifetime_secs,
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => return failed(RebindFailure::Unchecked(e.to_string())),
+                }
+            }
             if (target.fenced)() {
                 return failed(RebindFailure::Fenced);
             }
             if !target.listen.is_attached() {
                 return failed(RebindFailure::Unobserved);
             }
-            let listen_on = |p: u16| Settings {
-                listen_interfaces: Some(crate::profile::bind_endpoint(iface, p)),
-                ..Default::default()
+            let listen_on = |p: u16| {
+                let at = crate::profile::bind_endpoint(iface, p);
+                target.listen.apply_unless_closed(engine, at)
             };
             let new_endpoint = SocketAddr::new(tunnel_ip, port);
             // Held until the rebind is settled, so a `listen_failed` for the
@@ -763,10 +879,23 @@ pub fn renew_and_rebind(
             // `listen_failed` while it sets the sockets up and its
             // `listen_succeeded` alerts only after, and the alert loop reads
             // them in order.
-            let _rebinding = target.listen.begin_rebind(target.profile, port);
+            //
+            // Not held for the port already bound: its failure is the
+            // session's listener failing, with nothing to revert to.
+            let _rebinding =
+                (port != previous_port).then(|| target.listen.begin_rebind(target.profile, port));
             let cursor = target.listen.cursor();
-            if engine.apply_settings(&listen_on(port)).is_err() {
-                return failed(RebindFailure::Apply);
+            // libtorrent reopens its sockets only when `listen_interfaces`
+            // changes, and after a revert that did not take it may already
+            // name this port. Emptied first, applying the port always
+            // reopens it and posts an outcome to wait for.
+            if matches!(listening, Ok(false)) {
+                if let Err(reason) = target.listen.apply_unless_closed(engine, String::new()) {
+                    return failed(reason);
+                }
+            }
+            if let Err(reason) = listen_on(port) {
+                return failed(reason);
             }
             let confirmation =
                 target
@@ -778,10 +907,16 @@ pub fn renew_and_rebind(
                 ListenConfirmation::TimedOut => Some(RebindFailure::TimedOut),
             };
             if let Some(reason) = reason {
-                // Best effort: were this refused too, the next attempt's
-                // wait would time out and try the revert again.
+                // Nothing to revert to: it was the previous port that was
+                // reopened. The next renewal tries again.
+                if port == previous_port {
+                    return failed(reason);
+                }
+                // Best effort: were this refused too, the next renewal finds
+                // no listener on the previous port and reopens the sockets.
+                // A closed stream refuses it, and the sockets stay closed.
                 let cursor = target.listen.cursor();
-                if engine.apply_settings(&listen_on(previous_port)).is_ok() {
+                if listen_on(previous_port).is_ok() {
                     // The rebind stays in progress until the revert's own
                     // outcome arrives, bounded like the rebind's. libtorrent
                     // posts every outcome of the reopen onto the new port
@@ -800,6 +935,17 @@ pub fn renew_and_rebind(
                     );
                 }
                 return failed(reason);
+            }
+            if port == previous_port {
+                return RenewOutcome::Relistened {
+                    port,
+                    epoch,
+                    rebooted,
+                    udp_mapped,
+                    udp_unanswered,
+                    lifetime_secs,
+                    detected,
+                };
             }
             RenewOutcome::Rebound {
                 previous: previous_port,

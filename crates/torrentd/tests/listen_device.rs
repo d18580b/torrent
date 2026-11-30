@@ -22,6 +22,7 @@ use std::process::Command;
 use std::time::Duration;
 use std::time::Instant;
 
+use torrentd_engine::handlers::listen::listening_on;
 use torrentd_engine::handlers::listen::sockets_at;
 use torrentd_engine::handlers::listen::BoundSocket;
 
@@ -148,6 +149,14 @@ fn in_namespace() {
         sockets.iter().all(|s| s.device.as_deref() == Some("lan0")),
         "an address-named endpoint is held to the LAN that covers it: {sockets:?}"
     );
+
+    // What a NAT-PMP renewal asks before it reports the port up.
+    let listening =
+        |at: &str, iface| listening_on(at.parse().unwrap(), iface).expect("read the sockets");
+    assert!(listening("10.2.0.2:6881", "wg0"));
+    assert!(!listening("10.2.0.2:6882", "wg0"), "held to the LAN");
+    assert!(listening("10.2.0.2:6882", "lan0"));
+    assert!(!listening("10.2.0.2:6883", "wg0"), "nothing listens there");
 
     drop((fixed, by_address));
 }

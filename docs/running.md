@@ -392,6 +392,9 @@ What the daemon does with the port:
   it and **every torrent in the profile reannounces at once**, so trackers
   learn the new port within seconds rather than at their next scheduled
   announce, which may be up to an hour away.
+- A renewal that answers the same port checks that the session still listens
+  on it. Where it does not, `torrentd_profile_port_forward_up` reads 0, and
+  the daemon reopens the listener, again every few seconds until it holds.
 
 The requests are the ones Proton documents, `natpmpc -a 1 0 tcp 60 -g
 10.2.0.1` and the same for `udp`, repeated to renew. `natpmpc -a` takes the
@@ -2673,19 +2676,21 @@ On a scratch pool, not your real one.
       port.
    4. Across a slow boot — several profiles, a large resume directory —
       `torrentd_profile_port_forward_failures_total` should stay at `0`, and
-      `torrentd_profile_port_forward_up` should not drop to `0`, with one
-      exception. If the gateway hands out a new port before the alert loop
-      has cleared its boot backlog (the alerts the resume and `.torrent`
-      scans queue), the monitor cannot yet confirm a rebind promptly. It
-      leaves the session on the old port, sets
+      `torrentd_profile_port_forward_up` should not drop to `0`, with two
+      exceptions: the gateway hands out a new port, or a renewal answers the
+      same port and finds the session not listening on it, before the alert
+      loop has cleared its boot backlog (the alerts the resume and `.torrent`
+      scans queue). The monitor cannot yet confirm a rebind promptly, so it
+      leaves the session as it is, sets
       `torrentd_profile_port_forward_up` to `0`, logs `NAT-PMP renewed with
-      a new port before the alert loop cleared its boot backlog` at info,
-      and retries every 5 seconds. That drop is not counted as a failure,
-      and it lasts until the alert loop has cleared its boot backlog and the
-      retried rebind is confirmed. Nothing bounds that: on a boot slow
-      enough that more than about 5 minutes pass between an early port
-      change and the backlog clearing, the gauge stays at `0` long enough to
-      fire `TorrentdPortForwardDown`.
+      a new port, or one the session does not listen on yet, before the
+      alert loop cleared its boot backlog; the rebind waits until it can be
+      confirmed` at info, and retries every 5 seconds. That drop is not
+      counted as a failure, and it lasts until the alert loop has cleared
+      its boot backlog and the retried rebind is confirmed. Nothing bounds
+      that: on a boot slow enough that more than about 5 minutes pass
+      between the first such renewal and the backlog clearing, the gauge
+      stays at `0` long enough to fire `TorrentdPortForwardDown`.
 
    A fence that lands during a renewal is drill 8's `natpmp-fence.sh`.
 
@@ -2805,7 +2810,8 @@ On a scratch pool, not your real one.
      to send into the tunnel from.
    - **A fence during a renewal stops the rebind and the reannounce.**
      The fence landed inside a renewal on the wire, and the renewal logged
-     `NAT-PMP renewed with a new port after the profile was fenced; not
+     `NAT-PMP renewed with a new port, or one the session does not listen
+     on, after the profile was fenced or the daemon began stopping; not
      rebinding the session or reannouncing` and rebound nothing (exit 0).
      The status is checked once the gateway has answered, before the
      session is touched, and again before each reannounce batch. A fence

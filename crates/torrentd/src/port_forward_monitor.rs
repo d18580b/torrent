@@ -13,7 +13,9 @@
 //! all at once. A `listen_failed` for it, or no outcome within
 //! [`torrentd_engine::port_forward::LISTEN_CONFIRM_TIMEOUT`], is a `rebind`
 //! failure and is retried like one. A new port another profile already holds
-//! is not bound (profile Safety Rule 8).
+//! is not bound (profile Safety Rule 8). An unchanged port counts as held only
+//! while the kernel shows the session listening on it; where it does not, the
+//! sockets are reopened on it and confirmed the same way.
 //!
 //! The tasks are independent so one unresponsive gateway, which costs a
 //! renewal the whole retransmit budget, cannot push another profile's
@@ -140,6 +142,11 @@ fn record_lease(e: &ProfileEntry, outcome: &RenewOutcome, asked: tokio::time::In
             udp_mapped,
             udp_unanswered,
             ..
+        }
+        | RenewOutcome::Relistened {
+            udp_mapped,
+            udp_unanswered,
+            ..
         } => (udp_mapped, udp_unanswered),
         RenewOutcome::Rebound { udp_mapped, .. } => (udp_mapped, false),
         // Nothing listens on the port it granted.
@@ -173,8 +180,8 @@ const COUNTERS: &[&str] = &[
 
 /// Every failed attempt, by the step that failed: `renew` when the gateway
 /// did not answer or refused the lease (a provider-side problem), `rebind`
-/// when it answered with a new port the session could not be rebound to (a
-/// local one).
+/// when it answered and the session could not be confirmed listening on the
+/// port, a new one or one it had lost (a local problem).
 const FAILURES: &str = "profile_port_forward_failures_total";
 
 /// The `stage` values of [`FAILURES`], each seeded at zero. `port_taken` is a
@@ -464,7 +471,14 @@ async fn renew_profile(
         );
         renewal.follows_from(&monitor);
         let taken = held_by_others_now(profiles.clone(), id.clone());
-        let fenced = fenced_now(profiles.clone(), id.clone());
+        // Stopping counts as fenced. The alert loop closes the sockets of a
+        // profile it finds on the wrong device and then stops the daemon; a
+        // renewal on the wire meanwhile would find no listener and reopen
+        // them, after the last check of their device.
+        let fenced = {
+            let (fenced, stop) = (fenced_now(profiles.clone(), id.clone()), stop.clone());
+            move || *stop.borrow() || fenced()
+        };
         let next = renew_once(e, &*metrics, &forwarder, &listen, taken, fenced)
             .instrument(renewal.clone())
             .await;
@@ -691,7 +705,8 @@ async fn renew_once(
     match outcome {
         Ok(o) => {
             let rebound_at = match &o {
-                RenewOutcome::Rebound { detected, .. } => Some(*detected),
+                RenewOutcome::Rebound { detected, .. }
+                | RenewOutcome::Relistened { detected, .. } => Some(*detected),
                 _ => None,
             };
             let granted = o.lifetime_secs().unwrap_or(LEASE_SECS);
@@ -743,6 +758,18 @@ pub(crate) fn refresh_during_boot(
     metrics: &dyn MetricsSink,
     taken: &BTreeSet<u16>,
 ) -> bool {
+    // Never attached: the alert loop is not running yet.
+    refresh_with(e, forwarder, metrics, taken, &ListenEvents::new())
+}
+
+/// [`refresh_during_boot`], with the listen outcomes handed in.
+fn refresh_with(
+    e: &ProfileEntry,
+    forwarder: &dyn PortForwarder,
+    metrics: &dyn MetricsSink,
+    taken: &BTreeSet<u16>,
+    listen: &ListenEvents,
+) -> bool {
     if e.config.port_forward() != PortForwardMode::Natpmp {
         return true;
     }
@@ -771,8 +798,7 @@ pub(crate) fn refresh_during_boot(
             tunnel_ip,
             iface,
             profile: e.id(),
-            // Never attached: the alert loop is not running yet.
-            listen: &ListenEvents::new(),
+            listen,
             timeout: LISTEN_CONFIRM_TIMEOUT,
             fenced: &|| e.health().status != ProfileStatus::Active,
         },
@@ -818,6 +844,24 @@ pub(crate) fn record_outcome(
             e.update_health(|h| {
                 h.port_forward_ok = true;
             });
+            true
+        }
+        RenewOutcome::Relistened {
+            port, udp_mapped, ..
+        } => {
+            metrics.inc_counter("profile_port_forward_renewals_total", &labels);
+            metrics.set_gauge("profile_port_forward_up", 1.0, &labels);
+            metrics.set_gauge("profile_forwarded_port", port as f64, &labels);
+            record_udp(metrics, &labels, udp_mapped);
+            e.update_health(|h| {
+                h.port_forward_ok = true;
+            });
+            warn!(
+                target: "torrentd::port_forward_monitor",
+                profile_id = %profile_id, forwarded_port = port,
+                "the session had lost its listen socket on the forwarded port; reopened it, \
+                 reannouncing its torrents",
+            );
             true
         }
         RenewOutcome::Rebound {
@@ -888,9 +932,9 @@ pub(crate) fn record_outcome(
             info!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %profile_id, previous_port = previous, new_port = new,
-                "NAT-PMP renewed with a new port before the alert loop cleared its boot \
-                 backlog; the rebind waits until it can be confirmed, still seeding on the \
-                 old port",
+                "NAT-PMP renewed with a new port, or one the session does not listen on yet, \
+                 before the alert loop cleared its boot backlog; the rebind waits until it can \
+                 be confirmed",
             );
             false
         }
@@ -910,8 +954,9 @@ pub(crate) fn record_outcome(
             info!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %profile_id, previous_port = previous, new_port = new,
-                "NAT-PMP renewed with a new port after the profile was fenced; not rebinding \
-                 the session or reannouncing",
+                "NAT-PMP renewed with a new port, or one the session does not listen on, after \
+                 the profile was fenced or the daemon began stopping; not rebinding the session \
+                 or reannouncing",
             );
             false
         }
@@ -928,13 +973,31 @@ pub(crate) fn record_outcome(
             metrics.inc_counter("profile_port_forward_rebind_failures_total", &labels);
             metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
             e.update_health(|h| h.port_forward_ok = false);
-            warn!(
-                target: "torrentd::port_forward_monitor",
-                profile_id = %profile_id, previous_port = previous, new_port = new,
-                error.cause = %reason,
-                "NAT-PMP renewed with a new port but the session was not confirmed listening \
-                 on it; listening on the old port again, still seeding",
-            );
+            if let RebindFailure::Unchecked(_) = reason {
+                warn!(
+                    target: "torrentd::port_forward_monitor",
+                    profile_id = %profile_id, forwarded_port = new,
+                    error.cause = %reason,
+                    "NAT-PMP renewed the port but whether the session listens on it could not \
+                     be read; its sockets were left as they are, and the next renewal asks again",
+                );
+            } else if previous == new {
+                warn!(
+                    target: "torrentd::port_forward_monitor",
+                    profile_id = %profile_id, forwarded_port = new,
+                    error.cause = %reason,
+                    "NAT-PMP renewed the port but the session was not confirmed listening on \
+                     it; it accepts no incoming connections until a retry reopens it",
+                );
+            } else {
+                warn!(
+                    target: "torrentd::port_forward_monitor",
+                    profile_id = %profile_id, previous_port = previous, new_port = new,
+                    error.cause = %reason,
+                    "NAT-PMP renewed with a new port but the session was not confirmed \
+                     listening on it; asked for the old port again, still seeding",
+                );
+            }
             false
         }
         RenewOutcome::RenewFailed(err) => {
@@ -1061,9 +1124,26 @@ mod tests {
 
     /// A listen stream with a publisher attached, as the alert loop leaves it.
     fn attached() -> Arc<ListenEvents> {
-        let l = Arc::new(ListenEvents::new());
+        listening(true)
+    }
+
+    /// [`attached`], of sessions that do or do not listen on what they were
+    /// asked to: a [`MockEngine`] opens no socket the kernel could be asked of.
+    fn listening(up: bool) -> Arc<ListenEvents> {
+        let l = Arc::new(ListenEvents::with_probe(move |_, _| Ok(up)));
         l.attach();
         l
+    }
+
+    /// [`super::refresh_during_boot`], of a session that listens.
+    fn refresh_during_boot(
+        e: &ProfileEntry,
+        forwarder: &dyn PortForwarder,
+        metrics: &dyn MetricsSink,
+        taken: &BTreeSet<u16>,
+    ) -> bool {
+        let listen = ListenEvents::with_probe(|_, _| Ok(true));
+        refresh_with(e, forwarder, metrics, taken, &listen)
     }
 
     /// Stand in for the alert loop: once `engine` is asked to rebind, publish
@@ -2074,6 +2154,171 @@ mod tests {
         );
         assert!(!health.port_forward_ok);
         assert_eq!(gauge(&sink, "profile_port_forward_up"), Some(0.0));
+    }
+
+    /// A renewal of the port the profile already has, with nothing listening
+    /// on it, does not read as up until the reopened socket is confirmed.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_listener_is_down_until_it_is_reopened() {
+        let (entry, engine) = natpmp_entry("acct_a", 6881);
+        let sink = RecordingSink::new();
+        let fwd = MockForwarder::with_ports([6881]);
+        let listen = listening(false);
+        // Fails, then comes up: the retry needs no one's help.
+        let session = std::thread::spawn({
+            let (engine, listen) = (engine.clone(), listen.clone());
+            move || {
+                for (binds, failure) in [(2, Some("in use")), (4, None)] {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while engine.calls().len() < binds {
+                        assert!(Instant::now() < deadline, "the listener was not reopened");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let failure = failure.map(str::to_string);
+                    listen.publish(&ProfileId::new("acct_a"), "10.2.0.2:6881", failure);
+                }
+            }
+        });
+        let dyn_fwd = forwarder(&fwd);
+
+        let next = renew_once(&entry, &sink, &dyn_fwd, &listen, free, unfenced).await;
+        assert_eq!(next.delay, RETRY_INTERVAL);
+        assert!(next.rebound_at.is_none(), "nothing to reannounce yet");
+        assert_eq!(gauge(&sink, "profile_port_forward_up"), Some(0.0));
+        assert!(!entry.health().port_forward_ok);
+        assert_eq!(failure_stages(&sink), ["rebind"]);
+        assert_eq!(sink.count_for("profile_port_forward_renewals_total"), 0);
+
+        let next = renew_once(&entry, &sink, &dyn_fwd, &listen, free, unfenced).await;
+        session.join().unwrap();
+        assert!(next.delay > RETRY_INTERVAL, "a routine renewal again");
+        assert!(next.rebound_at.is_some(), "its torrents are reannounced");
+        assert_eq!(gauge(&sink, "profile_port_forward_up"), Some(1.0));
+        assert!(entry.health().port_forward_ok);
+        assert_eq!(entry.health().forwarded_port, Some(6881));
+        assert_eq!(sink.count_for("profile_port_forward_renewals_total"), 1);
+        assert_eq!(sink.count_for("profile_forwarded_port_changes_total"), 0);
+        let lease = entry.health().forwarded_lease.unwrap();
+        assert_eq!(lease.udp, Some(lease.tcp), "UDP is mapped too");
+    }
+
+    /// This thread's log, until the guard is dropped.
+    fn captured_log() -> (
+        crate::tracing_init::Buf,
+        torrentd_engine::testing::SubscriberGuard,
+    ) {
+        let log = crate::tracing_init::Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        (log, torrentd_engine::testing::set_subscriber(subscriber))
+    }
+
+    /// The fence drill tells a held renewal from no renewal by this line's
+    /// start, `HELD` in `deploy/drill/probe.py`.
+    #[test]
+    fn the_fence_drill_reads_a_held_renewal_s_log_line() {
+        let probe = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/drill/probe.py"),
+        )
+        .unwrap();
+        let (_, held) = probe.split_once("\nHELD = (").expect("HELD is defined");
+        let (held, _) = held.split_once("\n)").expect("HELD's parenthesis ends");
+        // Adjacent string literals, which Python joins.
+        let held: String = held.split('"').skip(1).step_by(2).collect();
+        assert!(!held.is_empty());
+
+        let (entry, _) = natpmp_entry("acct_a", 6881);
+        let (log, guard) = captured_log();
+        record_outcome(
+            &entry,
+            &RecordingSink::new(),
+            RenewOutcome::RebindFailed {
+                previous: 6881,
+                new: 40001,
+                epoch: GatewayEpoch::now(1),
+                rebooted: false,
+                lifetime_secs: LEASE_SECS,
+                reason: RebindFailure::Fenced,
+            },
+        );
+        drop(guard);
+        let log = log.text();
+        assert!(log.contains(&held), "{held:?} is not in {log}");
+    }
+
+    /// Sockets that cannot be read may hold the listener, so nothing is closed
+    /// and the log does not say connections are refused; but the profile is
+    /// not known to listen, so it is counted and reads down.
+    #[tokio::test]
+    async fn an_unreadable_listener_is_counted_and_down_and_left_alone() {
+        let (entry, engine) = natpmp_entry("acct_a", 6881);
+        let sink = RecordingSink::new();
+        let listen = ListenEvents::with_probe(|_, _| Err(std::io::Error::other("no /proc")));
+        listen.attach();
+        let fwd = MockForwarder::with_ports([6881]);
+
+        let (log, guard) = captured_log();
+        let listen = Arc::new(listen);
+        let next = renew_once(&entry, &sink, &forwarder(&fwd), &listen, free, unfenced).await;
+        drop(guard);
+        let log = log.text();
+
+        assert_eq!(next.delay, RETRY_INTERVAL);
+        assert!(next.rebound_at.is_none());
+        assert_eq!(failure_stages(&sink), ["rebind"]);
+        assert_eq!(gauge(&sink, "profile_port_forward_up"), Some(0.0));
+        assert!(!entry.health().port_forward_ok);
+        assert!(engine.calls().is_empty(), "got {:?}", engine.calls());
+        assert!(log.contains("could not be read"), "{log}");
+        assert!(log.contains("no /proc"), "{log}");
+        assert!(!log.contains("accepts no incoming connections"), "{log}");
+    }
+
+    /// A renewal on the wire when the daemon stops leaves the sockets as they
+    /// are: the alert loop may have closed them, and checks no new ones.
+    #[tokio::test]
+    async fn a_lost_listener_is_not_reopened_once_the_monitor_stops() {
+        let (entry, engine) = natpmp_entry("acct_a", 6881);
+        let (stop_tx, stop) = watch::channel(false);
+        /// Stops the monitor, then answers.
+        #[derive(Debug)]
+        struct StopThenAnswer(watch::Sender<bool>, MockForwarder);
+        impl PortForwarder for StopThenAnswer {
+            fn map(
+                &self,
+                req: &PortMapRequest,
+            ) -> Result<torrentd_engine::MapResult, PortForwardError> {
+                self.0.send(true).unwrap();
+                self.1.map(req)
+            }
+        }
+        renew_profile(
+            Arc::new(ProfileRegistry::new(vec![entry])),
+            Arc::new(StateMap::new()),
+            Arc::new(RecordingSink::new()) as Arc<dyn MetricsSink>,
+            Arc::new(StopThenAnswer(stop_tx, MockForwarder::with_ports([6881]))),
+            listening(false),
+            ProfileId::new("acct_a"),
+            Duration::ZERO,
+            stop,
+        )
+        .await;
+        assert!(engine.calls().is_empty(), "got {:?}", engine.calls());
+    }
+
+    #[test]
+    fn a_boot_refresh_of_a_session_that_does_not_listen_is_not_up() {
+        let (entry, engine) = natpmp_entry("acct_a", 6881);
+        let sink = RecordingSink::new();
+        let fwd = MockForwarder::with_ports([6881]);
+
+        let free = BTreeSet::new();
+        assert!(!super::refresh_during_boot(&entry, &fwd, &sink, &free));
+        assert_eq!(gauge(&sink, "profile_port_forward_up"), Some(0.0));
+        assert!(failure_stages(&sink).is_empty(), "deferred, not failed");
+        assert!(engine.calls().is_empty(), "nothing could confirm a reopen");
     }
 
     #[test]
