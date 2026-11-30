@@ -48,7 +48,6 @@ use torrentd_engine::renew_and_rebind;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::PortForwardMode;
 use torrentd_engine::PortForwarder;
-use torrentd_engine::PortMapRequest;
 use torrentd_engine::ProfileId;
 use torrentd_engine::RenewOutcome;
 use torrentd_engine::ShutdownReason;
@@ -577,7 +576,8 @@ async fn renew_once(
         }
     };
 
-    let req = renewal_request(gateway, tunnel_ip, previous_port);
+    // The startup negotiation's request again: that is what renews it.
+    let req = e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS);
 
     // The NAT-PMP exchange retransmits on an exponential schedule and can
     // take the best part of eight seconds against an unresponsive gateway.
@@ -646,18 +646,6 @@ fn granted_lease(o: &RenewOutcome) -> Option<u32> {
     }
 }
 
-/// The request that renews a mapping the session already listens on: the
-/// same internal port the startup negotiation used, asking to keep `held`.
-pub(crate) fn renewal_request(gateway: IpAddr, tunnel_ip: IpAddr, held: u16) -> PortMapRequest {
-    PortMapRequest {
-        gateway,
-        bind_ip: tunnel_ip,
-        internal_port: PortMapRequest::INTERNAL_PORT,
-        suggested_port: held,
-        lifetime_secs: LEASE_SECS,
-    }
-}
-
 /// Renew `e`'s mapping once with `forwarder`, synchronously, and record the
 /// outcome. For `boot`, which refreshes the leases of profiles already built
 /// before it spends up to a tunnel bring-up and a negotiation on the next
@@ -694,7 +682,7 @@ pub(crate) fn refresh_during_boot(
     let outcome = renew_and_rebind(
         forwarder,
         &*e.engine,
-        &renewal_request(gateway, tunnel_ip, previous_port),
+        &e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS),
         previous_port,
         health.forwarded_epoch,
         RebindTarget {
@@ -926,7 +914,8 @@ fn release_mappings(profiles: &ProfileRegistry, forwarder: &NatpmpForwarder) {
         let Ok(gateway) = gw_str.parse::<IpAddr>() else {
             continue;
         };
-        match forwarder.unmap(gateway, tunnel_ip) {
+        let req = e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS);
+        match forwarder.unmap(&req) {
             Ok(()) => info!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %e.id(),
@@ -951,6 +940,7 @@ mod tests {
     use torrentd_engine::MockEngine;
     use torrentd_engine::MockForwarder;
     use torrentd_engine::PortForwardError;
+    use torrentd_engine::PortMapRequest;
     use torrentd_engine::ProfileNetwork;
     use torrentd_engine::RecordingSink;
     use torrentd_engine::TorrentEngine;
@@ -1143,12 +1133,12 @@ mod tests {
         assert_eq!(next.delay, RENEW_INTERVAL);
     }
 
-    #[tokio::test]
-    async fn a_renewal_asks_to_keep_the_held_port() {
-        let (entry, _) = natpmp_entry("acct_a", 51413);
-        let fwd = MockForwarder::with_ports([51413]);
+    /// The (external, internal) ports one renewal of `entry`, then one boot
+    /// refresh, ask for.
+    async fn requests_of(entry: &ProfileEntry, port: u16) -> Vec<(u16, u16)> {
+        let fwd = MockForwarder::with_ports([port]);
         renew_once(
-            &entry,
+            entry,
             &RecordingSink::new(),
             &forwarder(&fwd),
             &attached(),
@@ -1156,11 +1146,31 @@ mod tests {
             unfenced,
         )
         .await;
+        refresh_during_boot(entry, &fwd, &RecordingSink::new(), &BTreeSet::new());
         let calls = fwd.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].suggested_port, 51413);
-        assert_eq!(calls[0].internal_port, PortMapRequest::INTERNAL_PORT);
-        assert_eq!(calls[0].bind_ip, TUNNEL);
+        assert!(calls.iter().all(|c| c.bind_ip == TUNNEL));
+        calls
+            .iter()
+            .map(|c| (c.suggested_port, c.internal_port))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_renewal_sends_proton_s_request_whatever_port_is_held() {
+        let (entry, _) = natpmp_entry("acct_a", 51413);
+        assert_eq!(requests_of(&entry, 51413).await, [(1, 0), (1, 0)]);
+    }
+
+    #[tokio::test]
+    async fn a_standard_renewal_asks_for_the_listen_port() {
+        let (mut entry, _) = natpmp_entry("acct_a", 6891);
+        if let ProfileNetwork::Vpn { listen_port, .. } = &mut entry.config.network {
+            *listen_port = Some(6891);
+        }
+        assert_eq!(
+            requests_of(&entry, 6891).await,
+            [(6891, 6891), (6891, 6891)]
+        );
     }
 
     #[tokio::test]
@@ -1807,21 +1817,29 @@ mod tests {
         assert_eq!(fwd.call_count(), 0);
     }
 
-    /// What a loopback fake gateway saw: a mapping request, or a release
-    /// (lifetime 0, RFC 6886 §3.4).
-    #[derive(Debug, PartialEq)]
-    enum Seen {
-        Map,
-        Release,
+    /// A 12-byte NAT-PMP request (RFC 6886 §3.3), as it was on the wire.
+    type Request = [u8; 12];
+
+    fn request(opcode: u8, internal: u16, external: u16, lifetime: u32) -> Request {
+        let mut req = [0; 12];
+        req[1] = opcode;
+        req[4..6].copy_from_slice(&internal.to_be_bytes());
+        req[6..8].copy_from_slice(&external.to_be_bytes());
+        req[8..12].copy_from_slice(&lifetime.to_be_bytes());
+        req
     }
 
-    /// A fake NAT-PMP gateway on loopback. It grants every mapping on 40001,
-    /// and answers each release after `release_delay`, reporting every
-    /// request on `seen`. It exits after the second release or when nothing
-    /// arrives for five seconds.
+    const UDP: u8 = 1;
+    const TCP: u8 = 2;
+
+    /// A fake NAT-PMP gateway on loopback. It grants every mapping on
+    /// `granted`, and answers each release (lifetime 0, §3.4) after
+    /// `release_delay`, reporting every request on `seen`. It exits after the
+    /// second release or when nothing arrives for five seconds.
     fn fake_gateway(
+        granted: u16,
         release_delay: Duration,
-        seen: tokio::sync::mpsc::UnboundedSender<Seen>,
+        seen: tokio::sync::mpsc::UnboundedSender<Request>,
     ) -> (u16, std::thread::JoinHandle<()>) {
         let gw = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         gw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1842,14 +1860,76 @@ mod tests {
                     releases += 1;
                     std::thread::sleep(release_delay);
                 } else {
-                    resp[10..12].copy_from_slice(&40001u16.to_be_bytes());
+                    resp[10..12].copy_from_slice(&granted.to_be_bytes());
                     resp[12..16].copy_from_slice(&LEASE_SECS.to_be_bytes());
                 }
                 gw.send_to(&resp, peer).unwrap();
-                let _ = seen.send(if release { Seen::Release } else { Seen::Map });
+                let _ = seen.send(req);
             }
         });
         (port, thread)
+    }
+
+    /// A natpmp profile on loopback whose session is on `port`, configured
+    /// with `configured` as its listen port: `None` is Proton's mapping, and
+    /// a port is `port_forward_mapping = "listen_port"`.
+    fn loopback_entry(configured: Option<u16>, port: u16) -> ProfileEntry {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut config = test_vpn_entry("acct_a", ProfileStatus::Active).config;
+        if let ProfileNetwork::Vpn {
+            listen_port,
+            port_forward,
+            port_forward_gateway,
+            ..
+        } = &mut config.network
+        {
+            *listen_port = configured;
+            *port_forward = PortForwardMode::Natpmp;
+            *port_forward_gateway = Some(loopback.to_string());
+        }
+        ProfileEntry::new(
+            config,
+            Arc::new(MockEngine::new()) as Arc<dyn TorrentEngine>,
+            Some(loopback),
+            Some(port),
+            0,
+        )
+    }
+
+    /// A standard profile's shutdown deletes name its listen port, for UDP
+    /// and for TCP: with internal port 0 they would be the delete-all, and
+    /// take every other mapping the tunnel address holds.
+    #[tokio::test]
+    async fn shutdown_deletes_only_a_standard_profiles_own_mappings() {
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (gw_port, gateway) = fake_gateway(6891, Duration::ZERO, seen_tx);
+        let entry = loopback_entry(Some(6891), 6891);
+
+        let (shutdown_tx, shutdown) = broadcast::channel(1);
+        let monitor = tokio::spawn(run_with(
+            Arc::new(ProfileRegistry::new(vec![entry])),
+            Arc::new(StateMap::new()),
+            Arc::new(PromSink::new()),
+            attached(),
+            shutdown,
+            NatpmpForwarder::for_gateway_port(gw_port),
+        ));
+        for opcode in [TCP, UDP] {
+            let map = request(opcode, 6891, 6891, LEASE_SECS);
+            assert_eq!(seen.recv().await, Some(map));
+        }
+
+        shutdown_tx.send(ShutdownReason::Test).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), monitor)
+            .await
+            .expect("the monitor returns after its releases")
+            .unwrap();
+        for opcode in [UDP, TCP] {
+            let delete = request(opcode, 6891, 0, 0);
+            assert_eq!(seen.recv().await, Some(delete));
+        }
+        gateway.join().unwrap();
+        assert_eq!(seen.recv().await, None, "nothing else was sent");
     }
 
     /// Shutdown releases every live mapping, and does it off the runtime's
@@ -1861,28 +1941,8 @@ mod tests {
     async fn shutdown_releases_the_mappings_off_the_runtime_workers() {
         const RELEASE_DELAY: Duration = Duration::from_millis(200);
         let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let (gw_port, gateway) = fake_gateway(RELEASE_DELAY, seen_tx);
-
-        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut config = test_vpn_entry("acct_a", ProfileStatus::Active).config;
-        if let ProfileNetwork::Vpn {
-            listen_port,
-            port_forward,
-            port_forward_gateway,
-            ..
-        } = &mut config.network
-        {
-            *listen_port = None;
-            *port_forward = PortForwardMode::Natpmp;
-            *port_forward_gateway = Some(loopback.to_string());
-        }
-        let entry = ProfileEntry::new(
-            config,
-            Arc::new(MockEngine::new()) as Arc<dyn TorrentEngine>,
-            Some(loopback),
-            Some(40001),
-            0,
-        );
+        let (gw_port, gateway) = fake_gateway(40001, RELEASE_DELAY, seen_tx);
+        let entry = loopback_entry(None, 40001);
 
         let (shutdown_tx, shutdown) = broadcast::channel(1);
         let monitor = tokio::spawn(run_with(
@@ -1894,8 +1954,8 @@ mod tests {
             NatpmpForwarder::for_gateway_port(gw_port),
         ));
         // The first renewal runs at once: TCP, then UDP.
-        assert_eq!(seen.recv().await, Some(Seen::Map));
-        assert_eq!(seen.recv().await, Some(Seen::Map));
+        assert_eq!(seen.recv().await, Some(request(TCP, 0, 1, LEASE_SECS)));
+        assert_eq!(seen.recv().await, Some(request(UDP, 0, 1, LEASE_SECS)));
 
         let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ticker = tokio::spawn({
@@ -1917,8 +1977,8 @@ mod tests {
         let during = ticks.load(std::sync::atomic::Ordering::Relaxed) - before;
         ticker.abort();
 
-        assert_eq!(seen.recv().await, Some(Seen::Release), "UDP released");
-        assert_eq!(seen.recv().await, Some(Seen::Release), "TCP released");
+        assert_eq!(seen.recv().await, Some(request(UDP, 0, 0, 0)));
+        assert_eq!(seen.recv().await, Some(request(TCP, 0, 0, 0)));
         gateway.join().unwrap();
         // Two answers 200ms apart: some 40 ticks when the worker is free,
         // one or two when the release holds it.

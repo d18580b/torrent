@@ -1112,9 +1112,10 @@ fn assert_fencing_held_through_the_drain(log: &std::path::Path) {
 
 /// A NAT-PMP gateway behind the tunnel, as a provider runs one.
 ///
-/// Answers every mapping request for `port` with a 4 s lease, so the daemon
-/// renews every 2 s; its epoch advances by one per answer, and `reboot` sets
-/// it back to 1 once, as a gateway that restarted would.
+/// Answers Proton's mapping request (external 1, internal 0) with `port` and a
+/// 4 s lease, so the daemon renews every 2 s, and refuses any other (result
+/// 2); its epoch advances by one per answer, and `reboot` sets it back to 1
+/// once, as a gateway that restarted would.
 struct Gateway {
     port: Arc<AtomicU16>,
     reboot: Arc<AtomicBool>,
@@ -1147,7 +1148,9 @@ impl Gateway {
                 } else {
                     (port.load(Ordering::SeqCst), 4u32)
                 };
-                let mut resp = vec![0, buf[1] | 0x80, 0, 0];
+                let proton = buf[4..8] == [0, 0, 0, 1];
+                let result = if delete || proton { 0 } else { 2 };
+                let mut resp = vec![0, buf[1] | 0x80, 0, result];
                 resp.extend_from_slice(&epoch.to_be_bytes());
                 resp.extend_from_slice(&buf[4..6]);
                 resp.extend_from_slice(&mapped.to_be_bytes());

@@ -554,8 +554,8 @@ fn renew_onto_40001(
         &PortMapRequest {
             gateway: "10.2.0.1".parse().unwrap(),
             bind_ip: tunnel_ip,
-            internal_port: PortMapRequest::INTERNAL_PORT,
-            suggested_port: 6881,
+            internal_port: PortMapRequest::PROTON_INTERNAL_PORT,
+            suggested_port: PortMapRequest::PROTON_EXTERNAL_PORT,
             lifetime_secs: 60,
         },
         6881,

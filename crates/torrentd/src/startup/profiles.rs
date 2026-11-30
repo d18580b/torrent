@@ -8,7 +8,6 @@ use tokio::sync::broadcast;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::PortForwardMode;
 use torrentd_engine::PortForwarder;
-use torrentd_engine::PortMapRequest;
 use torrentd_engine::ProfileConfig;
 use torrentd_engine::ProfileId;
 use torrentd_engine::ProfileNetwork;
@@ -509,14 +508,8 @@ where
                             fail_profile!(format!("invalid port_forward_gateway: {e}"));
                         }
                     };
-                    let req = PortMapRequest {
-                        gateway,
-                        bind_ip: ip,
-                        internal_port: PortMapRequest::INTERNAL_PORT,
-                        // Nothing held yet: the gateway picks.
-                        suggested_port: 0,
-                        lifetime_secs: crate::port_forward_monitor::LEASE_SECS,
-                    };
+                    let req =
+                        p.port_map_request(gateway, ip, crate::port_forward_monitor::LEASE_SECS);
                     match forwarder.map(&req) {
                         Ok(m) if held.ports.contains(&m.port) => {
                             // Two gateways assign ports independently. A
@@ -1068,10 +1061,36 @@ mod profile_construction_tests {
     }
 
     #[tokio::test]
+    async fn a_standard_gateway_is_asked_for_the_listen_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = natpmp("acct_a", "wg-a")
+            + "port_forward_mapping = \"listen_port\"\nlisten_port = 6891\n";
+        let cfg = cfg_with(dir.path(), &[profile]);
+        let vpn = MockVpn::new();
+        vpn.set_ip("wg-a", TUNNEL_IP);
+        let forwarder = MockForwarder::new();
+        forwarder.push_ok(6891);
+
+        let out = build(&cfg, &vpn, &forwarder, None).await;
+
+        assert_eq!(out.up_ids(), vec!["acct_a"], "failed: {:?}", out.failed);
+        assert_eq!(
+            out.built[0].0.listen_interfaces.as_deref(),
+            Some("wg-a:6891"),
+        );
+        let calls = forwarder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            (calls[0].suggested_port, calls[0].internal_port),
+            (6891, 6891)
+        );
+    }
+
+    #[tokio::test]
     async fn an_earlier_profile_s_lease_is_renewed_before_the_next_bring_up() {
         // Two natpmp profiles. The first's 60-second lease starts at its
         // negotiation; the second's bring-up can take most of that, so the
-        // first is renewed — asking to keep its port — before it starts.
+        // first is renewed before it starts.
         let dir = tempfile::tempdir().unwrap();
         let second = "[[profile]]\nid = \"acct_b\"\nnetwork = \"vpn\"\nvpn_type = \"wireguard\"\n\
              vpn_config = \"/etc/wireguard/wg-b.conf\"\nvpn_interface = \"wg-b\"\n\
@@ -1092,21 +1111,15 @@ mod profile_construction_tests {
         assert_eq!(out.up_ids(), vec!["acct_a", "acct_b"]);
         let calls = forwarder.calls();
         assert_eq!(calls.len(), 3, "negotiate a, renew a, negotiate b");
-        assert_eq!((calls[0].bind_ip, calls[0].suggested_port), (TUNNEL_IP, 0));
         assert_eq!(
-            (calls[1].bind_ip, calls[1].suggested_port),
-            (TUNNEL_IP, 51413),
-            "the renewal asks to keep the port the session listens on",
-        );
-        assert_eq!(
-            (calls[2].bind_ip, calls[2].suggested_port),
-            (OTHER_TUNNEL_IP, 0)
+            calls.iter().map(|c| c.bind_ip).collect::<Vec<_>>(),
+            [TUNNEL_IP, TUNNEL_IP, OTHER_TUNNEL_IP],
         );
         assert!(
             calls
                 .iter()
-                .all(|c| c.internal_port == PortMapRequest::INTERNAL_PORT),
-            "every request names the same internal port",
+                .all(|c| (c.suggested_port, c.internal_port) == (1, 0)),
+            "every request, renewal included, is Proton's external 1, internal 0: {calls:?}",
         );
         assert_eq!(out.up[1].health().forwarded_port, Some(40002));
     }

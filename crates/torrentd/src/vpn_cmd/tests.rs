@@ -706,13 +706,9 @@ fn the_default_path_leaves_its_mapping_to_expire_rather_than_deleting_it() {
     );
     assert_eq!(req.bind_ip, IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)));
     assert_eq!(
-        req.internal_port,
-        PortMapRequest::INTERNAL_PORT,
-        "the pre-flight must send the daemon's internal port",
-    );
-    assert_eq!(
-        req.suggested_port, 0,
-        "the pre-flight holds no port, so it must suggest none",
+        (req.suggested_port, req.internal_port),
+        (1, 0),
+        "the pre-flight must send the daemon's request, Proton's external 1, internal 0",
     );
 
     let pf = find(&r.checks, "port_forward").expect("a port_forward line");
@@ -727,6 +723,18 @@ fn the_default_path_leaves_its_mapping_to_expire_rather_than_deleting_it() {
         "a released mapping is the daemon's mapping: {}",
         pf.detail,
     );
+}
+
+#[test]
+fn the_check_asks_a_standard_gateway_for_the_listen_port() {
+    let cfg = cfg_with_natpmp_profile("port_forward_mapping = \"listen_port\"\nlisten_port = 6891");
+    let host = FakeHost::new().with_addrs([("wg-acct-a", Some(Ipv4Addr::new(10, 2, 0, 2)))]);
+    host.fwd.push_ok(6891);
+
+    profile_checks(&cfg, &cfg.profile[0], false, None, &host);
+
+    let req = host.fwd.calls()[0];
+    assert_eq!((req.suggested_port, req.internal_port), (6891, 6891));
 }
 
 #[test]
