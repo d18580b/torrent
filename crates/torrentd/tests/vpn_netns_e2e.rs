@@ -26,6 +26,19 @@
 //! neighbour discovery is counted by an nftables counter in the peer
 //! namespace, per family: those counts are the leaks, and they must stay 0.
 //!
+//! The NAT tests add a third namespace, past the provider's: the outside,
+//! which the provider reaches from a public address through real nftables NAT
+//! ([`internet`]), so nothing out there reaches the daemon but by a mapping.
+//!
+//! ```text
+//!   the peer namespace                                 the outside namespace
+//!   wan 11.22.33.1/24, dnat and masquerade --- veth-out 11.22.33.2 to .5/24
+//! ```
+//!
+//! Two tests need more: miniupnpd, and natpmpc with `python3` and `ss`.
+//! `mise run netns-tools` builds the first two into `target/netns-tools/bin`;
+//! `TORRENTD_NETNS_TOOLS` names another directory holding both.
+//!
 //! Needs `ip`, `wg`, `nft`, `unshare` (util-linux 2.38 or later, for
 //! `--map-user`), `nsenter` and `setpriv`, `setcap` (libcap) for the
 //! file-capability case, an `/etc/wireguard` directory to mount a
@@ -621,7 +634,7 @@ fn write_config_top(dir: &std::path::Path, top: &str, profile_extra: &str) -> st
                  vpn_interface = \"{WG}\"\n\
                  peer_fingerprint = \"-qB5030-\"\n\
                  user_agent = \"qBittorrent/5.0.3\"\n\
-                 allowed_tracker_domains = [\"{PEER_TUNNEL}\", \"{PEER_TUNNEL_V6}\", \"{TRACKER_NAME}\"]\n\
+                 allowed_tracker_domains = [\"{PEER_TUNNEL}\", \"{PEER_TUNNEL_V6}\", \"{TRACKER_NAME}\", \"{OUTSIDE_TRACKER}\"]\n\
                  {profile_extra}\n",
             d = dir.display(),
             wg = wg_config(),
@@ -1115,19 +1128,64 @@ fn assert_fencing_held_through_the_drain(log: &std::path::Path) {
 /// Answers Proton's mapping request (external 1, internal 0) with `port` and a
 /// 4 s lease, so the daemon renews every 2 s, and refuses any other (result
 /// 2); its epoch advances by one per answer, and `reboot` sets it back to 1
-/// once, as a gateway that restarted would.
+/// once, as a gateway that restarted would. It answers the public address
+/// request with [`PROVIDER_PUBLIC`], and records every mapping request and
+/// delete it is sent.
 struct Gateway {
     port: Arc<AtomicU16>,
     reboot: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<[u8; 12]>>>,
 }
 
 impl Gateway {
+    /// A gateway that forwards nothing: a peer in its own namespace connects
+    /// to the tunnel address.
     fn start(peer: &Peer, port: u16) -> Self {
+        Self::start_mapping(peer, port, |_, _| {})
+    }
+
+    /// A gateway that forwards each mapping it grants as Proton's does, the
+    /// public port to the client's port of the same number, through the NAT
+    /// [`internet`] set up.
+    fn start_with_nat(peer: &Peer, port: u16) -> Self {
+        // Each opcode's mapping as it stands, for a move or a delete to undo.
+        let mut held: [Option<u16>; 2] = [None, None];
+        Self::start_mapping(peer, port, move |op, mapped| {
+            let proto = if op == 1 { "udp" } else { "tcp" };
+            let slot = &mut held[usize::from(op - 1)];
+            if *slot == mapped {
+                return;
+            }
+            if let Some(old) = *slot {
+                sh(&format!(
+                    "nft 'delete element inet nat forwards {{ {proto} . {old} }}; \
+                          delete element inet nat granted {{ {proto} . {old} }}'"
+                ));
+            }
+            if let Some(new) = mapped {
+                sh(&format!(
+                    "nft 'add element inet nat forwards {{ {proto} . {new} : {TUNNEL} . {new} }}; \
+                          add element inet nat granted {{ {proto} . {new} }}'"
+                ));
+            }
+            *slot = mapped;
+        })
+    }
+
+    /// The gateway, calling `forward` in the peer namespace, before it answers,
+    /// with the opcode and the port it now maps, or `None` for a delete.
+    fn start_mapping(
+        peer: &Peer,
+        port: u16,
+        mut forward: impl FnMut(u8, Option<u16>) + Send + 'static,
+    ) -> Self {
         let gw = Self {
             port: Arc::new(AtomicU16::new(port)),
             reboot: Arc::new(AtomicBool::new(false)),
+            requests: Arc::default(),
         };
         let (port, reboot) = (gw.port.clone(), gw.reboot.clone());
+        let requests = gw.requests.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         peer.spawn(move || {
             let sock = UdpSocket::bind((PEER_TUNNEL, 5351)).expect("bind the gateway");
@@ -1135,9 +1193,18 @@ impl Gateway {
             let mut epoch: u32 = 1000;
             let mut buf = [0u8; 64];
             while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                if buf[..n] == [0, 0] {
+                    let mut resp = vec![0, 0x80, 0, 0];
+                    resp.extend_from_slice(&epoch.to_be_bytes());
+                    resp.extend_from_slice(&ipv4(PROVIDER_PUBLIC).octets());
+                    let _ = sock.send_to(&resp, from);
+                    continue;
+                }
                 if n < 12 || buf[0] != 0 || !(1..=2).contains(&buf[1]) {
                     continue;
                 }
+                let request = buf[..12].try_into().unwrap();
+                requests.lock().unwrap().push(request);
                 if reboot.swap(false, Ordering::SeqCst) {
                     epoch = 1;
                 }
@@ -1150,6 +1217,9 @@ impl Gateway {
                 };
                 let proton = buf[4..8] == [0, 0, 0, 1];
                 let result = if delete || proton { 0 } else { 2 };
+                if result == 0 {
+                    forward(buf[1], (!delete).then_some(mapped));
+                }
                 let mut resp = vec![0, buf[1] | 0x80, 0, result];
                 resp.extend_from_slice(&epoch.to_be_bytes());
                 resp.extend_from_slice(&buf[4..6]);
@@ -1908,4 +1978,702 @@ fn vpn_netns_e2e_tracker_hostnames_resolve_through_the_tunnel() {
 
     daemon.stop();
     peer.assert_no_leak(base, "across the clean stop");
+}
+
+/// The provider's public address on the link to the outside. Public and
+/// unreserved, since miniupnpd forwards nothing from a reserved address and
+/// natpmpc refuses one; nothing routes out of these namespaces.
+const PROVIDER_PUBLIC: &str = "11.22.33.1";
+/// Outside addresses. libtorrent takes one connection per address, so the
+/// peer that stays connected and each kind of probe has its own.
+const OUTSIDE_TRACKER: &str = "11.22.33.2";
+const OUTSIDE_HELD: &str = "11.22.33.3";
+const OUTSIDE_TCP: &str = "11.22.33.4";
+const OUTSIDE_UTP: &str = "11.22.33.5";
+
+fn ipv4(addr: &str) -> std::net::Ipv4Addr {
+    addr.parse().unwrap()
+}
+
+/// The path of `name`, one of the tools `mise run netns-tools` builds.
+fn netns_tool(name: &str) -> String {
+    let dir = std::env::var_os("TORRENTD_NETNS_TOOLS").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/netns-tools/bin"),
+        std::path::PathBuf::from,
+    );
+    let path = dir.join(name);
+    assert!(
+        path.is_file(),
+        "no {}; build it with `mise run netns-tools`",
+        path.display()
+    );
+    path.display().to_string()
+}
+
+/// The internet: a namespace one link past the provider's, with the provider
+/// routing and masquerading the tunnel's traffic to it and dropping whatever
+/// comes back that answers none of it, but by a mapping. The chains miniupnpd
+/// fills are here, and the map and set [`Gateway::start_with_nat`] fills, all
+/// empty.
+fn internet(peer: &Peer) -> Peer {
+    let outside = Peer::new();
+    peer.sh(&format!(
+        "ip link add wan type veth peer name veth-out netns {}; \
+         ip addr add {PROVIDER_PUBLIC}/24 dev wan; ip link set wan up; \
+         echo 1 > /proc/sys/net/ipv4/ip_forward",
+        outside.pid
+    ));
+    outside.sh(&format!(
+        "ip link set lo up; \
+         for a in {OUTSIDE_TRACKER} {OUTSIDE_HELD} {OUTSIDE_TCP} {OUTSIDE_UTP}; do \
+             ip addr add $a/24 dev veth-out; done; \
+         ip link set veth-out up"
+    ));
+    peer.sh("nft -f - <<'EOF'
+table inet nat {
+	map forwards {
+		type inet_proto . inet_service : ipv4_addr . inet_service
+	}
+	set granted {
+		type inet_proto . inet_service
+	}
+	chain forward {
+		type filter hook forward priority 0; policy drop;
+		ct state established,related accept
+		iifname \"wg-peer\" oifname \"wan\" accept
+		iifname \"wan\" ct status dnat meta l4proto . th dport @granted accept
+		jump miniupnpd
+	}
+	chain miniupnpd {
+	}
+	chain prerouting {
+		type nat hook prerouting priority -100; policy accept;
+		iifname \"wan\" dnat ip to meta l4proto . th dport map @forwards
+		jump prerouting_miniupnpd
+	}
+	chain prerouting_miniupnpd {
+	}
+	chain postrouting {
+		type nat hook postrouting priority 100; policy accept;
+		jump postrouting_miniupnpd
+		iifname \"wg-peer\" oifname \"wan\" masquerade
+	}
+	chain postrouting_miniupnpd {
+	}
+}
+EOF");
+    outside
+}
+
+/// The `port=` of every announce the outside tracker received, in order; 0,
+/// which is no port, for one that carried none.
+type Announced = Arc<Mutex<Vec<u16>>>;
+
+/// An HTTP tracker on [`OUTSIDE_TRACKER`], answering with no peers.
+fn outside_tracker(outside: &Peer) -> Announced {
+    let announced = Announced::default();
+    let recorded = announced.clone();
+    let bind = SocketAddr::from((ipv4(OUTSIDE_TRACKER), TRACKER_PORT));
+    outside.serve_tcp(bind, move |mut conn| {
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            match conn.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        let req = String::from_utf8_lossy(&req);
+        let target = req.split(' ').nth(1).unwrap_or_default();
+        let query = target.split_once('?').map_or("", |(_, q)| q);
+        let port = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("port=")?.parse().ok())
+            .unwrap_or(0);
+        recorded.lock().unwrap().push(port);
+        let body = "d8:intervali30e12:min intervali5e5:peers0:e";
+        let _ = write!(
+            conn,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    announced
+}
+
+/// A BitTorrent handshake (BEP 3) for [`IH`] from the peer at `src`, whose peer
+/// id is its address: libtorrent closes one of two connections that share one.
+fn handshake(src: &str) -> Vec<u8> {
+    let mut out = b"\x13BitTorrent protocol".to_vec();
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&hex::decode(IH).unwrap());
+    out.extend_from_slice(format!("-XX0000-{src:0>12}").as_bytes());
+    out
+}
+
+/// Whether `reply` begins with a handshake for [`IH`] that is not our own.
+fn is_handshake(reply: &[u8], src: &str) -> bool {
+    reply.len() >= 68
+        && reply[..20] == *b"\x13BitTorrent protocol"
+        && reply[28..48] == hex::decode(IH).unwrap()
+        && reply[48..68] != handshake(src)[48..68]
+}
+
+/// `addr` as the kernel takes it.
+fn sockaddr_in(addr: &str, port: u16) -> libc::sockaddr_in {
+    libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(ipv4(addr)).to_be(),
+        },
+        sin_zero: [0; 8],
+    }
+}
+
+/// A TCP connection from `src`, an outside address, to `port` on the
+/// provider's public address, over which the daemon answered a handshake for
+/// [`IH`]; or why there is none.
+fn tcp_peer(outside: &Peer, src: &'static str, port: u16) -> Result<TcpStream, String> {
+    in_peer(outside, move || {
+        let wait = Duration::from_secs(2);
+        let (from, to) = (sockaddr_in(src, 0), sockaddr_in(PROVIDER_PUBLIC, port));
+        let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // std's `TcpStream` binds no source address.
+        // SAFETY: `socket` returns a descriptor nothing else owns, checked
+        // before the `TcpStream` takes it.
+        let mut conn = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            <TcpStream as std::os::fd::FromRawFd>::from_raw_fd(fd)
+        };
+        // A send timeout bounds `connect` too.
+        conn.set_write_timeout(Some(wait)).unwrap();
+        conn.set_read_timeout(Some(wait)).unwrap();
+        // SAFETY: `conn` is open, and `from` and `to` are `sockaddr_in`s that
+        // outlive the calls, passed with their size.
+        let (bound, connected) = unsafe {
+            let fd = conn.as_raw_fd();
+            let bound = libc::bind(fd, (&raw const from).cast(), len);
+            (bound, libc::connect(fd, (&raw const to).cast(), len))
+        };
+        if bound != 0 || connected != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("bind {bound}, connect {connected}: {err}"));
+        }
+        let mut reply = [0u8; 68];
+        conn.write_all(&handshake(src)).map_err(|e| e.to_string())?;
+        conn.read_exact(&mut reply)
+            .map_err(|e| format!("the handshake's answer: {e}"))?;
+        if is_handshake(&reply, src) {
+            Ok(conn)
+        } else {
+            Err(format!("not a handshake for {IH}: {reply:?}"))
+        }
+    })
+}
+
+/// Whether `conn` still stands: nothing to read, or bytes, but no end.
+fn still_connected(conn: &mut TcpStream) -> bool {
+    conn.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 4096];
+    loop {
+        match conn.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+}
+
+const UTP_DATA: u8 = 0;
+const UTP_STATE: u8 = 2;
+const UTP_RESET: u8 = 3;
+const UTP_SYN: u8 = 4;
+
+/// One uTP (BEP 29) packet, with no extension.
+fn utp_packet(kind: u8, conn_id: u16, seq: u16, ack: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind << 4 | 1, 0];
+    out.extend_from_slice(&conn_id.to_be_bytes());
+    // The timestamp, and its difference: neither is needed here.
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&65536u32.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&ack.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// A received uTP packet as `(kind, conn_id, seq, payload)`, past its
+/// extensions; `None` where it is not one.
+fn utp_parse(p: &[u8]) -> Option<(u8, u16, u16, &[u8])> {
+    let be = |at: usize| Some(u16::from_be_bytes([*p.get(at)?, *p.get(at + 1)?]));
+    let (conn_id, seq) = (be(2)?, be(16)?);
+    let (mut ext, mut at) = (p[1], 20);
+    while ext != 0 {
+        ext = *p.get(at)?;
+        at += 2 + usize::from(*p.get(at + 1)?);
+    }
+    (p[0] & 0xf == 1).then_some((p[0] >> 4, conn_id, seq, p.get(at..)?))
+}
+
+/// Complete a handshake for [`IH`] over a uTP connection from [`OUTSIDE_UTP`]
+/// to `port` on the provider's public address, and reset it; or say why there
+/// is none.
+fn utp_handshake(outside: &Peer, port: u16) -> Result<(), String> {
+    in_peer(outside, move || {
+        let sock = UdpSocket::bind((OUTSIDE_UTP, 0)).map_err(|e| e.to_string())?;
+        sock.connect((PROVIDER_PUBLIC, port))
+            .map_err(|e| e.to_string())?;
+        sock.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        // The daemon sends to `id`, and we to the one above it.
+        let id = sock.local_addr().unwrap().port() & 0x7fff;
+        let mut buf = [0u8; 2048];
+        let mut acked = None;
+        for _ in 0..4 {
+            sock.send(&utp_packet(UTP_SYN, id, 1, 0, b""))
+                .map_err(|e| format!("send the SYN: {e}"))?;
+            if let Ok(n) = sock.recv(&mut buf) {
+                match utp_parse(&buf[..n]) {
+                    Some((UTP_STATE, got, seq, _)) if got == id => {
+                        acked = Some(seq.wrapping_sub(1));
+                        break;
+                    }
+                    other => return Err(format!("the SYN's answer: {other:?}")),
+                }
+            }
+        }
+        let mut ack = acked.ok_or("the SYN went unanswered")?;
+        let mut reply = Vec::new();
+        for _ in 0..16 {
+            if reply.is_empty() {
+                let data = utp_packet(UTP_DATA, id + 1, 2, ack, &handshake(OUTSIDE_UTP));
+                sock.send(&data).map_err(|e| e.to_string())?;
+            }
+            let Ok(n) = sock.recv(&mut buf) else { continue };
+            match utp_parse(&buf[..n]) {
+                Some((UTP_DATA, got, seq, payload)) if got == id && seq == ack.wrapping_add(1) => {
+                    ack = seq;
+                    reply.extend_from_slice(payload);
+                    if reply.len() >= 68 {
+                        break;
+                    }
+                    let _ = sock.send(&utp_packet(UTP_STATE, id + 1, 3, ack, b""));
+                }
+                Some((UTP_RESET, ..)) => return Err("the connection was reset".to_string()),
+                _ => {}
+            }
+        }
+        let _ = sock.send(&utp_packet(UTP_RESET, id + 1, 3, ack, b""));
+        if is_handshake(&reply, OUTSIDE_UTP) {
+            Ok(())
+        } else {
+            Err(format!("not a handshake for {IH}: {reply:?}"))
+        }
+    })
+}
+
+/// [`poll`] for 30 s, failing with the last reason `f` gave.
+fn poll_ok<T>(what: &str, mut f: impl FnMut() -> Result<T, String>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match f() {
+            Ok(v) => return v,
+            Err(e) => assert!(Instant::now() < deadline, "{what}: {e}"),
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// How many peers the daemon counts on [`IH`].
+fn num_peers() -> u64 {
+    let (code, body) = http("GET", "/v1/torrents", None);
+    assert_eq!(code, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    v["items"][0]["num_peers"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no num_peers in {body}"))
+}
+
+/// Add [`IH`], announcing to [`outside_tracker`].
+fn add_magnet_outside() {
+    let tracker = format!("http://{OUTSIDE_TRACKER}:{TRACKER_PORT}/announce");
+    let (code, body) = add_magnet_to(IH, &tracker);
+    assert_eq!(code, 201, "add the torrent: {body}");
+}
+
+/// A peer out there, connected to the daemon by its mapping of `port`, and
+/// counted by it. It stays connected while the stream is held.
+fn held_peer(outside: &Peer, port: u16) -> TcpStream {
+    let conn = poll_ok(&format!("an outside peer to connect to {port}"), || {
+        tcp_peer(outside, OUTSIDE_HELD, port)
+    });
+    poll(
+        "the daemon to count the peer",
+        Duration::from_secs(10),
+        || (num_peers() >= 1).then_some(()),
+    );
+    conn
+}
+
+/// The whole of reachability on `port`, from outside and through the NAT:
+/// the daemon says it is forwarded, a peer out there completes a handshake
+/// over TCP and over uTP, and the tracker's announces past the first `since`
+/// carry `port=port` and, once one does, nothing else.
+fn assert_reachable_on(outside: &Peer, announced: &Announced, since: usize, port: u16) {
+    let forwarded = format!("torrentd_profile_forwarded_port{{profile_id=\"{PROFILE}\"}}");
+    poll(
+        &format!("port {port} to be forwarded"),
+        Duration::from_secs(30),
+        || (metric(&forwarded) == Some(f64::from(port))).then_some(()),
+    );
+    poll_ok(&format!("an outside peer over TCP on {port}"), || {
+        tcp_peer(outside, OUTSIDE_TCP, port)
+    });
+    poll_ok(&format!("an outside peer over uTP on {port}"), || {
+        utp_handshake(outside, port)
+    });
+    let first = poll(
+        &format!("an announce of port {port}"),
+        Duration::from_secs(60),
+        || {
+            let announced = announced.lock().unwrap();
+            announced.iter().skip(since).position(|p| *p == port)
+        },
+    );
+    let all = announced.lock().unwrap().clone();
+    assert!(
+        all[since + first..].iter().all(|p| *p == port),
+        "the tracker was told another port than {port}: {all:?}, from {since}"
+    );
+}
+
+/// Nothing outside reaches the daemon on `port`, over TCP or uTP.
+fn assert_unreachable_on(outside: &Peer, port: u16) {
+    let tcp = tcp_peer(outside, OUTSIDE_TCP, port);
+    assert!(tcp.is_err(), "port {port} answers over TCP");
+    let utp = utp_handshake(outside, port);
+    assert!(utp.is_err(), "port {port} answers over uTP");
+}
+
+/// A Proton-shaped gateway that forwards for real, with a torrent loaded and
+/// an outside peer connected: the mapped port, and no other, reaches the
+/// daemon from outside over TCP and uTP, and is the one the tracker is told.
+/// The gateway then moves it, and all of that follows to the new port, with
+/// the peer that was connected still connected. The stop unmaps it.
+#[test]
+#[ignore = "needs ip, wg, nft, unshare and nsenter, and user namespaces; run by mise run test-netns"]
+fn vpn_netns_e2e_natpmp_port_change_behind_a_real_nat() {
+    if !in_own_namespace("vpn_netns_e2e_natpmp_port_change_behind_a_real_nat") {
+        return;
+    }
+    const PORT_A: u16 = 40001;
+    const PORT_B: u16 = 40002;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let peer = topology(p);
+    let outside = internet(&peer);
+    let announced = outside_tracker(&outside);
+    let base = peer.leaks();
+    let gw = Gateway::start_with_nat(&peer, PORT_A);
+
+    let mut daemon = Daemon::start(
+        p,
+        &format!("port_forward = \"natpmp\"\nport_forward_gateway = \"{PEER_TUNNEL}\""),
+    );
+    add_magnet_outside();
+    let mut held = held_peer(&outside, PORT_A);
+    assert_reachable_on(&outside, &announced, 0, PORT_A);
+    assert_eq!(announced.lock().unwrap()[0], PORT_A, "the first announce");
+    assert_unreachable_on(&outside, PORT_B);
+    assert!(still_connected(&mut held), "before the port change");
+
+    let since = announced.lock().unwrap().len();
+    gw.port.store(PORT_B, Ordering::SeqCst);
+    assert_reachable_on(&outside, &announced, since, PORT_B);
+    assert_unreachable_on(&outside, PORT_A);
+    assert!(
+        still_connected(&mut held),
+        "the peer connected on port A outlives the change"
+    );
+
+    peer.assert_no_leak(base, "across the port change behind the NAT");
+    daemon.stop();
+    let map = peer.sh("nft list map inet nat forwards");
+    assert!(!map.contains("elements"), "the stop unmapped both: {map}");
+    peer.assert_no_leak(base, "across the clean stop");
+}
+
+/// A gateway process in the peer namespace, killed when dropped, a panic
+/// included: left running, it would hold the output pipe the run outside the
+/// namespace reads to its end.
+struct GatewayProcess(Child);
+
+impl GatewayProcess {
+    /// Run `argv` in the peer namespace, logging to `log`, and wait until
+    /// something listens on `addr`:5351 there.
+    fn start(peer: &Peer, argv: &[&str], log: &std::path::Path, addr: &str) -> Self {
+        let out = std::fs::File::create(log).unwrap();
+        let child = Command::new("nsenter")
+            .args(["-t", &peer.pid.to_string(), "-n"])
+            .args(argv)
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {argv:?}: {e}"));
+        let mut gateway = Self(child);
+        let what = format!("{} to listen", argv[0]);
+        poll(&what, Duration::from_secs(10), || {
+            if let Some(status) = gateway.0.try_wait().unwrap() {
+                let log = std::fs::read_to_string(log).unwrap();
+                panic!("{argv:?} exited {status}: {log}");
+            }
+            let listening = peer.sh(&format!("ss -Hlun 'src {addr} and sport = :5351'"));
+            (!listening.is_empty()).then_some(())
+        });
+        gateway
+    }
+}
+
+impl Drop for GatewayProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// miniupnpd, serving NAT-PMP on [`PEER_TUNNEL`] to the daemon's tunnel
+/// address alone, and forwarding from [`PROVIDER_PUBLIC`].
+fn miniupnpd(peer: &Peer, dir: &std::path::Path) -> GatewayProcess {
+    let conf = dir.join("miniupnpd.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "ext_ifname=wan\n\
+             listening_ip=wg-peer\n\
+             enable_upnp=no\n\
+             enable_pcp_pmp=yes\n\
+             upnp_table_name=nat\n\
+             upnp_nat_table_name=nat\n\
+             upnp_forward_chain=miniupnpd\n\
+             upnp_nat_chain=prerouting_miniupnpd\n\
+             upnp_nat_postrouting_chain=postrouting_miniupnpd\n\
+             allow 1024-65535 {TUNNEL}/32 1024-65535\n\
+             deny 0-65535 0.0.0.0/0 0-65535\n"
+        ),
+    )
+    .unwrap();
+    let bin = netns_tool("miniupnpd");
+    let (conf, pid) = (conf.display(), dir.join("miniupnpd.pid"));
+    // `-d` keeps it in the foreground, logging to stderr.
+    GatewayProcess::start(
+        peer,
+        &[
+            &bin,
+            "-d",
+            "-f",
+            &conf.to_string(),
+            "-P",
+            pid.to_str().unwrap(),
+        ],
+        &dir.join("miniupnpd.log"),
+        PEER_TUNNEL,
+    )
+}
+
+/// Run natpmpc in the peer namespace against `gateway`, with
+/// `-a public private proto lifetime`: the public port it says was mapped, or
+/// what it printed where it failed.
+fn natpmpc(
+    peer: &Peer,
+    gateway: &str,
+    (public, private): (u16, u16),
+    proto: &str,
+    lifetime: u32,
+) -> Result<u16, String> {
+    let out = Command::new("nsenter")
+        .args(["-t", &peer.pid.to_string(), "-n"])
+        .arg(netns_tool("natpmpc"))
+        .args(["-g", gateway, "-a"])
+        .args([&public.to_string(), &private.to_string()])
+        .args([proto, &lifetime.to_string()])
+        .output()
+        .expect("run natpmpc");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected = format!("protocol {} to local port {private} ", proto.to_uppercase());
+    text.lines()
+        .filter(|_| out.status.success())
+        .find_map(|l| {
+            let (port, rest) = l.strip_prefix("Mapped public port ")?.split_once(' ')?;
+            rest.starts_with(&expected)
+                .then(|| port.parse().ok())
+                .flatten()
+        })
+        .ok_or(text)
+}
+
+/// The daemon behind miniupnpd, an RFC 6886 gateway it shares no code with,
+/// in `port_forward_mapping = "listen_port"`, with a torrent loaded and an
+/// outside peer connected: reachable from outside on the mapped port over
+/// TCP and uTP, and announcing it. A standard gateway never moves the port
+/// itself, so it changes as an operator changes it, by the `listen_port` and
+/// a restart: the stop unmaps the first port, and the torrent the restart
+/// loads back is reachable on the second and announces it.
+///
+/// miniupnpd also refuses Proton's request, as `natpmpc` sends it, so that
+/// the [`Gateway`] answers it shows nothing about a standard gateway.
+#[test]
+#[ignore = "needs ip, wg, nft, unshare, nsenter and netns-tools, and user namespaces; run by mise run test-netns"]
+fn vpn_netns_e2e_miniupnpd_forwards_the_listen_port_behind_a_real_nat() {
+    if !in_own_namespace("vpn_netns_e2e_miniupnpd_forwards_the_listen_port_behind_a_real_nat") {
+        return;
+    }
+    const PORT_A: u16 = 41001;
+    const PORT_B: u16 = 41002;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let peer = topology(p);
+    let outside = internet(&peer);
+    let announced = outside_tracker(&outside);
+    let base = peer.leaks();
+    let _miniupnpd = miniupnpd(&peer, p);
+    let proton = natpmpc(&peer, PEER_TUNNEL, (1, 0), "tcp", 60);
+    assert!(
+        matches!(&proton, Err(said) if said.contains("Public IP address : ")),
+        "miniupnpd answers, and refuses Proton's form: {proton:?}"
+    );
+
+    let extra = |port: u16| {
+        format!(
+            "port_forward = \"natpmp\"\nport_forward_gateway = \"{PEER_TUNNEL}\"\n\
+             port_forward_mapping = \"listen_port\"\nlisten_port = {port}"
+        )
+    };
+    // How many rules of miniupnpd's send a public port to `port`.
+    let rules = |port: u16| {
+        peer.sh("nft list chain inet nat prerouting_miniupnpd")
+            .matches(&format!("dnat ip to {TUNNEL}:{port}"))
+            .count()
+    };
+
+    let mut daemon = Daemon::start(p, &extra(PORT_A));
+    add_magnet_outside();
+    let mut held = held_peer(&outside, PORT_A);
+    assert_reachable_on(&outside, &announced, 0, PORT_A);
+    assert_eq!(announced.lock().unwrap()[0], PORT_A, "the first announce");
+    assert_eq!(rules(PORT_A), 2, "one rule for TCP and one for UDP");
+    assert!(still_connected(&mut held), "before the port change");
+    daemon.stop();
+    assert_eq!(rules(PORT_A), 0, "the stop unmapped both");
+
+    let since = announced.lock().unwrap().len();
+    daemon = Daemon::start(p, &extra(PORT_B));
+    let mut held = held_peer(&outside, PORT_B);
+    assert_reachable_on(&outside, &announced, since, PORT_B);
+    assert_eq!(rules(PORT_B), 2, "one rule for TCP and one for UDP");
+    assert_unreachable_on(&outside, PORT_A);
+    assert!(still_connected(&mut held), "after the port change");
+
+    peer.assert_no_leak(base, "across the mappings and the restart");
+    daemon.stop();
+    assert_eq!(rules(PORT_B), 0, "the stop unmapped both");
+    peer.assert_no_leak(base, "across the clean stop");
+}
+
+/// natpmpc, the client whose command line Proton documents, as the
+/// independent reading of NAT-PMP the fakes are held to:
+///
+/// 1. both fakes, [`Gateway`] and probe.py's, grant its Proton request over
+///    TCP and UDP, refuse the ports swapped, and take its delete-all;
+/// 2. the mapping requests and deletes it puts on the wire are, byte for
+///    byte, the ones the daemon puts there.
+#[test]
+#[ignore = "needs ip, wg, nft, unshare, nsenter, python3 and netns-tools, and user namespaces; run by mise run test-netns"]
+fn vpn_netns_e2e_natpmpc_agrees_with_the_fake_gateways_and_the_daemon() {
+    if !in_own_namespace("vpn_netns_e2e_natpmpc_agrees_with_the_fake_gateways_and_the_daemon") {
+        return;
+    }
+    const PORT: u16 = 40001;
+    // The drill's fake beside this file's, on a tunnel address of its own.
+    const PROBE: &str = "10.200.0.3";
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let peer = topology(p);
+    let gw = Gateway::start(&peer, PORT);
+    peer.sh(&format!("ip addr add {PROBE}/24 dev wg-peer"));
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/drill/probe.py")
+        .display()
+        .to_string();
+    let exchanges = p.join("exchanges.log").display().to_string();
+    let port = PORT.to_string();
+    let probe = GatewayProcess::start(
+        &peer,
+        &[
+            "python3",
+            "-I",
+            &script,
+            "natpmp-gateway",
+            PROBE,
+            &exchanges,
+            &port,
+            "1",
+        ],
+        &p.join("probe.log"),
+        PROBE,
+    );
+
+    let gateways = [PEER_TUNNEL, PROBE];
+    for gateway in gateways {
+        // TCP first, as the daemon asks: probe.py's UDP answer repeats it.
+        for proto in ["tcp", "udp"] {
+            let got = natpmpc(&peer, gateway, (1, 0), proto, 60);
+            assert_eq!(got, Ok(PORT), "{gateway}: {proto}");
+        }
+    }
+    let mut asked = std::mem::take(&mut *gw.requests.lock().unwrap());
+    asked.dedup();
+    for gateway in gateways {
+        for proto in ["tcp", "udp"] {
+            let got = natpmpc(&peer, gateway, (0, 1), proto, 60);
+            assert!(
+                matches!(&got, Err(said) if said.contains("Public IP address : ")),
+                "{gateway} answers, and refuses {proto} with the ports swapped: {got:?}"
+            );
+        }
+    }
+    gw.requests.lock().unwrap().clear();
+    for gateway in gateways {
+        for proto in ["udp", "tcp"] {
+            let got = natpmpc(&peer, gateway, (0, 0), proto, 0);
+            assert_eq!(got, Ok(0), "{gateway}: delete {proto}");
+        }
+    }
+    let mut deleted = std::mem::take(&mut *gw.requests.lock().unwrap());
+    deleted.dedup();
+    drop(probe);
+
+    let mut daemon = Daemon::start(
+        p,
+        &format!("port_forward = \"natpmp\"\nport_forward_gateway = \"{PEER_TUNNEL}\""),
+    );
+    daemon.stop();
+    // A retransmission repeats a request; it is not another one.
+    let mut sent = gw.requests.lock().unwrap().clone();
+    sent.dedup();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(sent[..2], asked, "the daemon's mapping, then natpmpc's");
+    assert_eq!(deleted.len(), 2, "{deleted:?}");
+    assert_eq!(
+        sent[sent.len() - 2..],
+        deleted,
+        "the daemon's release, then natpmpc's"
+    );
 }

@@ -187,7 +187,8 @@ def natpmp_gateway(addr, log, first_port="40000", hold_attempts="4"):
     answer that grants it goes out: a client with some of its lease left keeps
     time for a retry and sends fewer attempts, so only one with none left sends
     them all. It is Proton's gateway: a mapping request other than external 1,
-    internal 0 is refused at once (result 2).
+    internal 0 is refused at once (result 2). The public address request,
+    which natpmpc sends before any mapping, is answered at once.
 
     `log` gets one line per renewal, in seconds since the epoch:
     `exchange <begin> <end> <port>`, from the first sight of its TCP request
@@ -205,6 +206,12 @@ def natpmp_gateway(addr, log, first_port="40000", hold_attempts="4"):
         out.write("ready\n")
         while True:
             msg, peer = s.recvfrom(64)
+            if msg == b"\0\0":
+                # natpmpc refuses a reserved address, so a public one.
+                epoch = int(time.time() - epoch_base) + 1
+                public = socket.inet_aton("11.22.33.1")
+                s.sendto(struct.pack("!BBHI", 0, 128, 0, epoch) + public, peer)
+                continue
             if len(msg) < 12 or msg[0] != 0 or msg[1] not in (1, 2):
                 continue
             op = msg[1]
