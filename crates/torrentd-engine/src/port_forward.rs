@@ -88,6 +88,11 @@ pub struct PortMapRequest {
     pub suggested_port: u16,
     /// Requested lease lifetime, in seconds.
     pub lifetime_secs: u32,
+    /// How long the whole exchange, TCP and UDP together, may take; `None`
+    /// leaves it to the client's own retransmission schedule. A renewal sets
+    /// it from what is left of the lease, so that an attempt that fails ends
+    /// while there is still time for another.
+    pub answer_within: Option<Duration>,
 }
 
 impl PortMapRequest {
@@ -113,6 +118,7 @@ impl PortMapRequest {
             internal_port: Self::PROTON_INTERNAL_PORT,
             suggested_port: Self::PROTON_EXTERNAL_PORT,
             lifetime_secs,
+            answer_within: None,
         }
     }
 
@@ -131,6 +137,7 @@ impl PortMapRequest {
             internal_port: listen_port,
             suggested_port: listen_port,
             lifetime_secs,
+            answer_within: None,
         }
     }
 }
@@ -190,6 +197,10 @@ pub struct MapResult {
     /// the session is reachable over TCP only: the UDP request failed, or
     /// the gateway put it on another port.
     pub udp_mapped: bool,
+    /// Whether `udp_mapped` is false because the UDP request went unanswered,
+    /// rather than refused or put on another port: the UDP mapping an earlier
+    /// exchange made may then still stand, until its own lease ends.
+    pub udp_unanswered: bool,
     /// The lease the gateway granted, in seconds — the shorter of the TCP and
     /// (when mapped) UDP leases. RFC 6886 §3.3 lets a gateway grant a lifetime
     /// other than the one requested, so the next renewal is scheduled from
@@ -203,18 +214,19 @@ pub struct MapResult {
 /// before it lapses.
 ///
 /// Never sooner than [`MIN_RENEW_AFTER`], so a gateway granting a lease of a
-/// second or two cannot turn the renewal loop into a busy loop. Never later
+/// second cannot turn the renewal loop into a busy loop; a lease that short
+/// is not held between renewals. Never later
 /// than half the *requested* lease either: the renewal is also how a gateway
 /// reboot (its epoch reset) or a mapping it dropped is noticed, and a
 /// gateway granting an hour would otherwise leave either unseen for half
 /// of one.
 pub fn renew_after(granted_secs: u32, requested_secs: u32) -> Duration {
     let lease = granted_secs.min(requested_secs);
-    Duration::from_secs(u64::from(lease / 2)).max(MIN_RENEW_AFTER)
+    (Duration::from_secs(u64::from(lease)) / 2).max(MIN_RENEW_AFTER)
 }
 
 /// The floor [`renew_after`] applies.
-pub const MIN_RENEW_AFTER: Duration = Duration::from_secs(2);
+pub const MIN_RENEW_AFTER: Duration = Duration::from_secs(1);
 
 /// Negotiates a forwarded listening port against a VPN gateway.
 pub trait PortForwarder: Send + Sync + std::fmt::Debug {
@@ -255,6 +267,7 @@ pub enum RenewOutcome {
         epoch: GatewayEpoch,
         rebooted: bool,
         udp_mapped: bool,
+        udp_unanswered: bool,
         lifetime_secs: u32,
     },
     /// Renewed with a new port and the live session was rebound. Its torrents
@@ -282,6 +295,7 @@ pub enum RenewOutcome {
         new: u16,
         epoch: GatewayEpoch,
         rebooted: bool,
+        lifetime_secs: u32,
         reason: RebindFailure,
     },
     /// Renewed onto a port that another profile already listens on. When
@@ -300,6 +314,7 @@ pub enum RenewOutcome {
         new: u16,
         epoch: GatewayEpoch,
         rebooted: bool,
+        lifetime_secs: u32,
     },
     /// The renewal request itself failed; the previous mapping is kept.
     RenewFailed(PortForwardError),
@@ -322,6 +337,18 @@ impl RenewOutcome {
             | RenewOutcome::PortTaken {
                 epoch, rebooted, ..
             } => Some((epoch, rebooted)),
+            RenewOutcome::RenewFailed(_) => None,
+        }
+    }
+
+    /// The lease the gateway granted, whatever became of the port; `None`
+    /// when it granted none.
+    pub fn lifetime_secs(&self) -> Option<u32> {
+        match *self {
+            RenewOutcome::Unchanged { lifetime_secs, .. }
+            | RenewOutcome::Rebound { lifetime_secs, .. }
+            | RenewOutcome::RebindFailed { lifetime_secs, .. }
+            | RenewOutcome::PortTaken { lifetime_secs, .. } => Some(lifetime_secs),
             RenewOutcome::RenewFailed(_) => None,
         }
     }
@@ -682,6 +709,7 @@ pub fn renew_and_rebind(
             port,
             epoch,
             udp_mapped,
+            udp_unanswered,
             lifetime_secs,
         }) => {
             let detected = Instant::now();
@@ -695,6 +723,7 @@ pub fn renew_and_rebind(
                     new: port,
                     epoch,
                     rebooted,
+                    lifetime_secs,
                 };
             }
             if port == previous_port {
@@ -703,6 +732,7 @@ pub fn renew_and_rebind(
                     epoch,
                     rebooted,
                     udp_mapped,
+                    udp_unanswered,
                     lifetime_secs,
                 };
             }
@@ -711,6 +741,7 @@ pub fn renew_and_rebind(
                 new: port,
                 epoch,
                 rebooted,
+                lifetime_secs,
                 reason,
             };
             if (target.fenced)() {
@@ -827,6 +858,7 @@ impl MockForwarder {
             port,
             epoch: GatewayEpoch::now(epoch),
             udp_mapped: true,
+            udp_unanswered: false,
             lifetime_secs: Self::LIFETIME_SECS,
         }));
     }
@@ -837,6 +869,7 @@ impl MockForwarder {
             port,
             epoch: GatewayEpoch::now(0),
             udp_mapped: true,
+            udp_unanswered: false,
             lifetime_secs,
         }));
     }
@@ -847,6 +880,19 @@ impl MockForwarder {
             port,
             epoch: GatewayEpoch::now(0),
             udp_mapped: false,
+            udp_unanswered: false,
+            lifetime_secs: Self::LIFETIME_SECS,
+        }));
+    }
+
+    /// Script a mapping whose TCP half succeeded and whose UDP half the
+    /// gateway did not answer.
+    pub fn push_ok_udp_unanswered(&self, port: u16) {
+        self.push_result(Ok(MapResult {
+            port,
+            epoch: GatewayEpoch::now(0),
+            udp_mapped: false,
+            udp_unanswered: true,
             lifetime_secs: Self::LIFETIME_SECS,
         }));
     }

@@ -557,6 +557,7 @@ fn renew_onto_40001(
             internal_port: PortMapRequest::PROTON_INTERNAL_PORT,
             suggested_port: PortMapRequest::PROTON_EXTERNAL_PORT,
             lifetime_secs: 60,
+            answer_within: None,
         },
         6881,
         None,

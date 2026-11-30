@@ -3,8 +3,8 @@
 //! ProtonVPN-style forwarded ports carry a ~60s lease that must be renewed
 //! continuously and can change across renewals. Each natpmp profile gets its
 //! own renewal task, which re-requests the mapping half the *granted* lease
-//! after the last success ([`renew_after`]), or [`RETRY_INTERVAL`] after a
-//! failure. When the port changed it rebinds the live libtorrent session
+//! after the last success ([`renew_after`]), or a while after a failure that
+//! shrinks with what is left of the lease ([`retry_after`]). When the port changed it rebinds the live libtorrent session
 //! (`apply_settings` → `reopen_listen_sockets`), waits for the alert loop to
 //! relay the session's `listen_succeeded` for the new endpoint, and only then
 //! records the port and reannounces every torrent in the profile — paced,
@@ -48,6 +48,7 @@ use torrentd_engine::renew_and_rebind;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::PortForwardMode;
 use torrentd_engine::PortForwarder;
+use torrentd_engine::PortMapRequest;
 use torrentd_engine::ProfileId;
 use torrentd_engine::RenewOutcome;
 use torrentd_engine::ShutdownReason;
@@ -60,6 +61,7 @@ use crate::metrics_sink::PromSink;
 use crate::pacing::reannounce_batch;
 use crate::pacing::Pacer;
 use crate::pacing::REANNOUNCE_PACE;
+use crate::profile_registry::ForwardedLease;
 use crate::profile_registry::ProfileEntry;
 use crate::profile_registry::ProfileRegistry;
 use crate::profile_registry::ProfileStatus;
@@ -69,22 +71,96 @@ use crate::vpn::NatpmpForwarder;
 /// initial mapping so both paths agree.
 pub const LEASE_SECS: u32 = 60;
 
-/// How long after a successful renewal the next one is due, when the gateway
-/// grants the [`LEASE_SECS`] asked for: [`renew_after`] of it.
-///
-/// Half the lease, so a renewal that fails still leaves room for retries
-/// before it lapses: the renewal at 30s times out by ~38s (the renewal
-/// client's ~7.75s retransmit budget), the retry [`RETRY_INTERVAL`] later
-/// finishes by ~51s, and only a second consecutive failure loses the
-/// mapping. At the 45s this used to be, a single failure did. A gateway that
-/// grants a shorter lease gets half of *that*; a longer one does not slow
-/// renewal past this.
+/// How long after a successful renewal was asked for the next one is due, when
+/// the gateway grants the [`LEASE_SECS`] asked for: [`renew_after`] of it, half
+/// the lease, so that a renewal that fails still leaves room for retries before
+/// it lapses. A gateway that grants a shorter lease gets half of *that*; a
+/// longer one does not slow renewal past this.
 #[cfg(test)]
 const RENEW_INTERVAL: Duration = Duration::from_secs(LEASE_SECS as u64 / 2);
 
-/// How long after a failed renewal — or a rebind that did not take — the
-/// next attempt is due.
+/// The longest a retry waits: of a failed renewal, or of a rebind that did not
+/// take. Also what it waits with no lease left to lose, and with none known.
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The shortest a retry waits.
+const MIN_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The longest a renewal's exchange may take: the renewal client's whole
+/// schedule, for TCP and then UDP.
+const MAX_EXCHANGE: Duration = Duration::from_millis(7_500);
+
+/// The shortest: RFC 6886 §3.1's first 250ms wait, for each protocol. A tunnel
+/// round trip has to fit in it.
+const MIN_EXCHANGE: Duration = Duration::from_millis(500);
+
+/// How long the exchange of a renewal may take with `left` of the lease to go: a
+/// quarter of it, so that an attempt that fails leaves time for another. With
+/// nothing left there is nothing to save time for.
+///
+/// Together with [`retry_after`] each failed attempt costs some 34% of what was
+/// left, so the attempts close up as the lease runs out rather than overrun it.
+fn exchange_budget(left: Duration) -> Duration {
+    if left.is_zero() {
+        return MAX_EXCHANGE;
+    }
+    (left / 4).clamp(MIN_EXCHANGE, MAX_EXCHANGE)
+}
+
+/// How long after a failed attempt the next is due, with `left` of the lease to
+/// go: an eighth of it.
+fn retry_after(left: Duration) -> Duration {
+    if left.is_zero() {
+        return RETRY_INTERVAL;
+    }
+    (left / 8).clamp(MIN_RETRY_INTERVAL, RETRY_INTERVAL)
+}
+
+/// How much of `e`'s lease is left at `now`; zero when it lapsed or is not
+/// known.
+fn lease_left(e: &ProfileEntry, now: tokio::time::Instant) -> Duration {
+    e.health()
+        .forwarded_lease
+        .map_or(Duration::ZERO, |l| l.until.saturating_duration_since(now))
+}
+
+/// Record in `e`'s health the lease `outcome` was granted, in answer to a request
+/// sent at `asked` or after. A failed renewal leaves the one it had.
+///
+/// Returns whether the mapping is still owed a retry: the gateway renewed TCP
+/// and did not answer for UDP, and the UDP mapping an earlier renewal made is
+/// about to lapse. That earlier lease then stays the one to beat.
+fn record_lease(e: &ProfileEntry, outcome: &RenewOutcome, asked: tokio::time::Instant) -> bool {
+    let Some(granted) = outcome.lifetime_secs() else {
+        return false;
+    };
+    let until = asked + Duration::from_secs(granted.into());
+    let (udp, unanswered) = match *outcome {
+        RenewOutcome::Unchanged {
+            udp_mapped,
+            udp_unanswered,
+            ..
+        } => (udp_mapped, udp_unanswered),
+        RenewOutcome::Rebound { udp_mapped, .. } => (udp_mapped, false),
+        // Nothing listens on the port it granted.
+        _ => (false, false),
+    };
+    let mut owed = false;
+    e.update_health(|h| {
+        let lapsing = h
+            .forwarded_lease
+            .filter(|l| unanswered && l.udp && l.until > tokio::time::Instant::now());
+        owed = lapsing.is_some();
+        h.forwarded_lease =
+            Some(
+                lapsing.map_or(ForwardedLease { until, udp }, |l| ForwardedLease {
+                    until: l.until.min(until),
+                    udp: true,
+                }),
+            );
+    });
+    owed
+}
 
 /// Every metric this monitor emits per profile. Pre-registered at zero so
 /// `rate()` and absence-based alerts resolve on a healthy daemon.
@@ -144,7 +220,7 @@ pub(crate) fn ports_held_by_others<'a>(
 /// Whether a port is one every profile but `id` holds, read from `profiles`
 /// each time it is asked rather than copied up front.
 ///
-/// A renewal's NAT-PMP exchange can take the best part of eight seconds.
+/// A renewal's NAT-PMP exchange can take up to [`MAX_EXCHANGE`].
 /// A copy made before it missed a rebind another profile's renewal made in
 /// that window, and both profiles then bound the port the two gateways had
 /// handed out. Read when the gateway has answered, the window is the other
@@ -351,7 +427,7 @@ fn note_renewal_ended(
 }
 
 /// One profile's renewal loop: renew now, then again half the granted lease
-/// after each success or [`RETRY_INTERVAL`] after each failure, until `stop`
+/// after each success or [`retry_after`] each failure, until `stop`
 /// fires. A port change's paced reannounce runs beside the loop, so it never
 /// delays a renewal; a later port change replaces it, and `stop` ends it.
 /// `pace` is the reannounce's pause between batches, [`REANNOUNCE_PACE`]
@@ -435,9 +511,10 @@ struct Next {
 }
 
 impl Next {
-    fn retry() -> Self {
+    /// The next attempt after one that failed with `left` of the lease to go.
+    fn retry(left: Duration) -> Self {
         Self {
-            delay: RETRY_INTERVAL,
+            delay: retry_after(left),
             rebound_at: None,
         }
     }
@@ -548,15 +625,15 @@ async fn renew_once(
     // Tunnel loss is vpn_monitor's job; don't renew a dead tunnel. Checked
     // again soon, so a tunnel that comes back is renewed promptly.
     if health.status == ProfileStatus::VpnDown {
-        return Next::retry();
+        return Next::retry(Duration::ZERO);
     }
     let (Some(tunnel_ip), Some(previous_port)) = (health.tunnel_ip, health.forwarded_port) else {
-        return Next::retry();
+        return Next::retry(Duration::ZERO);
     };
     // A profile with a tunnel address is a vpn profile, so this is there;
     // the rebind binds the new port on it.
     let Some(iface) = e.config.vpn_interface().map(str::to_owned) else {
-        return Next::retry();
+        return Next::retry(Duration::ZERO);
     };
     let previous_epoch = health.forwarded_epoch;
 
@@ -577,10 +654,14 @@ async fn renew_once(
     };
 
     // The startup negotiation's request again: that is what renews it.
-    let req = e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS);
+    let asked = tokio::time::Instant::now();
+    let req = PortMapRequest {
+        answer_within: Some(exchange_budget(lease_left(e, asked))),
+        ..e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS)
+    };
 
     // The NAT-PMP exchange retransmits on an exponential schedule and can
-    // take the best part of eight seconds against an unresponsive gateway.
+    // take seven and a half seconds against an unresponsive gateway.
     // Held on a runtime worker, one wedged gateway stalls a thread for that
     // long on every attempt. The wait for a rebind's listen outcome blocks
     // too, for up to LISTEN_CONFIRM_TIMEOUT more.
@@ -611,18 +692,25 @@ async fn renew_once(
     };
     match outcome {
         Ok(o) => {
-            let lease = granted_lease(&o);
             let rebound_at = match &o {
                 RenewOutcome::Rebound { detected, .. } => Some(*detected),
                 _ => None,
             };
-            if record_outcome(e, metrics, o) {
+            let granted = o.lifetime_secs().unwrap_or(LEASE_SECS);
+            let owed = record_lease(e, &o, asked);
+            if record_outcome(e, metrics, o) && !owed {
+                // Half the lease from when it was asked for, not from when the
+                // rebind it led to was confirmed.
+                let due = renew_after(granted, LEASE_SECS).saturating_sub(asked.elapsed());
                 Next {
-                    delay: renew_after(lease.unwrap_or(LEASE_SECS), LEASE_SECS),
+                    delay: due.max(MIN_RETRY_INTERVAL),
                     rebound_at,
                 }
             } else {
-                Next::retry()
+                Next {
+                    rebound_at,
+                    ..Next::retry(lease_left(e, tokio::time::Instant::now()))
+                }
             }
         }
         Err(err) => {
@@ -632,17 +720,8 @@ async fn renew_once(
                 error.cause = %err,
                 "port-forward renewal task failed; keeping the current mapping",
             );
-            Next::retry()
+            Next::retry(lease_left(e, tokio::time::Instant::now()))
         }
-    }
-}
-
-/// The lease a successful renewal was granted.
-fn granted_lease(o: &RenewOutcome) -> Option<u32> {
-    match o {
-        RenewOutcome::Unchanged { lifetime_secs, .. }
-        | RenewOutcome::Rebound { lifetime_secs, .. } => Some(*lifetime_secs),
-        _ => None,
     }
 }
 
@@ -679,10 +758,15 @@ pub(crate) fn refresh_during_boot(
     let Some(iface) = e.config.vpn_interface() else {
         return true;
     };
+    let asked = tokio::time::Instant::now();
+    let req = PortMapRequest {
+        answer_within: Some(exchange_budget(lease_left(e, asked))),
+        ..e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS)
+    };
     let outcome = renew_and_rebind(
         forwarder,
         &*e.engine,
-        &e.config.port_map_request(gateway, tunnel_ip, LEASE_SECS),
+        &req,
         previous_port,
         health.forwarded_epoch,
         RebindTarget {
@@ -696,6 +780,8 @@ pub(crate) fn refresh_during_boot(
         },
         |p| taken.contains(&p),
     );
+    // Whatever is owed here is the monitor's to retry; it renews first thing.
+    let _ = record_lease(e, &outcome, asked); // ignore-result: the monitor retries
     record_outcome(e, metrics, outcome)
 }
 
@@ -926,7 +1012,6 @@ mod tests {
     use torrentd_engine::MockEngine;
     use torrentd_engine::MockForwarder;
     use torrentd_engine::PortForwardError;
-    use torrentd_engine::PortMapRequest;
     use torrentd_engine::ProfileNetwork;
     use torrentd_engine::RecordingSink;
     use torrentd_engine::TorrentEngine;
@@ -1060,7 +1145,7 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_renewal_is_retried_in_seconds_and_a_success_waits_the_interval() {
         let (entry, _) = natpmp_entry("acct_a", 6881);
         let sink = RecordingSink::new();
@@ -1078,17 +1163,12 @@ mod tests {
         let next = renew_once(&entry, &sink, &forwarder(&fwd), &listen, free, unfenced).await;
         assert_eq!(next.delay, RENEW_INTERVAL);
         assert!(entry.health().port_forward_ok);
-
-        // The lease arithmetic the two constants exist for: a renewal, its
-        // full retransmit budget, a retry and its budget all fit in a lease.
-        let budget = Duration::from_millis(7_750);
-        assert!(RENEW_INTERVAL + budget + RETRY_INTERVAL + budget < Duration::from_secs(60));
     }
 
     /// The next renewal is due at half the lease the gateway *granted*. At
     /// a9eb5a1 it was a fixed 30 seconds, and a gateway granting 40 had its
     /// lease lapse between renewals.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_next_renewal_is_scheduled_from_the_granted_lease() {
         let (entry, _) = natpmp_entry("acct_a", 6881);
         let fwd = MockForwarder::new();
@@ -1117,6 +1197,121 @@ mod tests {
         )
         .await;
         assert_eq!(next.delay, RENEW_INTERVAL);
+    }
+
+    /// The attempts that run their whole exchange inside a lease of `secs`
+    /// against a gateway that answers none of them, from the renewal on.
+    fn attempts_before_the_lease_ends(secs: u32) -> usize {
+        let lease = Duration::from_secs(secs.into());
+        let mut at = renew_after(secs, LEASE_SECS);
+        let mut attempts = 0;
+        loop {
+            at += exchange_budget(lease.saturating_sub(at));
+            if at > lease {
+                return attempts;
+            }
+            attempts += 1;
+            at += retry_after(lease.saturating_sub(at));
+        }
+    }
+
+    /// The margin docs/operations.md states: the renewals in a row a lease
+    /// outlives is one fewer than these attempts. With a fixed 5s retry and an
+    /// exchange that could take 15.5s, a 60s lease outlived one and a 4s lease
+    /// none.
+    #[test]
+    fn the_documented_margin_is_the_one_the_timing_gives() {
+        let margins = [60, 40, 20, 10, 4, 2].map(attempts_before_the_lease_ends);
+        assert_eq!(margins, [9, 8, 6, 5, 3, 1]);
+    }
+
+    /// What is left of the lease sets both how long an exchange may take and
+    /// how soon the next one follows a failure. A lease that lapsed, or was
+    /// never known, leaves nothing to hurry for.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_renewal_is_timed_from_the_remaining_lease() {
+        for (left, budget, delay) in [
+            (30_000, 7_500, 3_750),
+            (8_000, 2_000, 1_000),
+            (2_000, 500, 250),
+            (100, 500, 250),
+            (3_600_000, 7_500, 5_000),
+            (0, 7_500, 5_000),
+        ] {
+            let [left, budget, delay] = [left, budget, delay].map(Duration::from_millis);
+            let (entry, _) = natpmp_entry("acct_a", 6881);
+            entry.update_health(|h| {
+                h.forwarded_lease = Some(ForwardedLease {
+                    until: tokio::time::Instant::now() + left,
+                    udp: true,
+                });
+            });
+            let fwd = MockForwarder::new();
+            fwd.push_err(PortForwardError::Gateway(3));
+            let sink = RecordingSink::new();
+            let next =
+                renew_once(&entry, &sink, &forwarder(&fwd), &attached(), free, unfenced).await;
+            assert_eq!(fwd.calls()[0].answer_within, Some(budget), "{left:?} left");
+            assert_eq!(next.delay, delay, "{left:?} left");
+        }
+    }
+
+    /// The boot refresh is bounded by the lease too: its client is the startup
+    /// one, whose own schedule could spend 31.5s of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_boot_refresh_is_bounded_by_the_remaining_lease() {
+        let (entry, _) = natpmp_entry("acct_a", 6881);
+        let fwd = MockForwarder::with_ports([6881]);
+        let (sink, free) = (RecordingSink::new(), BTreeSet::new());
+        assert!(refresh_during_boot(&entry, &fwd, &sink, &free));
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert!(refresh_during_boot(&entry, &fwd, &sink, &free));
+        assert_eq!(
+            fwd.calls()[1].answer_within,
+            Some(Duration::from_secs(5)),
+            "a quarter of the 20s left of the lease the first refresh was granted",
+        );
+    }
+
+    /// A failed rebind was granted a lease all the same, and its retry is timed
+    /// from that one.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_rebind_is_retried_within_the_lease_it_was_granted() {
+        let (entry, engine) = natpmp_entry("acct_a", 6881);
+        engine.inject_error("apply_settings", torrentd_engine::EngineError::Shutdown);
+        let fwd = MockForwarder::new();
+        fwd.push_ok_lifetime(40001, 8);
+        let sink = RecordingSink::new();
+        let next = renew_once(&entry, &sink, &forwarder(&fwd), &attached(), free, unfenced).await;
+        assert_eq!(failure_stages(&sink), ["rebind"]);
+        assert_eq!(next.delay, Duration::from_secs(1), "an eighth of 8s");
+    }
+
+    /// A renewal whose UDP half goes unanswered leaves the UDP mapping to lapse
+    /// when the lease before it does, so it is retried within that one. Once it
+    /// has lapsed there is nothing to retry for, and the routine interval is
+    /// back. It waited the whole interval, until the UDP lease had ended.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_udp_renewal_is_retried_before_the_udp_lease_ends() {
+        let (entry, _) = natpmp_entry("acct_a", 6881);
+        let sink = RecordingSink::new();
+        let fwd = MockForwarder::new();
+        let (dyn_fwd, listen) = (forwarder(&fwd), attached());
+        fwd.push_ok(6881);
+        fwd.push_ok_udp_unanswered(6881);
+        let renew = async || {
+            renew_once(&entry, &sink, &dyn_fwd, &listen, free, unfenced)
+                .await
+                .delay
+        };
+
+        assert_eq!(renew().await, RENEW_INTERVAL);
+        tokio::time::advance(RENEW_INTERVAL).await;
+        assert_eq!(renew().await, Duration::from_millis(3_750));
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(renew().await, Duration::from_millis(1_250), "10s left");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(renew().await, RENEW_INTERVAL, "the UDP mapping lapsed");
     }
 
     /// The (external, internal) ports one renewal of `entry`, then one boot
@@ -1159,7 +1354,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_port_change_reannounces_the_profile_s_torrents_and_no_one_else_s() {
         let (entry, engine) = natpmp_entry("acct_a", 6881);
         let state = Arc::new(StateMap::new());
@@ -1378,7 +1573,7 @@ mod tests {
 
     /// Profile Safety Rule 8, for the ports a gateway assigns: a renewal that
     /// lands on a port another profile holds is not bound, and says so.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_renewal_onto_another_profile_s_port_is_not_bound() {
         let (entry, engine) = natpmp_entry("acct_a", 6881);
         let sink = RecordingSink::new();
@@ -1423,6 +1618,7 @@ mod tests {
                 port: self.port,
                 epoch: GatewayEpoch::now(1),
                 udp_mapped: true,
+                udp_unanswered: false,
                 lifetime_secs: LEASE_SECS,
             })
         }
@@ -1483,6 +1679,7 @@ mod tests {
                 port: self.port,
                 epoch: GatewayEpoch::now(1),
                 udp_mapped: true,
+                udp_unanswered: false,
                 lifetime_secs: LEASE_SECS,
             })
         }
@@ -1492,7 +1689,7 @@ mod tests {
     /// this replaces it was read only before the exchange, so a fence that
     /// landed in the exchange was followed by a rebind and then a reannounce
     /// for the fenced profile.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_fence_during_the_exchange_is_not_followed_by_a_rebind() {
         let (a, engine) = natpmp_entry("acct_a", 6881);
         let profiles = Arc::new(ProfileRegistry::new(vec![a]));
@@ -1587,7 +1784,7 @@ mod tests {
 
     /// Two profiles already bound to one port — the race above won by both —
     /// are reported on the next renewal, and counted under `port_taken`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_port_two_profiles_are_already_bound_to_is_reported() {
         let (entry, _) = natpmp_entry("acct_a", 40001);
         let sink = RecordingSink::new();
@@ -1622,6 +1819,7 @@ mod tests {
                 new: 40002,
                 epoch: GatewayEpoch::now(7),
                 rebooted: true,
+                lifetime_secs: LEASE_SECS,
             },
         ));
         assert_eq!(entry.health().forwarded_epoch.map(|e| e.secs), Some(7));
@@ -1652,6 +1850,7 @@ mod tests {
                     new: 40002,
                     epoch: GatewayEpoch::now(7),
                     rebooted: true,
+                    lifetime_secs: LEASE_SECS,
                     reason,
                 },
             ));
@@ -1729,6 +1928,7 @@ mod tests {
                 new: 40001,
                 epoch: GatewayEpoch::now(1),
                 rebooted: false,
+                lifetime_secs: LEASE_SECS,
                 reason: RebindFailure::Apply,
             },
         ));
@@ -1746,7 +1946,7 @@ mod tests {
         assert_eq!(gauge(&sink, "profile_port_forward_up"), Some(0.0));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_rebind_the_session_fails_to_listen_on_is_a_rebind_failure_and_not_announced() {
         let (entry, engine) = natpmp_entry("acct_a", 6881);
         let sink = RecordingSink::new();
@@ -1917,6 +2117,65 @@ mod tests {
             Some(port),
             0,
         )
+    }
+
+    /// A 4s lease over real datagrams, every one of its renewal and of that
+    /// renewal's first retry lost: the second retry is answered before the
+    /// lease ends. The exchange alone could take 15.5s and the retry came 5s
+    /// after it, so a single loss let the mapping lapse.
+    #[tokio::test]
+    async fn a_4s_lease_outlives_two_lost_renewals() {
+        let gw = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gw.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let gw_port = gw.local_addr().unwrap().port();
+        // Each exchange has a socket of its own: the first is answered, the
+        // next two are lost, and the fourth is answered.
+        let gateway = std::thread::spawn(move || {
+            let mut exchanges = Vec::new();
+            let mut granted = Vec::new();
+            while granted.len() < 2 {
+                let mut req = [0u8; 12];
+                let (_, peer) = gw.recv_from(&mut req).unwrap();
+                if exchanges.last() != Some(&peer) {
+                    exchanges.push(peer);
+                }
+                if [2, 3].contains(&exchanges.len()) {
+                    continue;
+                }
+                let mut resp = [0u8; 16];
+                resp[1] = req[1] | 0x80;
+                resp[4..8].copy_from_slice(&1000u32.to_be_bytes());
+                resp[10..12].copy_from_slice(&40001u16.to_be_bytes());
+                resp[12..16].copy_from_slice(&4u32.to_be_bytes());
+                gw.send_to(&resp, peer).unwrap();
+                if req[1] == UDP {
+                    granted.push(Instant::now());
+                }
+            }
+            (exchanges.len(), granted[1] - granted[0])
+        });
+
+        let (stop_tx, stop) = watch::channel(false);
+        let monitor = tokio::spawn(renew_profile(
+            Arc::new(ProfileRegistry::new(vec![loopback_entry(None, 40001)])),
+            Arc::new(StateMap::new()),
+            Arc::new(RecordingSink::new()) as Arc<dyn MetricsSink>,
+            Arc::new(NatpmpForwarder::for_gateway_port(gw_port)) as Arc<dyn PortForwarder>,
+            attached(),
+            ProfileId::new("acct_a"),
+            Duration::ZERO,
+            stop,
+        ));
+        let (exchanges, between) = tokio::task::spawn_blocking(move || gateway.join().unwrap())
+            .await
+            .unwrap();
+        stop_tx.send(true).unwrap();
+        monitor.await.unwrap();
+        assert_eq!(exchanges, 4, "the renewal, two lost, and the one answered");
+        assert!(
+            between < Duration::from_secs(4),
+            "renewed {between:?} after the 4s lease was granted",
+        );
     }
 
     /// A standard profile's shutdown deletes name its listen port, for UDP

@@ -82,6 +82,9 @@ pub struct ProfileHealth {
     /// only; `None` when unknown): what the next renewal's is judged against
     /// (`torrentd_engine::port_forward::gateway_rebooted`).
     pub forwarded_epoch: Option<GatewayEpoch>,
+    /// The lease the gateway holds for this profile's mapping (natpmp only;
+    /// `None` when unknown): what a renewal's retry timing is derived from.
+    pub forwarded_lease: Option<ForwardedLease>,
     /// Whether the last port-forward renewal succeeded. Always `true` for
     /// static profiles (nothing to renew).
     pub port_forward_ok: bool,
@@ -104,6 +107,17 @@ impl ProfileHealth {
         self.paused_for_vpn += added;
         added
     }
+}
+
+/// A NAT-PMP lease, as its client may count on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardedLease {
+    /// When the first of its mappings lapses, counted from before the request
+    /// that was granted it was sent, so never later than the gateway's own
+    /// count. On tokio's clock, the renewal loop's.
+    pub until: tokio::time::Instant,
+    /// Whether the UDP mapping is one of them.
+    pub udp: bool,
 }
 
 /// One profile's immutable identity (config + engine) plus its mutable health.
@@ -249,6 +263,7 @@ impl ProfileEntry {
                 fence_reason: None,
                 forwarded_port,
                 forwarded_epoch: (forwarded_epoch != 0).then(|| GatewayEpoch::now(forwarded_epoch)),
+                forwarded_lease: None,
                 port_forward_ok: true,
             }),
             resuming: Mutex::new(None),

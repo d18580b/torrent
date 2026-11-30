@@ -819,6 +819,58 @@ the fence's. Resume them with
 `POST /v1/profiles/acct_b/resume-all`, which also resumes any torrent you
 had paused on purpose.
 
+### The NAT-PMP lease margin
+
+A `port_forward = "natpmp"` profile is reachable for as long as the gateway
+keeps its mapping, and the mapping lapses when its lease ends unless a renewal
+is answered first. The first renewal goes out at half the lease, counted from
+before the last one was sent. A renewal gets a quarter of the lease left for
+its whole exchange, TCP and then UDP (500 ms to 7.5 s), and TCP at most half
+of that. When it fails, the next one follows after an eighth of the lease then
+left (250 ms to 5 s). Each failure is one
+`torrentd_profile_port_forward_failures_total{stage="renew"}`.
+
+| Lease granted | First renewal | Renewals in a row that can fail | Gateway silence it outlasts |
+| --- | --- | --- | --- |
+| 60 s (Proton) | 30 s | 8 | under 30 s |
+| 40 s | 20 s | 7 | under 20 s |
+| 20 s | 10 s | 5 | under 10 s |
+| 10 s | 5 s | 4 | under 5 s |
+| 4 s | 2 s | 2 | under 2 s |
+| 2 s | 1 s | 0 | none |
+
+The last column is the one to plan with: a gateway or tunnel that stays silent
+from a renewal until the lease ends loses the mapping, however many attempts
+fall in between. What narrows the margin further:
+
+- **Latency.** The last attempts before a lease ends, and every attempt on a
+  lease of 4 s or less, wait 250 ms for each answer. A tunnel slower than
+  that has fewer than the table says.
+- **A failed rebind.** When the gateway answers with a new port and the
+  session cannot listen on it, confirming that takes up to 5 s and putting the
+  old port back up to 5 s more. The retry is timed from the new lease, so a
+  lease under about 10 s can lapse meanwhile. Nothing listens on that port
+  yet, so what is lost is the port.
+- **UDP alone unanswered.** TCP is renewed and the UDP mapping runs on to the
+  end of its own, earlier lease. The renewal is retried on that lease's
+  timing, and after it ends `torrentd_profile_port_forward_udp_mapped` stays 0
+  until a routine renewal maps UDP again.
+- **The boot.** Between a profile's bring-up and the monitor's start its
+  lease is renewed only before each later profile's bring-up. One that waits
+  out a tunnel (up to 30 s) and then a gateway that answers on the last attempt
+  (up to 31.5 s) can outlast a 60 s lease.
+
+A lease of 1 s is not held between renewals: they are never less than a
+second apart. Once a lease has lapsed, the attempts are up to 7.5 s long and
+5 s apart until one is answered. A lost mapping never pauses anything: it
+stops new inbound peers, and a later renewal may be given another port.
+
+A gateway that restarts has lost every mapping. The daemon tells by the
+gateway's epoch, as RFC 6886 §3.6 says: one more than two seconds behind what
+7/8 of the time since the last answer allows. The renewal that sees it has
+already asked for the mapping again, and counts one
+`torrentd_profile_vpn_gateway_reboots_total`.
+
 ### Restoring from backup
 
 Restore one backup set, taken as [Backing up](#backing-up) describes. Mixing

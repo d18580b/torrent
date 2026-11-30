@@ -40,16 +40,18 @@ const OP_MAP_TCP: u8 = 2;
 /// Responses set the high bit of the request opcode.
 const RESP_OPCODE_FLAG: u8 = 0x80;
 
-/// Retransmission schedules (ms), one read timeout per attempt. RFC 6886 §3.1
-/// doubles the timeout each retry; the full 9-retry/~128s schedule would exceed
-/// the monitor's 30s renewal interval (`port_forward_monitor::RENEW_INTERVAL`)
-/// and 60s lease, so both profiles are bounded well under that. A lost
-/// *renewal* is soft (retried `port_forward_monitor::RETRY_INTERVAL`, 5s, after
-/// it gives up), so it stays snappy: a 30s renewal that times out by ~38s and
-/// its retry by ~51s both land inside the lease. A lost *startup* negotiate
-/// disables the profile, so it gets the longer budget to ride out a lossy boot.
-const RENEWAL_TIMEOUTS_MS: &[u64] = &[250, 500, 1000, 2000, 4000]; // ~7.75s
-const STARTUP_TIMEOUTS_MS: &[u64] = &[250, 500, 1000, 2000, 4000, 8000]; // ~15.75s
+/// Retransmission schedules (ms), one read timeout per attempt, spent in full
+/// on each of TCP and UDP against a gateway that answers neither. RFC 6886
+/// §3.1 doubles the timeout from 250ms; its full 9-retry/~128s schedule would
+/// outlast the lease.
+///
+/// A renewal is bounded twice over: by this schedule, 3.75s per protocol, and
+/// by [`PortMapRequest::answer_within`], which `port_forward_monitor` sets to
+/// a quarter of what is left of the lease, so that a lost renewal is soft.
+const RENEWAL_TIMEOUTS_MS: &[u64] = &[250, 500, 1000, 2000]; // 3.75s
+/// A lost *startup* negotiate disables the profile, so it gets the longer
+/// budget to ride out a lossy boot: up to 31.5s for the pair.
+const STARTUP_TIMEOUTS_MS: &[u64] = &[250, 500, 1000, 2000, 4000, 8000]; // 15.75s
 /// Teardown is best-effort on the shutdown path; keep it quick.
 const TEARDOWN_TIMEOUTS_MS: &[u64] = &[250, 500];
 
@@ -143,6 +145,7 @@ impl NatpmpForwarder {
         sock: &UdpSocket,
         opcode: u8,
         req: &PortMapRequest,
+        deadline: Option<Instant>,
     ) -> Result<(Mapped, GatewayEpoch), PortForwardError> {
         let msg = encode_request(
             opcode,
@@ -150,7 +153,7 @@ impl NatpmpForwarder {
             req.suggested_port,
             req.lifetime_secs,
         );
-        let answer = exchange(sock, &msg, &self.timeouts, |b| answers(b, opcode))?;
+        let answer = exchange(sock, &msg, &self.timeouts, deadline, |b| answers(b, opcode))?;
         match answer {
             Some(buf) => {
                 let mapped = decode_response(&buf, opcode)?;
@@ -194,7 +197,7 @@ impl NatpmpForwarder {
             .iter()
             .map(|&m| Duration::from_millis(m))
             .collect();
-        match exchange(sock, &msg, &timeouts, |b| answers_delete(b, opcode))? {
+        match exchange(sock, &msg, &timeouts, None, |b| answers_delete(b, opcode))? {
             Some(buf) => decode_delete(&buf, opcode),
             None => Err(PortForwardError::Timeout {
                 gateway: req.gateway,
@@ -214,7 +217,9 @@ struct Mapped {
 }
 
 /// Send `msg` on the retransmission schedule `timeouts` and return the first
-/// datagram that answers it, or `None` when every attempt timed out.
+/// datagram that answers it, or `None` when every attempt timed out. The
+/// schedule is cut short at `deadline`: no attempt is sent after it, and none
+/// waits past it.
 ///
 /// **A datagram that does not answer this request is skipped, not returned.**
 /// The socket is `connect`ed, so only the gateway's address reaches it, but
@@ -230,14 +235,19 @@ fn exchange(
     sock: &UdpSocket,
     msg: &[u8; 12],
     timeouts: &[Duration],
+    deadline: Option<Instant>,
     is_answer: impl Fn(&[u8]) -> bool,
 ) -> Result<Option<[u8; 16]>, PortForwardError> {
     for &t in timeouts {
+        let sent = Instant::now();
+        if deadline.is_some_and(|d| d <= sent) {
+            break;
+        }
+        let until = deadline.map_or(sent + t, |d| d.min(sent + t));
         sock.send(msg)
             .map_err(|e| PortForwardError::Io(e.to_string()))?;
-        let deadline = Instant::now() + t;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
@@ -298,7 +308,8 @@ impl PortForwarder for NatpmpForwarder {
         // second mapping, and RFC 6886 §3.6 has the client renew both at
         // once. Asked again a second time at most: what a gateway that keeps
         // restarting holds is the next renewal's to find.
-        if let Some(mapped) = self.map_pair(req, false)? {
+        let deadline = req.answer_within.map(|within| Instant::now() + within);
+        if let Some(mapped) = self.map_pair(req, deadline, false)? {
             return Ok(mapped);
         }
         warn!(
@@ -306,9 +317,10 @@ impl PortForwarder for NatpmpForwarder {
             gateway = %req.gateway,
             "NAT-PMP gateway restarted between the TCP and the UDP mapping; asking for both again",
         );
-        self.map_pair(req, true)?.ok_or(PortForwardError::Timeout {
-            gateway: req.gateway,
-        })
+        self.map_pair(req, deadline, true)?
+            .ok_or(PortForwardError::Timeout {
+                gateway: req.gateway,
+            })
     }
 }
 
@@ -317,9 +329,13 @@ impl NatpmpForwarder {
     /// earlier pair can answer this one. `None` when the UDP answer's epoch
     /// says the gateway restarted after the TCP one, unless `settle`, which
     /// takes the pair as it is.
+    ///
+    /// TCP may take half of the time left until `deadline`, so that a gateway
+    /// slow to answer it does not leave UDP none.
     fn map_pair(
         &self,
         req: &PortMapRequest,
+        deadline: Option<Instant>,
         settle: bool,
     ) -> Result<Option<MapResult>, PortForwardError> {
         // Bind to the tunnel IP so the request never leaves the tunnel.
@@ -332,7 +348,11 @@ impl NatpmpForwarder {
         // authoritative. Then send the same request for UDP (uTP): libtorrent
         // binds both to one listen port, and Proton's gateway answers the
         // pair with one external port.
-        let (tcp, mut epoch) = self.map_one(&sock, OP_MAP_TCP, req)?;
+        let tcp_deadline = deadline.map(|d| {
+            let now = Instant::now();
+            now + d.saturating_duration_since(now) / 2
+        });
+        let (tcp, mut epoch) = self.map_one(&sock, OP_MAP_TCP, req, tcp_deadline)?;
         let tcp_port = tcp.port;
         // A standard gateway forwards to the internal port, which the session
         // listens on and announces. Nothing is deleted here: the mapping
@@ -346,7 +366,11 @@ impl NatpmpForwarder {
             });
         }
         let mut lifetime_secs = tcp.lifetime_secs;
-        let udp = self.map_one(&sock, OP_MAP_UDP, req);
+        let udp = self.map_one(&sock, OP_MAP_UDP, req, deadline);
+        let udp_unanswered = matches!(
+            udp,
+            Err(PortForwardError::Timeout { .. } | PortForwardError::Io(_))
+        );
         if let Ok((_, seen)) = udp {
             if gateway_rebooted(Some(epoch), seen) && !settle {
                 return Ok(None);
@@ -406,6 +430,7 @@ impl NatpmpForwarder {
             port: tcp_port,
             epoch,
             udp_mapped,
+            udp_unanswered,
             lifetime_secs,
         }))
     }
@@ -1019,6 +1044,65 @@ mod tests {
         let fwd = test_forwarder(gw_port);
         fwd.unmap(&loopback_req()).unwrap();
         server.join().unwrap();
+    }
+
+    /// The exchange ends within what it was given, whatever the schedule has
+    /// left, and TCP, answered by nobody, takes no more than half of it. The
+    /// pair used to take as long as both schedules did, longer than what was
+    /// left of a short lease.
+    #[test]
+    fn a_silent_gateway_is_given_up_on_within_the_budget() {
+        let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let gw_port = gw.local_addr().unwrap().port();
+        let req = PortMapRequest {
+            answer_within: Some(Duration::from_millis(1200)),
+            ..loopback_req()
+        };
+        let fwd = NatpmpForwarder::for_gateway_port(gw_port);
+        let asked = Instant::now();
+        assert!(matches!(
+            fwd.map(&req),
+            Err(PortForwardError::Timeout { .. })
+        ));
+        let took = asked.elapsed();
+        assert!(took >= Duration::from_millis(600), "{took:?}");
+        assert!(took < Duration::from_millis(1200), "{took:?}");
+    }
+
+    /// Inside a budget, a lost datagram is retransmitted for TCP and for UDP
+    /// alike, and a UDP half that stays unanswered is told from a refused one.
+    #[test]
+    fn a_lost_datagram_is_retransmitted_within_the_budget() {
+        for udp_answered in [true, false] {
+            let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            gw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let gw_port = gw.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                for opcode in [OP_MAP_TCP, OP_MAP_UDP] {
+                    for answered in [false, opcode == OP_MAP_TCP || udp_answered] {
+                        let mut buf = [0u8; 12];
+                        let (_n, peer) = gw.recv_from(&mut buf).unwrap();
+                        assert_eq!(buf[1], opcode);
+                        if answered {
+                            gw.send_to(&success_response(opcode, 40001), peer).unwrap();
+                        }
+                    }
+                }
+                // Held open, so a third attempt is lost and not refused.
+                gw
+            });
+            let req = PortMapRequest {
+                answer_within: Some(Duration::from_secs(2)),
+                ..loopback_req()
+            };
+            let m = NatpmpForwarder::for_gateway_port(gw_port)
+                .map(&req)
+                .unwrap();
+            server.join().unwrap();
+            assert_eq!(m.port, 40001);
+            assert_eq!(m.udp_mapped, udp_answered);
+            assert_eq!(m.udp_unanswered, !udp_answered);
+        }
     }
 
     /// `success_response` with the gateway epoch `epoch`.

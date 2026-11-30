@@ -380,10 +380,12 @@ What the daemon does with the port:
   negotiated before each bring-up, and the renewal monitor starts as soon
   as every profile is built. No lease waits on the resume and `.torrent`
   scans.
-- Each profile renews on its own schedule, 30 seconds after a success and
-  5 seconds after a failure, so one slow gateway cannot delay another
-  profile, and only two failures in a row let a lease lapse. A renewal
-  sends the first request again, unchanged. A failed renewal never
+- Each profile renews on its own schedule, so one slow gateway cannot delay
+  another profile: at half the lease, 30 seconds in, and after a failure
+  sooner the less of the lease is left. Eight renewals in a row can fail
+  before a 60-second lease lapses
+  ([the margin](operations.md#the-nat-pmp-lease-margin)). A renewal sends
+  the first request again, unchanged. A failed renewal never
   pauses anything: an expired mapping blocks new inbound peers and nothing
   else.
 - When the gateway answers with a different port, the session is rebound to

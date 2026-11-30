@@ -14,6 +14,7 @@ fn req() -> PortMapRequest {
         internal_port: PortMapRequest::PROTON_INTERNAL_PORT,
         suggested_port: PortMapRequest::PROTON_EXTERNAL_PORT,
         lifetime_secs: 60,
+        answer_within: None,
     }
 }
 
@@ -325,6 +326,8 @@ fn a_port_taken_renewal_carries_the_gateways_epoch() {
 fn a_renewal_is_due_at_half_the_granted_lease() {
     assert_eq!(renew_after(60, 60), Duration::from_secs(30));
     assert_eq!(renew_after(40, 60), Duration::from_secs(20));
+    assert_eq!(renew_after(4, 60), Duration::from_secs(2));
+    assert_eq!(renew_after(3, 60), Duration::from_millis(1500));
     assert_eq!(renew_after(1, 60), MIN_RENEW_AFTER);
 }
 

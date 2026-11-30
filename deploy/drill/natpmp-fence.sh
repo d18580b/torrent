@@ -23,8 +23,8 @@
 #
 # Environment:
 #   ATTEMPTS       fences to try for one that lands inside a renewal (default 4)
-#   HOLD_ATTEMPTS  the client attempt the gateway answers (default 5, the last
-#                  of the renewal client's five; 1 answers at once, so no fence
+#   HOLD_ATTEMPTS  the client attempt the gateway answers (default 4, the last
+#                  of the renewal client's four; 1 answers at once, so no fence
 #                  lands inside a renewal: the drill's own negative control)
 #
 # Exits 0 when a fence landed inside a renewal and nothing was rebound after
@@ -34,7 +34,7 @@ set -euo pipefail
 source "$(dirname "$0")/netns.sh"
 daemon=$(realpath "${1:-target/debug/torrentd}")
 attempts=${ATTEMPTS:-4}
-hold=${HOLD_ATTEMPTS:-5}
+hold=${HOLD_ATTEMPTS:-4}
 drill_enter "$@"
 [[ -x $daemon ]] || fail_setup "no daemon binary at $daemon (cargo build -p torrentd)"
 [[ -d /etc/wireguard ]] || fail_setup "/etc/wireguard does not exist to mount a private tmpfs over"
