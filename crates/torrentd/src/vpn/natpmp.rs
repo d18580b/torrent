@@ -138,6 +138,17 @@ impl NatpmpForwarder {
         }
     }
 
+    /// How much of what is left of an exchange TCP may take.
+    pub(crate) fn tcp_share(left: Duration) -> Duration {
+        left / 2
+    }
+
+    /// The renewal client's retransmission schedule.
+    #[cfg(test)]
+    pub(crate) fn renewal_timeouts() -> Vec<Duration> {
+        Self::new().timeouts
+    }
+
     /// Issue one mapping request (single protocol) with retransmission, and
     /// return the gateway-assigned public port, epoch and granted lifetime.
     fn map_one(
@@ -350,7 +361,7 @@ impl NatpmpForwarder {
         // pair with one external port.
         let tcp_deadline = deadline.map(|d| {
             let now = Instant::now();
-            now + d.saturating_duration_since(now) / 2
+            now + Self::tcp_share(d.saturating_duration_since(now))
         });
         let (tcp, mut epoch) = self.map_one(&sock, OP_MAP_TCP, req, tcp_deadline)?;
         let tcp_port = tcp.port;

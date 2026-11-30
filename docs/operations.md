@@ -832,16 +832,19 @@ left (250 ms to 5 s). Each failure is one
 
 | Lease granted | First renewal | Renewals in a row that can fail | Gateway silence it outlasts |
 | --- | --- | --- | --- |
-| 60 s (Proton) | 30 s | 8 | under 30 s |
-| 40 s | 20 s | 7 | under 20 s |
-| 20 s | 10 s | 5 | under 10 s |
-| 10 s | 5 s | 4 | under 5 s |
-| 4 s | 2 s | 2 | under 2 s |
-| 2 s | 1 s | 0 | none |
+| 60 s (Proton) | 30 s | 8 | 29.4 s |
+| 40 s | 20 s | 7 | 19.4 s |
+| 20 s | 10 s | 5 | 9.4 s |
+| 10 s | 5 s | 4 | 4.4 s |
+| 4 s | 2 s | 2 | 1.5 s |
+| 2 s | 1 s | 0 | 0.5 s |
 
-The last column is the one to plan with: a gateway or tunnel that stays silent
-from a renewal until the lease ends loses the mapping, however many attempts
-fall in between. What narrows the margin further:
+The last column is the one to plan with: from the first renewal to the last TCP
+request sent before the lease ends. A gateway or tunnel silent for all of that
+loses the mapping, however many attempts fall in between. It allows each
+attempt to run up to 50 ms late. The column before it charges every failure
+the whole exchange; against silence an attempt ends with TCP's half, so more of
+them fit. What narrows the margin further:
 
 - **Latency.** The last attempts before a lease ends, and every attempt on a
   lease of 4 s or less, wait 250 ms for each answer. A tunnel slower than

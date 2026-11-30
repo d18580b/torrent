@@ -1223,6 +1223,44 @@ mod tests {
         assert_eq!(margins, [9, 8, 6, 5, 3, 1]);
     }
 
+    /// How long after the first renewal of a lease of `secs` the last TCP
+    /// request inside it goes out, against a gateway that answers none. Each
+    /// attempt takes TCP's share of its exchange and ends `lag` late.
+    fn last_request_within(secs: u32, lag: Duration) -> Duration {
+        let lease = Duration::from_secs(secs.into());
+        let first = renew_after(secs, LEASE_SECS);
+        let (mut at, mut last) = (first, first);
+        while at < lease {
+            let end = at + NatpmpForwarder::tcp_share(exchange_budget(lease - at));
+            for wait in NatpmpForwarder::renewal_timeouts() {
+                if at >= end {
+                    break;
+                }
+                if at < lease {
+                    last = at;
+                }
+                at = end.min(at + wait);
+            }
+            at += lag;
+            at += retry_after(lease.saturating_sub(at));
+        }
+        last - first
+    }
+
+    /// The silence docs/operations.md says a lease outlasts, rounded down to a
+    /// tenth of a second: the least that attempts up to 50ms late each leave.
+    /// It said half the lease, which a 4s lease falls half a second short of.
+    #[test]
+    fn the_documented_silence_is_the_one_the_timing_gives() {
+        let silences = [60, 40, 20, 10, 4, 2].map(|secs| {
+            let least = (0..=50)
+                .map(|ms| last_request_within(secs, Duration::from_millis(ms)))
+                .min();
+            least.map(|silence| silence.as_millis() / 100)
+        });
+        assert_eq!(silences, [294, 194, 94, 44, 15, 5].map(Some));
+    }
+
     /// What is left of the lease sets both how long an exchange may take and
     /// how soon the next one follows a failure. A lease that lapsed, or was
     /// never known, leaves nothing to hurry for.
