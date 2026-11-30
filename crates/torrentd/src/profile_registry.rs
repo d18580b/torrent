@@ -109,15 +109,30 @@ impl ProfileHealth {
     }
 }
 
-/// A NAT-PMP lease, as its client may count on it.
+/// A NAT-PMP lease, as its client may count on it: when each of its mappings
+/// lapses, counted from before the request that was granted it was sent, so
+/// never later than the gateway's own count. On tokio's clock, the renewal
+/// loop's.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForwardedLease {
-    /// When the first of its mappings lapses, counted from before the request
-    /// that was granted it was sent, so never later than the gateway's own
-    /// count. On tokio's clock, the renewal loop's.
-    pub until: tokio::time::Instant,
-    /// Whether the UDP mapping is one of them.
-    pub udp: bool,
+    pub tcp: tokio::time::Instant,
+    /// `None` when UDP is not mapped. Differs from `tcp` when a renewal of the
+    /// pair was answered for TCP alone.
+    pub udp: Option<tokio::time::Instant>,
+}
+
+impl ForwardedLease {
+    /// How long until the first of the mappings that stand at `now` lapses;
+    /// zero when none does.
+    pub fn left(&self, now: tokio::time::Instant) -> std::time::Duration {
+        [Some(self.tcp), self.udp]
+            .into_iter()
+            .flatten()
+            .map(|end| end.saturating_duration_since(now))
+            .filter(|left| !left.is_zero())
+            .min()
+            .unwrap_or_default()
+    }
 }
 
 /// One profile's immutable identity (config + engine) plus its mutable health.

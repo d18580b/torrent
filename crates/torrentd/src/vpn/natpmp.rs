@@ -896,6 +896,7 @@ mod tests {
         server.join().unwrap();
         assert_eq!(m.port, 40001);
         assert!(!m.udp_mapped);
+        assert!(!m.udp_unanswered, "a refusal is an answer");
     }
 
     #[test]
@@ -944,8 +945,11 @@ mod tests {
 
         let fwd = test_forwarder(gw_port);
         let req = loopback_req();
-        assert_eq!(fwd.map(&req).unwrap().port, 40001);
+        let m = fwd.map(&req).unwrap();
         server.join().unwrap();
+        assert_eq!(m.port, 40001);
+        assert!(!m.udp_mapped);
+        assert!(!m.udp_unanswered, "another port is an answer");
         assert!(
             saw_udp_delete.load(Ordering::SeqCst),
             "divergent UDP mapping should have been released",

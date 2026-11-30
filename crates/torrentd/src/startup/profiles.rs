@@ -532,9 +532,10 @@ where
                             info!(profile_id = %p.id, tunnel_ip = %ip, gateway = %gateway, forwarded_port = m.port, gateway_epoch = m.epoch.secs, "NAT-PMP port negotiated");
                             forwarded_port = Some(m.port);
                             forwarded_epoch = m.epoch.secs;
+                            let until = asked + Duration::from_secs(m.lifetime_secs.into());
                             forwarded_lease = Some(ForwardedLease {
-                                until: asked + Duration::from_secs(m.lifetime_secs.into()),
-                                udp: m.udp_mapped,
+                                tcp: until,
+                                udp: m.udp_mapped.then_some(until),
                             });
                             m.port
                         }
@@ -1065,11 +1066,9 @@ mod profile_construction_tests {
         assert_eq!(health.forwarded_port, Some(51413));
         assert_eq!(health.forwarded_epoch.map(|e| e.secs), Some(77));
         let lease = health.forwarded_lease.expect("the negotiated lease");
-        let left = lease
-            .until
-            .saturating_duration_since(tokio::time::Instant::now());
+        let left = lease.left(tokio::time::Instant::now());
         assert!(left > Duration::from_secs(30) && left <= Duration::from_secs(60));
-        assert!(lease.udp);
+        assert_eq!(lease.udp, Some(lease.tcp));
         assert_eq!(health.tunnel_ip, Some(TUNNEL_IP));
     }
 

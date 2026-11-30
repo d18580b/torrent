@@ -116,12 +116,12 @@ fn retry_after(left: Duration) -> Duration {
     (left / 8).clamp(MIN_RETRY_INTERVAL, RETRY_INTERVAL)
 }
 
-/// How much of `e`'s lease is left at `now`; zero when it lapsed or is not
-/// known.
+/// How much of `e`'s lease is left at `now`, to the first of its mappings yet
+/// to lapse ([`ForwardedLease::left`]); zero when all have or none is known.
 fn lease_left(e: &ProfileEntry, now: tokio::time::Instant) -> Duration {
     e.health()
         .forwarded_lease
-        .map_or(Duration::ZERO, |l| l.until.saturating_duration_since(now))
+        .map_or(Duration::ZERO, |l| l.left(now))
 }
 
 /// Record in `e`'s health the lease `outcome` was granted, in answer to a request
@@ -129,7 +129,7 @@ fn lease_left(e: &ProfileEntry, now: tokio::time::Instant) -> Duration {
 ///
 /// Returns whether the mapping is still owed a retry: the gateway renewed TCP
 /// and did not answer for UDP, and the UDP mapping an earlier renewal made is
-/// about to lapse. That earlier lease then stays the one to beat.
+/// about to lapse. UDP keeps the end it had, and TCP has its new one.
 fn record_lease(e: &ProfileEntry, outcome: &RenewOutcome, asked: tokio::time::Instant) -> bool {
     let Some(granted) = outcome.lifetime_secs() else {
         return false;
@@ -149,15 +149,13 @@ fn record_lease(e: &ProfileEntry, outcome: &RenewOutcome, asked: tokio::time::In
     e.update_health(|h| {
         let lapsing = h
             .forwarded_lease
-            .filter(|l| unanswered && l.udp && l.until > tokio::time::Instant::now());
+            .and_then(|l| l.udp)
+            .filter(|&end| unanswered && end > tokio::time::Instant::now());
         owed = lapsing.is_some();
-        h.forwarded_lease =
-            Some(
-                lapsing.map_or(ForwardedLease { until, udp }, |l| ForwardedLease {
-                    until: l.until.min(until),
-                    udp: true,
-                }),
-            );
+        h.forwarded_lease = Some(ForwardedLease {
+            tcp: until,
+            udp: udp.then_some(until).or(lapsing),
+        });
     });
     owed
 }
@@ -1241,9 +1239,10 @@ mod tests {
             let [left, budget, delay] = [left, budget, delay].map(Duration::from_millis);
             let (entry, _) = natpmp_entry("acct_a", 6881);
             entry.update_health(|h| {
+                let until = tokio::time::Instant::now() + left;
                 h.forwarded_lease = Some(ForwardedLease {
-                    until: tokio::time::Instant::now() + left,
-                    udp: true,
+                    tcp: until,
+                    udp: Some(until),
                 });
             });
             let fwd = MockForwarder::new();
@@ -1312,6 +1311,57 @@ mod tests {
         assert_eq!(renew().await, Duration::from_millis(1_250), "10s left");
         tokio::time::advance(Duration::from_secs(10)).await;
         assert_eq!(renew().await, RENEW_INTERVAL, "the UDP mapping lapsed");
+    }
+
+    /// A TCP lease renewed alone outlives the UDP one, and a failure past the
+    /// end of that is timed from what TCP has left. It was timed as if the
+    /// whole lease had lapsed, 5s later, by when a short TCP lease had.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_past_the_udp_lease_is_timed_from_the_tcp_one() {
+        let (entry, _) = natpmp_entry("acct_a", 6881);
+        let sink = RecordingSink::new();
+        let fwd = MockForwarder::new();
+        let (dyn_fwd, listen) = (forwarder(&fwd), attached());
+        fwd.push_ok(6881);
+        fwd.push_ok_udp_unanswered(6881);
+        fwd.push_err(PortForwardError::Gateway(3));
+        let renew = async || {
+            renew_once(&entry, &sink, &dyn_fwd, &listen, free, unfenced)
+                .await
+                .delay
+        };
+
+        assert_eq!(renew().await, RENEW_INTERVAL);
+        tokio::time::advance(RENEW_INTERVAL).await;
+        assert_eq!(renew().await, Duration::from_millis(3_750));
+        tokio::time::advance(Duration::from_secs(22)).await;
+        assert_eq!(renew().await, Duration::from_secs(1), "UDP has 8s left");
+        tokio::time::advance(Duration::from_secs(22)).await;
+        assert_eq!(renew().await, Duration::from_secs(2), "TCP has 16s left");
+        tokio::time::advance(Duration::from_secs(16)).await;
+        assert_eq!(renew().await, RETRY_INTERVAL, "both have lapsed");
+        let budgets: Vec<_> = fwd.calls().iter().map(|c| c.answer_within).collect();
+        assert_eq!(
+            budgets[2..],
+            [2_000, 4_000, 7_500].map(|ms| Some(Duration::from_millis(ms))),
+        );
+    }
+
+    /// A UDP half the gateway answered, by refusing it or by granting another
+    /// port, leaves nothing owed a retry: the routine interval stands.
+    #[tokio::test(start_paused = true)]
+    async fn an_answered_udp_failure_waits_the_routine_interval() {
+        let (entry, _) = natpmp_entry("acct_a", 6881);
+        let sink = RecordingSink::new();
+        let fwd = MockForwarder::new();
+        let (dyn_fwd, listen) = (forwarder(&fwd), attached());
+        fwd.push_ok(6881);
+        fwd.push_ok_tcp_only(6881);
+        for _ in 0..2 {
+            let next = renew_once(&entry, &sink, &dyn_fwd, &listen, free, unfenced).await;
+            assert_eq!(next.delay, RENEW_INTERVAL);
+            tokio::time::advance(RENEW_INTERVAL).await;
+        }
     }
 
     /// The (external, internal) ports one renewal of `entry`, then one boot

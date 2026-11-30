@@ -853,8 +853,9 @@ fall in between. What narrows the margin further:
   yet, so what is lost is the port.
 - **UDP alone unanswered.** TCP is renewed and the UDP mapping runs on to the
   end of its own, earlier lease. The renewal is retried on that lease's
-  timing, and after it ends `torrentd_profile_port_forward_udp_mapped` stays 0
-  until a routine renewal maps UDP again.
+  timing; after it ends a failed one is retried on TCP's, and
+  `torrentd_profile_port_forward_udp_mapped` stays 0 until a renewal maps UDP
+  again.
 - **The boot.** Between a profile's bring-up and the monitor's start its
   lease is renewed only before each later profile's bring-up. One that waits
   out a tunnel (up to 30 s) and then a gateway that answers on the last attempt
