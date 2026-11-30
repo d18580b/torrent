@@ -46,10 +46,12 @@ use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
+use crate::batch_writer::record;
 use crate::batch_writer::remove_if_present;
 use crate::batch_writer::sync_dir;
 use crate::batch_writer::write_atomic;
 use crate::batch_writer::BatchWriter;
+use crate::batch_writer::Step;
 use crate::batch_writer::WriteErrorHook;
 use crate::profile::ProfileId;
 
@@ -146,7 +148,11 @@ impl Payload {
 /// `fsync` the file or directory at `path`; `false` where there is none.
 fn sync_if_present(path: &Path) -> std::io::Result<bool> {
     match fs::File::open(path) {
-        Ok(f) => f.sync_all().map(|()| true),
+        Ok(f) => {
+            f.sync_all()?;
+            record(|| Step::SyncFile(path.to_path_buf()));
+            Ok(true)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }

@@ -649,3 +649,6 @@ pub(crate) fn settle_completed(
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -103,7 +103,7 @@ static STEPS: std::sync::Mutex<Vec<Step>> = std::sync::Mutex::new(Vec::new());
 /// Record a step for the tests. Outside them `step` is never called, so the
 /// seam costs nothing.
 #[inline]
-fn record(step: impl FnOnce() -> Step) {
+pub(crate) fn record(step: impl FnOnce() -> Step) {
     #[cfg(test)]
     STEPS.lock().unwrap().push(step());
     #[cfg(not(test))]
@@ -1000,6 +1000,66 @@ mod tests {
         w.flush();
         assert_eq!(fs::read(&path).unwrap(), b"fresh");
         assert!(w.pending(&path).is_none());
+    }
+
+    /// The payload a write makes claims about is flushed, with the part
+    /// files beside it and the directories naming it, before the write's
+    /// rename exposes the claim.
+    #[test]
+    fn a_write_flushes_the_payload_it_claims_before_it_lands() {
+        let dir = tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir_all(save.join("t/sub")).unwrap();
+        let files = [save.join("t/sub/a"), save.join(".0123.parts")];
+        for f in &files {
+            fs::write(f, b"x").unwrap();
+        }
+        let path = dir.path().join("state/a.resume");
+        let w = BatchWriter::spawn("test-writer", None);
+        let payload = Payload::new(&save, ["t/sub/a", "t/missing"]);
+        w.enqueue_after(path.clone(), &ProfileId::new("p"), &ih(1), b"d", payload);
+        w.flush();
+        let steps = steps_under(dir.path());
+        let rename = at(&steps, &Step::Rename(path));
+        for f in &files {
+            assert!(at(&steps, &Step::SyncFile(f.clone())) < rename, "{f:?}");
+        }
+        for d in [save.join("t/sub"), save.join("t"), save.clone()] {
+            assert!(at(&steps, &Step::SyncFile(d.clone())) < rename, "{d:?}");
+        }
+    }
+
+    /// A payload flush that fails fails the write, and every later one for
+    /// the torrent: the kernel reports lost pages once, so a second flush
+    /// that succeeds proves nothing. Deleting the torrent's file ends it.
+    #[test]
+    fn a_failed_payload_flush_keeps_the_file_from_ever_claiming_it() {
+        let dir = tempdir().unwrap();
+        let save = dir.path().join("save");
+        let path = dir.path().join("a.resume");
+        let failed = Arc::new(Mutex::new(0));
+        let hook: WriteErrorHook = {
+            let failed = Arc::clone(&failed);
+            Arc::new(move |_, _, _| *failed.lock() += 1)
+        };
+        let w = BatchWriter::spawn("test-writer", Some(hook));
+        let p = ProfileId::new("p");
+        w.write_now(&path, b"before").unwrap();
+        let payload = Payload::new(&save, ["f"]);
+        w.enqueue_after(path.clone(), &p, &ih(1), b"lost", payload.clone());
+        w.flush();
+        assert_eq!(*failed.lock(), 1);
+        fs::create_dir(&save).unwrap();
+        w.enqueue_after(path.clone(), &p, &ih(1), b"lost", payload.clone());
+        w.flush();
+        assert_eq!(*failed.lock(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        assert!(w.pending(&path).is_none());
+
+        w.delete_now(&path).unwrap();
+        w.enqueue_after(path.clone(), &p, &ih(1), b"again", payload);
+        w.flush();
+        assert_eq!(fs::read(&path).unwrap(), b"again");
     }
 
     #[test]

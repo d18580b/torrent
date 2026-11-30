@@ -1,0 +1,765 @@
+use std::sync::Arc;
+
+use libtorrent_safe::alert::AlertHeader;
+use libtorrent_safe::Alert;
+use libtorrent_safe::AlertKind;
+use libtorrent_safe::DownloadCounters;
+use libtorrent_safe::ResumeData;
+use libtorrent_safe::TorrentDetails;
+use libtorrent_safe::TorrentFile;
+
+use super::*;
+use crate::clock::Clock;
+use crate::clock::MockClock;
+use crate::handlers;
+use crate::metrics::RecordingSink;
+use crate::mock::MockEngine;
+use crate::mock::RecordedCall;
+use crate::resume_store::MemoryResumeStore;
+use crate::resume_store::ResumeStoreError;
+use crate::resume_store::Scan;
+use crate::source::ProfileSource;
+use crate::torrent_store::FsTorrentStore;
+use crate::torrent_store::MemoryTorrentStore;
+
+const SIZE: u64 = 4096;
+
+fn magnet(b: u8) -> (InfoHash, AddParams) {
+    let ih = InfoHash([b; 20]);
+    let params = AddParams::Magnet {
+        uri: format!("magnet:?xt=urn:btih:{}", ih.to_hex()),
+        save_path: "/nowhere".into(),
+        flags: TorrentFlags::UPLOAD_MODE,
+    };
+    (ih, params)
+}
+
+fn p() -> ProfileId {
+    ProfileId::new("p")
+}
+
+/// A daemon's alert-loop side over a mock session.
+struct World {
+    mock: Arc<MockEngine>,
+    engine: Arc<dyn TorrentEngine>,
+    state: StateMap,
+    resume: MemoryResumeStore,
+    torrents: MemoryTorrentStore,
+    metrics: RecordingSink,
+    clock: MockClock,
+    dir: tempfile::TempDir,
+}
+
+impl World {
+    fn new() -> Self {
+        let mock = Arc::new(MockEngine::new());
+        Self {
+            engine: Arc::clone(&mock) as Arc<dyn TorrentEngine>,
+            mock,
+            state: StateMap::new(),
+            resume: MemoryResumeStore::new(),
+            torrents: MemoryTorrentStore::new(),
+            metrics: RecordingSink::new(),
+            clock: MockClock::new(),
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn ctx(&self) -> HandlerCtx<'_> {
+        HandlerCtx {
+            state: &self.state,
+            resume: &self.resume,
+            torrents: &self.torrents,
+            metrics: &self.metrics,
+            clock: &self.clock,
+            engine: &self.engine,
+            profile_fenced: None,
+            fence_hold: None,
+            profile_id: p(),
+            span: tracing::info_span!("test"),
+        }
+    }
+
+    fn track(&self, h: TorrentHandle) {
+        handlers::add::track_known(h, true, &self.ctx());
+        // The add's own first save, answered.
+        self.state.dispatch_resume_saves(10);
+        self.state.note_resume_settled(&h.infohash);
+    }
+
+    fn add(&self, b: u8) -> TorrentHandle {
+        let (ih, params) = magnet(b);
+        let h = add(&*self.mock, &self.state, &self.torrents, &p(), ih, params).unwrap();
+        self.track(h);
+        self.mock.set_torrent_details(
+            h,
+            TorrentDetails {
+                has_metadata: true,
+                total_size: Some(SIZE),
+                save_path: self.dir.path().to_string_lossy().into_owned(),
+                ..MockEngine::default_details()
+            },
+        );
+        self.mock.set_torrent_files(
+            h,
+            Some(vec![TorrentFile {
+                index: 0,
+                path: "f".into(),
+                size: SIZE,
+                downloaded: 0,
+                priority: 4,
+            }]),
+        );
+        self.has(h, 0);
+        h
+    }
+
+    /// The session has `done` bytes of `h`.
+    fn has(&self, h: TorrentHandle, done: u64) {
+        self.mock.set_download_counters(
+            h,
+            DownloadCounters {
+                total_done: done,
+                total_wanted: SIZE,
+                total_wanted_done: done,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn status(&self, h: TorrentHandle, state: u32, flags: TorrentFlags) {
+        let s = TorrentStatusView {
+            handle: h,
+            state,
+            flags: flags.bits(),
+            total_uploaded: 0,
+            total_payload_uploaded: 0,
+            upload_rate: 0,
+            download_rate: 0,
+            num_peers: 0,
+            num_seeds: 0,
+            num_connections: 0,
+            progress: 0.0,
+            has_metadata: true,
+            needs_save_resume: false,
+            is_finished: matches!(state, 4 | 5),
+            is_seeding: state == 5,
+            has_error: false,
+        };
+        handlers::state_update::apply(&s, &self.ctx());
+    }
+
+    fn hdr(h: TorrentHandle, kind: AlertKind) -> AlertHeader {
+        AlertHeader {
+            kind,
+            infohash: Some(h.infohash),
+            handle: Some(h),
+            timestamp_us: 0,
+        }
+    }
+
+    fn finished(&self, h: TorrentHandle) {
+        let hdr = Self::hdr(h, AlertKind::TorrentFinished);
+        handlers::state_update::handle(&Alert::TorrentFinished { hdr }, &mut self.ctx());
+    }
+
+    fn file_error(&self, h: TorrentHandle, code: i32, operation: &str) {
+        let alert = Alert::FileError {
+            hdr: Self::hdr(h, AlertKind::FileError),
+            error_code: code,
+            filename: "f".into(),
+            operation: operation.into(),
+            message: String::new(),
+        };
+        handlers::error::handle(&alert, &mut self.ctx());
+    }
+
+    fn save_answered(&self, h: TorrentHandle) {
+        let alert = Alert::SaveResumeData {
+            hdr: Self::hdr(h, AlertKind::SaveResumeData),
+            data: ResumeData::new(b"de".to_vec()),
+        };
+        handlers::resume::handle(&alert, &mut self.ctx());
+    }
+
+    fn saved(&self, h: TorrentHandle) -> bool {
+        self.resume.exists(&p(), &h.infohash).unwrap()
+    }
+
+    fn settle(&self) {
+        let source = ProfileSource::new(vec![(p(), Arc::clone(&self.engine))]);
+        settle_completed(&source, &self.state, &self.resume, &self.torrents);
+    }
+
+    fn recorded(&self, h: TorrentHandle) -> bool {
+        self.torrents.is_download(&p(), &h.infohash).unwrap()
+    }
+
+    fn download(&self, h: TorrentHandle) -> Option<Download> {
+        self.state.download(&p(), h)
+    }
+
+    fn phase(&self, h: TorrentHandle) -> TorrentPhase {
+        self.state.get(&h.infohash).unwrap().phase
+    }
+
+    /// The last thing the session was told about `h`'s downloading.
+    fn last_set(&self) -> Option<bool> {
+        self.mock.calls().iter().rev().find_map(|c| match c {
+            RecordedCall::SetDownload { enable, .. } => Some(*enable),
+            RecordedCall::EnforceNoDownload(_) => Some(false),
+            _ => None,
+        })
+    }
+
+    fn rechecks(&self) -> usize {
+        let calls = self.mock.calls();
+        calls
+            .iter()
+            .filter(|c| matches!(c, RecordedCall::ForceRecheck(_)))
+            .count()
+    }
+}
+
+fn injected() -> EngineError {
+    EngineError::MockInjected {
+        op: "op",
+        message: "no".into(),
+    }
+}
+
+#[test]
+fn an_add_records_its_intent_and_the_next_boot_reads_it() {
+    let w = World::new();
+    let h = w.add(1);
+    assert!(w.recorded(h));
+    let d = w.download(h).unwrap();
+    assert!(d.recorded && d.is_taking());
+    assert_eq!(d.handle, Some(h));
+
+    // The next boot: the same stores, another session and state map.
+    let (mock, state) = (MockEngine::new(), StateMap::new());
+    for b in [1, 2] {
+        let (ih, params) = magnet(b);
+        let h = add_at_boot(&mock, &state, &w.torrents, &p(), ih, params).unwrap();
+        assert_eq!(state.download(&p(), h).is_some(), b == 1);
+    }
+    let calls = mock.calls();
+    assert!(matches!(
+        calls[..],
+        [
+            RecordedCall::AddTorrentDownload(_),
+            RecordedCall::AddTorrent(_)
+        ]
+    ));
+    // Another profile's torrent is not covered.
+    let other = ProfileId::new("q");
+    assert!(!w.torrents.is_download(&other, &h.infohash).unwrap());
+    assert!(w.state.download(&other, h).is_none());
+}
+
+#[test]
+fn a_loaded_torrent_never_gains_the_opt_in() {
+    let w = World::new();
+    let (ih, params) = magnet(1);
+    let h = w.mock.add_torrent(params).unwrap();
+    w.track(h);
+    let (_, params) = magnet(1);
+    let refused = add(&*w.mock, &w.state, &w.torrents, &p(), ih, params);
+    assert!(matches!(refused, Err(AddDownloadError::AlreadyLoaded)));
+    assert!(!w.recorded(h) && w.download(h).is_none());
+
+    let h = w.add(2);
+    let (ih, params) = magnet(2);
+    let refused = add(&*w.mock, &w.state, &w.torrents, &p(), ih, params);
+    assert!(matches!(refused, Err(AddDownloadError::AlreadyLoaded)));
+    assert!(w.recorded(h) && w.download(h).is_some(), "the first stands");
+}
+
+#[test]
+fn an_add_the_session_refuses_leaves_no_intent() {
+    let w = World::new();
+    let (ih, params) = magnet(1);
+    w.mock.inject_error("add_torrent_download", injected());
+    assert!(add(&*w.mock, &w.state, &w.torrents, &p(), ih, params).is_err());
+    assert!(w.state.downloads().is_empty());
+    assert!(!w.torrents.is_download(&p(), &ih).unwrap());
+
+    w.torrents.record_download(&p(), &ih).unwrap();
+    w.mock.inject_error("add_torrent_download", injected());
+    let (_, params) = magnet(1);
+    assert!(add_at_boot(&*w.mock, &w.state, &w.torrents, &p(), ih, params).is_err());
+    assert!(w.state.downloads().is_empty());
+    assert!(
+        w.torrents.is_download(&p(), &ih).unwrap(),
+        "a boot's failed add keeps the record for the next",
+    );
+}
+
+#[test]
+fn an_intent_that_cannot_be_recorded_puts_the_torrent_under_upload_mode() {
+    let w = World::new();
+    // A store whose directory is a file: no record can be written to it.
+    let blocked = w.dir.path().join("blocked");
+    std::fs::write(&blocked, b"").unwrap();
+    let torrents = FsTorrentStore::new(&blocked);
+    let (ih, params) = magnet(1);
+    let r = add(&*w.mock, &w.state, &torrents, &p(), ih, params);
+    let Err(AddDownloadError::NotRecorded(h, _)) = r else {
+        panic!("{r:?}");
+    };
+    assert!(w.download(h).is_none());
+    assert!(
+        w.mock.set_download(h, true).is_err(),
+        "the opt-in was ended in the session",
+    );
+}
+
+#[test]
+fn a_torrent_keyed_otherwise_by_its_session_gets_no_opt_in() {
+    let w = World::new();
+    let (_, params) = magnet(1);
+    let filed = InfoHash([9; 20]);
+    let r = add(&*w.mock, &w.state, &w.torrents, &p(), filed, params);
+    let Err(AddDownloadError::Rekeyed(h)) = r else {
+        panic!("{r:?}");
+    };
+    assert!(w.mock.set_download(h, true).is_err());
+    assert!(w.state.downloads().is_empty());
+    assert!(!w.torrents.is_download(&p(), &filed).unwrap());
+}
+
+#[test]
+fn a_record_no_opt_in_stands_behind_is_removed_with_the_add() {
+    let w = World::new();
+    let (ih, params) = magnet(1);
+    w.torrents.record_download(&p(), &ih).unwrap();
+    let h = w.mock.add_torrent(params).unwrap();
+    w.track(h);
+    assert!(!w.recorded(h));
+    let opted = w.add(2);
+    assert!(w.recorded(opted));
+}
+
+#[test]
+fn a_removal_ends_the_opt_in_and_not_a_re_adds() {
+    let w = World::new();
+    let h = w.add(1);
+    w.state.begin_removal(&p(), h);
+    w.state.settle_removal(&p(), &h.infohash, |_| {});
+    assert!(w.download(h).is_none());
+
+    let h = w.add(2);
+    w.state.begin_removal(&p(), h);
+    // Added again before the removal's alert: begun, not yet bound.
+    w.state.update_download(&p(), h, |d| d.handle = None);
+    w.state.settle_removal(&p(), &h.infohash, |_| {});
+    assert_eq!(w.state.downloads().len(), 1);
+}
+
+#[test]
+fn a_stale_handle_is_not_covered() {
+    let w = World::new();
+    let h = w.add(1);
+    let other = TorrentHandle { id: 99, ..h };
+    assert!(w.download(other).is_none());
+    w.status(other, 3, TorrentFlags::empty());
+    assert!(w
+        .mock
+        .calls()
+        .iter()
+        .any(|c| matches!(c, RecordedCall::EnforceNoDownload(o) if *o == other)));
+}
+
+#[test]
+fn a_download_reads_downloading_and_is_left_out_of_upload_mode() {
+    let w = World::new();
+    let h = w.add(1);
+    w.status(h, 3, TorrentFlags::empty());
+    assert_eq!(w.phase(h), TorrentPhase::Downloading);
+    assert_eq!(w.last_set(), None);
+    w.status(h, 3, TorrentFlags::PAUSED);
+    assert_eq!(w.phase(h), TorrentPhase::Paused);
+    assert_eq!(w.metrics.count_for("upload_mode_reasserts_total"), 0);
+
+    // A forbidden flag is cleared, counted, and costs it nothing else.
+    w.status(h, 3, TorrentFlags::AUTO_MANAGED);
+    assert_eq!(w.last_set(), Some(true));
+    assert_eq!(w.metrics.count_for("upload_mode_reasserts_total"), 1);
+    assert!(w.download(h).unwrap().is_taking());
+}
+
+#[test]
+fn a_bad_piece_from_a_peer_changes_no_phase() {
+    let w = World::new();
+    let h = w.add(1);
+    w.status(h, 3, TorrentFlags::empty());
+    let alert = Alert::HashFailed {
+        hdr: World::hdr(h, AlertKind::HashFailed),
+        piece_index: 0,
+    };
+    handlers::error::handle(&alert, &mut w.ctx());
+    assert_eq!(w.phase(h), TorrentPhase::Downloading);
+    assert_eq!(w.metrics.count_for("hash_failures_total"), 1);
+}
+
+#[test]
+fn completion_waits_for_the_disk_and_then_ends_the_opt_in_for_good() {
+    let w = World::new();
+    let h = w.add(1);
+    w.has(h, SIZE);
+    w.finished(h);
+    assert_eq!(w.last_set(), Some(false), "stopped at once");
+    assert_eq!(w.download(h).unwrap().stage, DownloadStage::Flushing);
+
+    // Resume data now may claim a block still queued for the disk.
+    w.save_answered(h);
+    assert!(!w.saved(h));
+    assert!(w.state.get(&h.infohash).unwrap().resume_write_failed);
+    on_queued_writes(1, &w.ctx());
+    assert_eq!(w.download(h).unwrap().stage, DownloadStage::Flushing);
+
+    on_queued_writes(0, &w.ctx());
+    assert_eq!(
+        w.download(h).unwrap().stage,
+        DownloadStage::Saving { accepted: false }
+    );
+    let asked = w.state.dispatch_resume_saves(10);
+    assert_eq!(asked, vec![(h.infohash, ResumeFlags::empty())]);
+    w.settle();
+    assert!(w.recorded(h), "nothing is saved yet");
+
+    w.save_answered(h);
+    assert!(w.saved(h));
+    w.settle();
+    assert!(!w.recorded(h) && w.download(h).is_none());
+    assert!(
+        w.mock.set_download(h, true).is_err(),
+        "nothing lifts upload mode again",
+    );
+    w.status(h, 5, TorrentFlags::UPLOAD_MODE);
+    assert_eq!(w.phase(h), TorrentPhase::Seeding);
+    // Nor does the next boot opt it in.
+    let (mock, state) = (MockEngine::new(), StateMap::new());
+    let (ih, params) = magnet(1);
+    add_at_boot(&mock, &state, &w.torrents, &p(), ih, params).unwrap();
+    assert!(matches!(mock.calls()[..], [RecordedCall::AddTorrent(_)]));
+}
+
+#[test]
+fn another_profiles_quiet_disk_settles_nothing_here() {
+    let w = World::new();
+    let h = w.add(1);
+    w.has(h, SIZE);
+    w.finished(h);
+    let mut other = w.ctx();
+    other.profile_id = ProfileId::new("q");
+    on_queued_writes(0, &other);
+    assert_eq!(w.download(h).unwrap().stage, DownloadStage::Flushing);
+}
+
+/// Completion by its status alone, for a finished alert an overflow dropped.
+#[test]
+fn a_finished_status_completes_too() {
+    let w = World::new();
+    let h = w.add(1);
+    w.has(h, SIZE);
+    w.status(h, 5, TorrentFlags::empty());
+    assert_eq!(w.download(h).unwrap().stage, DownloadStage::Flushing);
+    w.status(h, 5, TorrentFlags::UPLOAD_MODE);
+    assert_eq!(w.phase(h), TorrentPhase::Seeding);
+    // Its upload mode lapsing is put right without ending the opt-in.
+    w.status(h, 5, TorrentFlags::empty());
+    assert_eq!(w.last_set(), Some(false));
+    assert!(w.mock.set_download(h, true).is_ok());
+}
+
+#[test]
+fn a_torrent_that_wants_nothing_has_not_completed() {
+    let w = World::new();
+    let h = w.add(1);
+    w.mock.set_download_counters(h, DownloadCounters::default());
+    w.finished(h);
+    assert!(w.download(h).unwrap().is_taking());
+    // Nor one whose counters cannot be read, or that could not be stopped.
+    w.has(h, SIZE);
+    w.mock.inject_error("download_counters", injected());
+    w.finished(h);
+    assert!(w.download(h).unwrap().is_taking());
+    w.mock.inject_error("set_download", injected());
+    w.finished(h);
+    assert!(w.download(h).unwrap().is_taking());
+    w.finished(h);
+    assert!(!w.download(h).unwrap().is_taking());
+}
+
+#[test]
+fn a_completion_settles_only_over_a_save_that_landed() {
+    let complete = |w: &World| {
+        let h = w.add(1);
+        w.has(h, SIZE);
+        w.finished(h);
+        on_queued_writes(0, &w.ctx());
+        w.save_answered(h);
+        h
+    };
+    type Spoil = fn(&World, TorrentHandle);
+    let spoils: [(&str, Spoil); 3] = [
+        ("its write failed", |w, h| {
+            w.state.note_resume_write_failed(&h.infohash)
+        }),
+        ("its record is not written yet", |w, h| {
+            w.state.update_download(&p(), h, |d| d.recorded = false);
+        }),
+        ("a write failed since", |w, h| {
+            w.file_error(h, libc::ENOSPC, "file_write")
+        }),
+    ];
+    for (what, spoil) in spoils {
+        let w = World::new();
+        let h = complete(&w);
+        spoil(&w, h);
+        w.settle();
+        assert!(w.recorded(h) && w.download(h).is_some(), "{what}");
+    }
+    let w = World::new();
+    let h = complete(&w);
+    w.settle();
+    assert!(w.download(h).is_none());
+}
+
+/// A write queued on the store's writer is not durable: the record stands
+/// until the writer has performed it.
+#[test]
+fn a_completion_waits_for_the_batch_writer() {
+    let w = World::new();
+    let h = w.add(1);
+    w.has(h, SIZE);
+    w.finished(h);
+    on_queued_writes(0, &w.ctx());
+    note_saved(&h.infohash, &w.ctx());
+    let source = ProfileSource::new(vec![(p(), Arc::clone(&w.engine))]);
+    settle_completed(&source, &w.state, &Pending(true), &w.torrents);
+    assert!(w.recorded(h));
+    settle_completed(&source, &w.state, &Pending(false), &w.torrents);
+    assert!(!w.recorded(h));
+}
+
+/// A resume store whose writer still holds every write, or none.
+#[derive(Debug)]
+struct Pending(bool);
+
+impl ResumeStore for Pending {
+    fn scan(&self, _: &ProfileId) -> Result<Scan<ResumeData>, ResumeStoreError> {
+        Ok(Scan {
+            entries: Vec::new(),
+            unreadable: 0,
+        })
+    }
+    fn write(&self, _: &ProfileId, _: &InfoHash, _: &[u8]) -> Result<(), ResumeStoreError> {
+        Ok(())
+    }
+    fn delete(&self, _: &ProfileId, _: &InfoHash) -> Result<(), ResumeStoreError> {
+        Ok(())
+    }
+    fn write_pending(&self, _: &ProfileId, _: &InfoHash) -> bool {
+        self.0
+    }
+}
+
+#[test]
+fn a_recheck_takes_an_unsettled_completion_back() {
+    let w = World::new();
+    let h = w.add(1);
+    w.has(h, SIZE);
+    w.finished(h);
+    on_queued_writes(0, &w.ctx());
+    w.has(h, 0);
+    w.status(h, 3, TorrentFlags::UPLOAD_MODE);
+    assert!(w.download(h).unwrap().is_taking());
+    assert_eq!(w.last_set(), Some(true));
+}
+
+#[test]
+fn a_full_disk_is_its_own_phase_and_is_not_fought() {
+    for code in [libc::ENOSPC, libc::EDQUOT] {
+        let w = World::new();
+        let h = w.add(1);
+        w.status(h, 3, TorrentFlags::empty());
+        w.file_error(h, code, "file_write");
+        assert_eq!(w.phase(h), TorrentPhase::DiskFull, "{code}");
+        assert!(w.state.get(&h.infohash).unwrap().retry.is_some());
+        w.status(h, 3, TorrentFlags::UPLOAD_MODE);
+        assert_eq!(w.phase(h), TorrentPhase::DiskFull, "{code}");
+        w.status(h, 5, TorrentFlags::UPLOAD_MODE);
+        assert_eq!(w.phase(h), TorrentPhase::DiskFull, "{code}");
+        assert_eq!(w.last_set(), None, "{code}");
+        // Restarted behind its back: it is downloading, and says so.
+        w.status(h, 3, TorrentFlags::empty());
+        w.status(h, 3, TorrentFlags::empty());
+        assert_eq!(w.phase(h), TorrentPhase::Downloading, "{code}");
+    }
+    // A torrent that is no download has no such phase.
+    let w = World::new();
+    let (_, params) = magnet(1);
+    let h = w.mock.add_torrent(params).unwrap();
+    w.track(h);
+    w.file_error(h, libc::ENOSPC, "file_write");
+    assert_eq!(w.phase(h), TorrentPhase::DiskError);
+}
+
+#[test]
+fn other_file_errors_are_told_apart() {
+    for (code, operation, stopped) in [
+        (libc::EROFS, "file_write", Some(WriteStop::Refused)),
+        (libc::EACCES, "file_open", Some(WriteStop::Refused)),
+        (libc::EPERM, "file_write", Some(WriteStop::Refused)),
+        (libc::EFBIG, "file_write", Some(WriteStop::Refused)),
+        (libc::EACCES, "file_read", None),
+        (libc::EIO, "file_write", None),
+    ] {
+        let w = World::new();
+        let h = w.add(1);
+        w.file_error(h, code, operation);
+        let d = w.download(h).unwrap();
+        assert_eq!(d.stopped, stopped, "{code} {operation}");
+        assert_eq!(w.phase(h), TorrentPhase::DiskError, "{code} {operation}");
+    }
+}
+
+#[test]
+fn an_upload_mode_nobody_explains_is_retried() {
+    let w = World::new();
+    let h = w.add(1);
+    w.status(h, 3, TorrentFlags::UPLOAD_MODE | TorrentFlags::PAUSED);
+    assert!(w.download(h).unwrap().is_taking());
+    w.status(h, 3, TorrentFlags::UPLOAD_MODE);
+    assert_eq!(w.download(h).unwrap().stopped, Some(WriteStop::Refused));
+    let retry = w.state.get(&h.infohash).unwrap().retry.unwrap();
+    assert_eq!(
+        retry.next_attempt,
+        w.clock.now() + RetryState::INITIAL_DELAY
+    );
+}
+
+#[test]
+fn a_write_that_failed_has_the_payload_checked_before_it_completes() {
+    let w = World::new();
+    let h = w.add(1);
+    w.file_error(h, libc::ENOSPC, "file_write");
+    w.has(h, SIZE);
+    w.status(h, 5, TorrentFlags::UPLOAD_MODE);
+    assert_eq!(w.rechecks(), 0, "not while it is stopped");
+    w.state.update_download(&p(), h, |d| d.stopped = None);
+
+    w.state
+        .update(&h.infohash, |st| st.phase = TorrentPhase::Paused);
+    complete(h, &w.ctx());
+    assert_eq!(w.rechecks(), 0, "not while it is paused");
+    w.status(h, 5, TorrentFlags::empty());
+    assert_eq!(w.rechecks(), 1);
+    assert_eq!(w.phase(h), TorrentPhase::Checking);
+    // A report from before the check is not believed.
+    w.status(h, 5, TorrentFlags::empty());
+    assert!(w.download(h).unwrap().is_taking());
+    assert_eq!(w.rechecks(), 1);
+
+    let hdr = World::hdr(h, AlertKind::TorrentChecked);
+    handlers::storage::handle(&Alert::TorrentChecked { hdr }, &mut w.ctx());
+    w.status(h, 5, TorrentFlags::empty());
+    assert_eq!(w.download(h).unwrap().stage, DownloadStage::Flushing);
+    assert_eq!(w.rechecks(), 1);
+}
+
+#[test]
+fn progress_is_saved_unless_it_may_claim_unwritten_payload() {
+    let w = World::new();
+    let h = w.add(1);
+    w.has(h, SIZE / 2);
+    w.save_answered(h);
+    assert!(w.saved(h));
+
+    // Every byte is in, and the finish is not handled yet.
+    let w = World::new();
+    let h = w.add(1);
+    w.has(h, SIZE);
+    w.save_answered(h);
+    assert!(!w.saved(h));
+    w.has(h, 0);
+    w.mock.inject_error("torrent_details", injected());
+    w.save_answered(h);
+    assert!(!w.saved(h), "its files could not be read");
+
+    // The save path is gone: what it held cannot be flushed.
+    let w = World::new();
+    let h = w.add(1);
+    let details = TorrentDetails {
+        has_metadata: true,
+        total_size: Some(SIZE),
+        save_path: "/nonexistent/826".into(),
+        ..MockEngine::default_details()
+    };
+    w.mock.set_torrent_details(h, details);
+    w.save_answered(h);
+    assert!(!w.saved(h));
+
+    // A torrent that is no download waits for nothing.
+    let (_, params) = magnet(2);
+    let h = w.mock.add_torrent(params).unwrap();
+    w.track(h);
+    w.save_answered(h);
+    assert!(w.saved(h));
+}
+
+#[test]
+fn a_downloads_saves_are_queued_between_sweeps() {
+    let w = World::new();
+    let h = w.add(1);
+    let (_, params) = magnet(2);
+    let seed = w.mock.add_torrent(params).unwrap();
+    w.track(seed);
+    queue_saves(&w.state);
+    assert!(w.state.dispatch_resume_saves(10).is_empty(), "unchanged");
+    for ih in [h.infohash, seed.infohash] {
+        w.state.update(&ih, |st| st.needs_save_resume = true);
+    }
+    queue_saves(&w.state);
+    assert_eq!(
+        w.state.dispatch_resume_saves(10),
+        vec![(h.infohash, ResumeFlags::ONLY_IF_MODIFIED)]
+    );
+    w.state.note_resume_settled(&h.infohash);
+    // A completion whose save went unanswered is asked for again.
+    w.state
+        .update(&h.infohash, |st| st.needs_save_resume = false);
+    w.state.update_download(&p(), h, |d| {
+        d.stage = DownloadStage::Saving { accepted: false }
+    });
+    queue_saves(&w.state);
+    assert_eq!(
+        w.state.dispatch_resume_saves(10),
+        vec![(h.infohash, ResumeFlags::empty())]
+    );
+}
+
+#[test]
+fn the_record_goes_with_the_torrent_in_either_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fs, memory) = (FsTorrentStore::new(dir.path()), MemoryTorrentStore::new());
+    let ih = InfoHash([7; 20]);
+    for store in [&fs as &dyn TorrentStore, &memory] {
+        assert!(!store.is_download(&p(), &ih).unwrap());
+        store.record_download(&p(), &ih).unwrap();
+        assert!(store.is_download(&p(), &ih).unwrap());
+        assert!(store.scan(&p()).unwrap().entries.is_empty());
+        store.clear_download(&p(), &ih).unwrap();
+        store.clear_download(&p(), &ih).unwrap();
+        assert!(!store.is_download(&p(), &ih).unwrap());
+        store.record_download(&p(), &ih).unwrap();
+        store.delete(&p(), &ih).unwrap();
+        assert!(!store.is_download(&p(), &ih).unwrap());
+    }
+    fs.record_download(&p(), &ih).unwrap();
+    let reopened = FsTorrentStore::new(dir.path());
+    assert!(reopened.is_download(&p(), &ih).unwrap());
+}
