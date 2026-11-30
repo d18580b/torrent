@@ -710,6 +710,7 @@ pub const LOG_EVENT_TARGETS: &[&str] = &[
     "torrentd::vpn_monitor",
     "torrentd_engine::alert_loop",
     "torrentd_engine::batch_writer",
+    "torrentd_engine::downloads",
     "torrentd_engine::handler",
     "torrentd_engine::registry",
     "torrentd_engine::store",
