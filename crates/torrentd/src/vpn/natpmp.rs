@@ -148,7 +148,7 @@ impl NatpmpForwarder {
             req.suggested_port,
             req.lifetime_secs,
         );
-        let answer = exchange(sock, &msg, &self.timeouts, opcode)?;
+        let answer = exchange(sock, &msg, &self.timeouts, |b| answers(b, opcode))?;
         match answer {
             Some(buf) => decode_response(&buf, opcode),
             None => Err(PortForwardError::Timeout {
@@ -166,9 +166,11 @@ impl NatpmpForwarder {
             .map_err(|e| PortForwardError::Io(format!("bind {}: {e}", req.bind_ip)))?;
         sock.connect((req.gateway, self.gateway_port))
             .map_err(|e| PortForwardError::Io(format!("connect {}: {e}", req.gateway)))?;
-        self.delete_one(&sock, OP_MAP_UDP, req)?;
-        self.delete_one(&sock, OP_MAP_TCP, req)?;
-        Ok(())
+        // Both are sent whatever the first answered: an unacknowledged UDP
+        // delete says nothing about the TCP mapping.
+        let udp = self.delete_one(&sock, OP_MAP_UDP, req);
+        let tcp = self.delete_one(&sock, OP_MAP_TCP, req);
+        udp.and(tcp)
     }
 
     /// Delete `req`'s mapping for one protocol: its internal port, external
@@ -187,7 +189,7 @@ impl NatpmpForwarder {
             .iter()
             .map(|&m| Duration::from_millis(m))
             .collect();
-        match exchange(sock, &msg, &timeouts, opcode)? {
+        match exchange(sock, &msg, &timeouts, |b| answers_delete(b, opcode))? {
             Some(buf) => decode_delete(&buf, opcode),
             None => Err(PortForwardError::Timeout {
                 gateway: req.gateway,
@@ -216,14 +218,14 @@ struct Mapped {
 /// reply to an earlier call on a reused port. Any of those used to be decoded
 /// as the answer — an opcode mismatch failed the whole call, and a short or
 /// stray packet did too — so one retransmission race turned a working gateway
-/// into a failed renewal. A datagram answers this request when it is a
-/// full-length version-0 response to this `opcode`; anything else is read
-/// past for the rest of the attempt's timeout.
+/// into a failed renewal. `is_answer` says which datagrams answer this
+/// request ([`answers`], or [`answers_delete`] for a delete); anything else
+/// is read past for the rest of the attempt's timeout.
 fn exchange(
     sock: &UdpSocket,
-    msg: &[u8],
+    msg: &[u8; 12],
     timeouts: &[Duration],
-    opcode: u8,
+    is_answer: impl Fn(&[u8]) -> bool,
 ) -> Result<Option<[u8; 16]>, PortForwardError> {
     for &t in timeouts {
         sock.send(msg)
@@ -238,12 +240,12 @@ fn exchange(
                 .map_err(|e| PortForwardError::Io(e.to_string()))?;
             let mut buf = [0u8; 16];
             match sock.recv(&mut buf) {
-                Ok(n) if answers(&buf[..n], opcode) => return Ok(Some(buf)),
+                Ok(n) if is_answer(&buf[..n]) => return Ok(Some(buf)),
                 Ok(n) => {
                     debug!(
                         target: "torrentd::vpn::natpmp",
                         bytes = n,
-                        opcode,
+                        opcode = msg[1],
                         "skipping a NAT-PMP datagram that does not answer this request",
                     );
                 }
@@ -266,6 +268,20 @@ fn exchange(
 /// into one that never answers, and every renewal into a timeout.
 fn answers(buf: &[u8], opcode: u8) -> bool {
     buf.len() >= 16 && buf[0] == 0 && buf[1] == opcode | RESP_OPCODE_FLAG
+}
+
+/// Whether `buf` is the gateway's answer to a *delete* with `opcode`: a
+/// refusal, or the response RFC 6886 §3.4 requires, external port 0 and
+/// lifetime 0. A mapping response carries the same opcode, and one the
+/// gateway sent late, to a retransmission of the mapping request, can arrive
+/// on this socket while the delete is awaited; it acknowledges nothing.
+fn answers_delete(buf: &[u8], opcode: u8) -> bool {
+    answers(buf, opcode) && (buf[2..4] != [0; 2] || grants_nothing(buf))
+}
+
+/// Whether a full-length response's external port and lifetime are both 0.
+fn grants_nothing(buf: &[u8]) -> bool {
+    buf[10..16] == [0; 6]
 }
 
 impl PortForwarder for NatpmpForwarder {
@@ -417,9 +433,9 @@ fn decode_response(buf: &[u8], req_opcode: u8) -> Result<Mapped, PortForwardErro
     })
 }
 
-/// Decode a NAT-PMP deletion (lifetime-0) response. Unlike a mapping response,
-/// the mapped external port is legitimately 0, so we only validate the header
-/// and result code.
+/// Decode a NAT-PMP deletion response. A success carries external port 0 and
+/// lifetime 0 (RFC 6886 §3.4); one that carries either is a mapping response,
+/// not an acknowledgement.
 fn decode_delete(buf: &[u8], req_opcode: u8) -> Result<(), PortForwardError> {
     if buf.len() < 16 {
         return Err(PortForwardError::Parse(format!(
@@ -443,6 +459,11 @@ fn decode_delete(buf: &[u8], req_opcode: u8) -> Result<(), PortForwardError> {
     let result_code = u16::from_be_bytes([buf[2], buf[3]]);
     if result_code != 0 {
         return Err(PortForwardError::Gateway(result_code));
+    }
+    if !grants_nothing(buf) {
+        return Err(PortForwardError::Parse(
+            "a mapping response does not acknowledge a delete".to_string(),
+        ));
     }
     Ok(())
 }
@@ -483,6 +504,13 @@ mod tests {
         // result_code = 0, epoch = 0, internal = 0
         r[10..12].copy_from_slice(&external.to_be_bytes());
         r[12..16].copy_from_slice(&60u32.to_be_bytes());
+        r
+    }
+
+    /// RFC 6886 §3.4's answer to a delete: external port 0 and lifetime 0.
+    fn delete_response(req_opcode: u8) -> [u8; 16] {
+        let mut r = [0u8; 16];
+        r[1] = req_opcode | RESP_OPCODE_FLAG;
         r
     }
 
@@ -659,8 +687,11 @@ mod tests {
                 .map(|_| {
                     let mut buf = [0u8; 12];
                     let (_n, peer) = gw.recv_from(&mut buf).unwrap();
-                    gw.send_to(&success_response(buf[1], port(buf[1])), peer)
-                        .unwrap();
+                    let answer = match buf[8..12] {
+                        [0, 0, 0, 0] => delete_response(buf[1]),
+                        _ => success_response(buf[1], port(buf[1])),
+                    };
+                    gw.send_to(&answer, peer).unwrap();
                     buf
                 })
                 .collect()
@@ -843,7 +874,7 @@ mod tests {
             if buf[1] == OP_MAP_UDP && buf[8..12] == 0u32.to_be_bytes() {
                 flag.store(true, Ordering::SeqCst);
             }
-            gw.send_to(&success_response(buf[1], 0), peer).unwrap();
+            gw.send_to(&delete_response(buf[1]), peer).unwrap();
         });
 
         let fwd = test_forwarder(gw_port);
@@ -941,14 +972,71 @@ mod tests {
                 // Proton's mapping is keyed on internal port 0, whose delete
                 // (lifetime 0, RFC 6886 §3.4) is the wildcard.
                 assert_eq!(buf[4..], [0; 8]);
-                let resp = success_response(buf[1], 0); // external port 0 = deleted
-                gw.send_to(&resp, peer).unwrap();
+                gw.send_to(&delete_response(buf[1]), peer).unwrap();
             }
         });
 
         let fwd = test_forwarder(gw_port);
         fwd.unmap(&loopback_req()).unwrap();
         server.join().unwrap();
+    }
+
+    /// A late duplicate of the mapping's own answer, arriving while a delete
+    /// is awaited, is read past. Taken for the acknowledgement, it ended the
+    /// exchange before the delete's retransmission, so a delete whose first
+    /// datagram was lost was reported done and never reached the gateway.
+    #[test]
+    fn a_late_mapping_reply_does_not_acknowledge_a_delete() {
+        let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let gw_port = gw.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut deletes = Vec::new();
+            for opcode in [OP_MAP_UDP, OP_MAP_TCP] {
+                let mut buf = [0u8; 12];
+                // The first attempt is lost, and the late reply arrives.
+                let (_n, peer) = gw.recv_from(&mut buf).unwrap();
+                gw.send_to(&success_response(opcode, 40001), peer).unwrap();
+                deletes.push(buf[1]);
+                let (_n, peer) = gw.recv_from(&mut buf).unwrap();
+                gw.send_to(&delete_response(opcode), peer).unwrap();
+                deletes.push(buf[1]);
+            }
+            deletes
+        });
+        test_forwarder(gw_port).unmap(&loopback_req()).unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            [OP_MAP_UDP, OP_MAP_UDP, OP_MAP_TCP, OP_MAP_TCP]
+        );
+    }
+
+    /// A gateway that answers deletes only with mapping responses has
+    /// acknowledged none, and the TCP delete goes out whatever became of the
+    /// UDP one.
+    #[test]
+    fn a_delete_answered_only_by_mapping_replies_times_out() {
+        let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let gw_port = gw.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 * TEARDOWN_TIMEOUTS_MS.len() {
+                let mut buf = [0u8; 12];
+                let (_n, peer) = gw.recv_from(&mut buf).unwrap();
+                gw.send_to(&success_response(buf[1], 40001), peer).unwrap();
+                seen.push(buf[1]);
+            }
+            seen
+        });
+        assert!(matches!(
+            test_forwarder(gw_port).unmap(&loopback_req()),
+            Err(PortForwardError::Timeout { .. })
+        ));
+        assert_eq!(
+            server.join().unwrap(),
+            [OP_MAP_UDP, OP_MAP_UDP, OP_MAP_TCP, OP_MAP_TCP]
+        );
     }
 
     mod props {
@@ -1002,8 +1090,8 @@ mod tests {
                 suggested in any::<u16>(),
                 lifetime in any::<u32>(),
                 epoch in any::<u32>(),
-                external in any::<u16>(),
-                granted in any::<u32>(),
+                external in prop_oneof![Just(0u16), any::<u16>()],
+                granted in prop_oneof![Just(0u32), any::<u32>()],
                 trailing in prop::collection::vec(any::<u8>(), 0..4),
             ) {
                 let req = encode_request(op, internal, suggested, lifetime);
@@ -1024,7 +1112,10 @@ mod tests {
                         Mapped { port: external, epoch, lifetime_secs: granted }
                     );
                 }
-                prop_assert!(decode_delete(&buf, op).is_ok());
+                // Only an answer granting neither acknowledges a delete.
+                let deleted = external == 0 && granted == 0;
+                prop_assert_eq!(decode_delete(&buf, op).is_ok(), deleted);
+                prop_assert_eq!(answers_delete(&buf, op), deleted);
             }
 
             /// A gateway's refusal is its result code, for a mapping and a
