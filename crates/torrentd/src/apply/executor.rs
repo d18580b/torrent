@@ -8,6 +8,7 @@ use torrentd_engine::StateMap;
 use torrentd_pool::model::ops;
 use torrentd_pool::model::plan_status;
 use torrentd_pool::model::step_status;
+use torrentd_pool::model::PlanRow;
 use torrentd_pool::model::PlanStepRow;
 use tracing::error;
 use tracing::info;
@@ -20,6 +21,9 @@ use super::ownership_guard::check_index_accounts_for_live_state;
 use super::ownership_guard::ownership_generation;
 use super::ownership_guard::DeleteScope;
 use super::relocate::move_torrent;
+use super::relocate::settle_interrupted;
+use super::relocate::Interrupted;
+use super::relocate::MoveFailure;
 use super::unknown_outcome_remedy;
 use super::ApplyOutcome;
 use super::StepFailure;
@@ -63,7 +67,7 @@ pub(super) fn apply_inner(
         return Err("plan was cancelled".into());
     }
 
-    let steps: Vec<PlanStepRow> = pool
+    let mut steps: Vec<PlanStepRow> = pool
         .with_store(|s| s.plan_steps(plan_id))
         .map_err(|e| e.to_string())?;
 
@@ -82,6 +86,12 @@ pub(super) fn apply_inner(
         .flat_map(|s| std::iter::once(s.src.as_str()).chain(s.dst.as_deref()));
     if let Some(why) = pool.root_mutation_refusal(touched) {
         return Err(why);
+    }
+
+    // Only the boot's re-drive: an API apply that finds a move `in_progress`
+    // may be looking at one another apply is waiting on right now.
+    if resume {
+        settle_moves(pool, source, state, &plan, &mut steps, stop)?;
     }
 
     if let Some(stuck) = steps.iter().find(|s| s.status == step_status::IN_PROGRESS) {
@@ -309,8 +319,17 @@ pub(super) fn apply_inner(
                 break;
             }
             let span = step_span(plan_id, step);
+            let mut cut_off = false;
             let result = span.in_scope(|| match step.op.as_str() {
-                ops::MOVE_TORRENT => move_torrent(pool, source, state, step, stop),
+                ops::MOVE_TORRENT => {
+                    move_torrent(pool, source, state, step, stop).map_err(|e| match e {
+                        MoveFailure::Step(e) => e,
+                        MoveFailure::CutOff(e) => {
+                            cut_off = true;
+                            StepFailure::Unknown(e)
+                        }
+                    })
+                }
                 ops::DELETE_FILE => {
                     delete_file(pool, Path::new(&step.src), plan_id, &bucket, &mut guards)
                 }
@@ -331,6 +350,15 @@ pub(super) fn apply_inner(
                 Ok(()) => {
                     out.done += 1;
                     outcomes.push((step.seq, step_status::DONE, None));
+                }
+                // A shutdown ended the wait for a move, which may yet land.
+                // The step stays `in_progress` with the reason, and the plan
+                // `applying`, so the next boot's re-drive settles it.
+                Err(StepFailure::Unknown(e)) if cut_off => {
+                    outcomes.push((step.seq, step_status::IN_PROGRESS, Some(e)));
+                    out.status = plan_status::APPLYING.to_string();
+                    stopping = true;
+                    break;
                 }
                 Err(StepFailure::Unknown(e)) => {
                     // Not `failed`: the move may yet land. The step stays
@@ -439,6 +467,62 @@ pub(super) fn apply_inner(
         "plan applied",
     );
     Ok(out)
+}
+
+/// Settle the relocate steps among `steps` that a previous process left
+/// `in_progress`, in the journal and in `steps`: one that landed is done, one
+/// that never moved is pending again. One that cannot be told is left
+/// `in_progress`, as is one whose new status the journal refuses, and the
+/// caller parks the plan on it.
+fn settle_moves(
+    pool: &PoolService,
+    source: &Arc<dyn AlertSource>,
+    state: &StateMap,
+    plan: &PlanRow,
+    steps: &mut [PlanStepRow],
+    stop: StopCheck<'_>,
+) -> Result<(), String> {
+    let plan_id = plan.id;
+    for step in steps
+        .iter_mut()
+        .filter(|s| s.op == ops::MOVE_TORRENT && s.status == step_status::IN_PROGRESS)
+    {
+        if stop() {
+            return Err(SHUTTING_DOWN.into());
+        }
+        let status = match settle_interrupted(pool, source, state, &plan.spec, step, stop) {
+            Interrupted::Landed => step_status::DONE,
+            Interrupted::NotMoved => step_status::PENDING,
+            Interrupted::Stopped => return Err(SHUTTING_DOWN.into()),
+            Interrupted::Unknown(why) => {
+                warn!(
+                    target: "torrentd::pool::apply",
+                    plan_id,
+                    step = step.seq,
+                    src = %step.src,
+                    dst = step.dst.as_deref().unwrap_or_default(),
+                    error.cause = %why,
+                    "could not settle an interrupted relocate",
+                );
+                continue;
+            }
+        };
+        match pool.with_store(|s| s.set_step_status(plan_id, step.seq, status, None)) {
+            Ok(()) => {
+                info!(
+                    target: "torrentd::pool::apply",
+                    plan_id,
+                    step = step.seq,
+                    src = %step.src,
+                    status,
+                    "settled an interrupted relocate by where its payload is",
+                );
+                step.status = status.to_owned();
+            }
+            Err(e) => pool.note_store_error("set_step_status", &e),
+        }
+    }
+    Ok(())
 }
 
 /// Record a batch's outcomes a commit each, after the one commit for all of

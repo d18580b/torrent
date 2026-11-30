@@ -161,8 +161,11 @@ fn await_loaded(
 
 /// Re-drive `plans`, the ones a crash left mid-apply ([`unfinished_at_boot`]).
 ///
+/// A relocate step left `in_progress` is settled first, by where its payload
+/// is: done where the move landed, pending where it never started.
+///
 /// A plan the re-drive refuses before claiming it — a step whose outcome is
-/// unknown, or a torrent the index cannot account for — is parked `failed`,
+/// still unknown, or a torrent the index cannot account for — is parked `failed`,
 /// where the API can apply it again or discard it. One stopped by a shutdown
 /// stays `applying` for the next boot, and with `[pool] allow_mutations` off
 /// none is re-driven and each stays `applying`.
