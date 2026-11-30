@@ -15,7 +15,7 @@
 #   mise run unit-check [unit]
 #   mise run helm-sync|helm-lint|helm-test
 #   mise run test-k8s [image] [archive]
-#   mise run native|native-fetch|native-clean
+#   mise run native|native-fetch|native-clean|netns-tools
 #   mise run vpn-check <config> [-- <flags>]
 #   mise run drill-alerts|drill-udp-transport|drill-listener-replies
 #   mise run drill-ipv6-egress|drill-natpmp-fence
@@ -282,10 +282,71 @@ run = [
 # as the first namespace's root.
 # TORRENTD_REQUIRE_NETNS=1 turns listen_device's "cannot create a namespace
 # here, skipped" into a failure: this task exists to run it.
+#
+# vpn_netns_e2e also drives the daemon against miniupnpd and compares it with
+# natpmpc. No distribution's packages are relied on for those: `netns-tools`
+# builds both from release tarballs pinned by digest, with the two netfilter
+# libraries miniupnpd links, all static and under target/, so the suite needs
+# only a C compiler, make, pkg-config, tar, xz, bzip2 and curl of the host,
+# and tests one miniupnpd everywhere. A finished build is kept until the task
+# changes the pins its stamp holds.
+[tasks.netns-tools]
+description = "Build the pinned miniupnpd and natpmpc the netns suite runs, into target/netns-tools"
+run = '''
+set -eu
+root=$PWD/target/netns-tools
+work=$root/work
+# name, SHA-256, then the mirrors to try in order.
+sources='libmnl-1.0.5.tar.bz2 274b9b919ef3152bfb3da3a13c950dd60d6e2bcd54230ffeca298d03b40d0525 https://www.netfilter.org/pub/libmnl
+libnftnl-1.3.2.tar.xz c97abc3409f8fa396b4462b2bb7f147a3a47a4ddc97cfa0b2f18890c9cfde8b0 https://www.netfilter.org/pub/libnftnl
+miniupnpd-2.3.9.tar.gz 66cb3c3d697ab2bb3a61d3c48628166d6ba328d7c2dbeb95898fdf2a3202af7b https://miniupnp.tuxfamily.org/files http://miniupnp.free.fr/files
+libnatpmp-20230423.tar.gz 0684ed2c8406437e7519a1bd20ea83780db871b3a3a5d752311ba3e889dbfc70 https://miniupnp.tuxfamily.org/files http://miniupnp.free.fr/files'
+if [ -f "$root/stamp" ] && [ "$(cat "$root/stamp")" = "$sources" ]; then
+  exit 0
+fi
+rm -rf "$root"
+mkdir -p "$work" "$root/bin"
+printf '%s\n' "$sources" | while read -r name sha mirrors; do
+  got=
+  for mirror in $mirrors; do
+    if curl -fsSL --retry 3 --max-time 120 -o "$work/$name" "$mirror/$name" &&
+      printf '%s  %s\n' "$sha" "$work/$name" | sha256sum --check --quiet; then
+      got=1
+      break
+    fi
+  done
+  if [ -z "$got" ]; then
+    echo "::error::no mirror served $name with its pinned digest"
+    exit 1
+  fi
+  tar -xf "$work/$name" -C "$work"
+done
+# Only the two libraries built here are found, whatever else the host has.
+export PKG_CONFIG_LIBDIR="$root/prefix/lib/pkgconfig"
+for lib in libmnl-1.0.5 libnftnl-1.3.2; do
+  (
+    cd "$work/$lib"
+    ./configure --quiet --prefix="$root/prefix" --disable-shared --enable-static --with-pic
+    make -s install >/dev/null
+  )
+done
+(
+  cd "$work/miniupnpd-2.3.9"
+  ./configure --firewall=nftables >/dev/null
+  make -s miniupnpd
+)
+make -s -C "$work/libnatpmp-20230423" natpmpc-static
+cp "$work/miniupnpd-2.3.9/miniupnpd" "$root/bin/miniupnpd"
+cp "$work/libnatpmp-20230423/natpmpc-static" "$root/bin/natpmpc"
+rm -rf "$work" "$root/prefix"
+printf '%s\n' "$sources" > "$root/stamp"
+'''
+
 [tasks.test-netns]
 description = "Real-kernel VPN tests: nft, WireGuard and the daemon in private network namespaces"
 run = '''
 set -eu
+mise run netns-tools
 cargo test -p torrentd --bin torrentd --test listen_device --test vpn_netns_e2e --no-run
 unshare --user --map-root-user --net -- \
   cargo test --offline -p torrentd --bin torrentd -- --ignored --test-threads=1 \
@@ -804,6 +865,9 @@ case "$usage_suite" in
     cargo_args='--bin torrentd --test listen_device --test vpn_netns_e2e'
     test_args='--include-ignored --test-threads=1 preflight:: route:: a_vpn_session vpn_netns_e2e'
     export TORRENTD_REQUIRE_NETNS=1
+    # The mutants build in a copy of the tree, which has no target/.
+    mise run netns-tools
+    export TORRENTD_NETNS_TOOLS="$PWD/target/netns-tools/bin"
     ;;
 esac
 for f in $files; do
