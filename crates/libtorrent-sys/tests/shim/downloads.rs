@@ -1,6 +1,9 @@
 //! The per-torrent download opt-in: what an `lt_add_torrent_*_download` add
 //! may do, what every other add still may not, and the counters that tell.
 
+use std::io::Read;
+use std::io::Write;
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
@@ -205,6 +208,17 @@ fn assert_never_downloads(s: *mut lt_session, h: lt_handle) {
     assert_eq!(flags & FORBIDDEN, 0, "flags={flags:#x}");
 }
 
+/// The port a listen alert names.
+fn listen_port(u: &lt_alert_union) -> Option<u16> {
+    if u.kind != lt_alert_kind_LT_ALERT_LISTEN_SUCCEEDED {
+        return None;
+    }
+    let endpoint = unsafe { u.payload.listen_succeeded.endpoint };
+    let text = sized_c_str(endpoint.ptr, endpoint.len);
+    let port = text.rsplit_once(':').and_then(|(_, p)| p.parse().ok());
+    port.filter(|p| *p != 0)
+}
+
 /// A session seeding `names`' complete, checked payloads, and its port.
 fn seeder(names: &[&str], dir: &Scratch) -> (*mut lt_session, u16) {
     let s = make_session();
@@ -215,12 +229,7 @@ fn seeder(names: &[&str], dir: &Scratch) -> (*mut lt_session, u16) {
     }
     let (mut port, mut checked) = (None, 0);
     wait_for(s, |u| {
-        if u.kind == lt_alert_kind_LT_ALERT_LISTEN_SUCCEEDED {
-            let endpoint = unsafe { u.payload.listen_succeeded.endpoint };
-            let text = sized_c_str(endpoint.ptr, endpoint.len);
-            let p = text.rsplit_once(':').and_then(|(_, p)| p.parse().ok());
-            port = port.or(p.filter(|p| *p != 0u16));
-        }
+        port = port.or_else(|| listen_port(u));
         if u.kind == lt_alert_kind_LT_ALERT_TORRENT_CHECKED {
             checked += 1;
         }
@@ -445,18 +454,26 @@ fn resume_data_neither_grants_nor_withholds_the_opt_in() {
 
 /// Seed mode's piece list was never hashed. An opted-in add clears seed mode,
 /// so it must not trust that list: it checks the payload, and has only the
-/// half of it that is right.
+/// half of it that is right. A file priority of 0 changes nothing: libtorrent
+/// clears seed mode for it as it reads the resume data, and keeps the list.
 #[test]
 fn an_opted_in_add_checks_what_seed_mode_resume_data_claims() {
     let torrent = payload_torrent("p");
-    for (in_resume, flags_set) in [(1, 0), (0, LT_TF_SEED_MODE)] {
-        let dir = Scratch::new(&format!("claim-{in_resume}"));
+    let cases = [
+        (1, 0, ""),
+        (0, LT_TF_SEED_MODE, ""),
+        (1, 0, "13:file_priorityli0ee"),
+    ];
+    for (case, (in_resume, flags_set, priority)) in cases.into_iter().enumerate() {
+        let dir = Scratch::new(&format!("claim-{case}"));
         let mut half = payload();
         half[LEN / 2..].fill(0);
         std::fs::write(dir.0.join("p"), &half).unwrap();
         let mut resume = Vec::new();
         resume.extend_from_slice(b"d11:file-format22:libtorrent resume file");
-        resume.extend_from_slice(b"12:file-versioni1e9:info-hash20:");
+        resume.extend_from_slice(b"12:file-versioni1e");
+        resume.extend_from_slice(priority.as_bytes());
+        resume.extend_from_slice(b"9:info-hash20:");
         resume.extend_from_slice(&v1_hash(&torrent));
         // Not paused: libtorrent takes an absent key as paused, and a paused
         // torrent checks nothing.
@@ -471,9 +488,210 @@ fn an_opted_in_add_checks_what_seed_mode_resume_data_claims() {
         })
         .expect("the payload is checked");
         assert_downloads(s, h);
-        assert_eq!(counters(s, h).total_done, LEN as u64 / 2);
+        assert_eq!(counters(s, h).total_done, LEN as u64 / 2, "case {case}");
         unsafe { lt_session_destroy(s) };
     }
+}
+
+/// A peer claiming every piece, its messages written by hand so that what it
+/// sends is exact.
+struct RawPeer(TcpStream);
+
+impl RawPeer {
+    fn connect(port: u16, infohash: &[u8; 20]) -> Self {
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut hello = b"\x13BitTorrent protocol\0\0\0\0\0\0\0\0".to_vec();
+        hello.extend_from_slice(infohash);
+        hello.extend_from_slice(b"-XX0001-abcdefghijkl");
+        tcp.write_all(&hello).unwrap();
+        let mut theirs = [0; 68];
+        tcp.read_exact(&mut theirs).unwrap();
+        let mut peer = Self(tcp);
+        // A bitfield of all 8 pieces, then an unchoke.
+        peer.send(5, &[0xff]);
+        peer.send(1, &[]);
+        peer
+    }
+
+    fn send(&mut self, id: u8, body: &[u8]) {
+        let mut msg = (body.len() as u32 + 1).to_be_bytes().to_vec();
+        msg.push(id);
+        msg.extend_from_slice(body);
+        self.0.write_all(&msg).unwrap();
+    }
+
+    /// The piece the session's next request names. A piece is one block.
+    fn requested(&mut self) -> u32 {
+        loop {
+            let mut len = [0; 4];
+            self.0.read_exact(&mut len).unwrap();
+            let mut msg = vec![0; u32::from_be_bytes(len) as usize];
+            self.0.read_exact(&mut msg).unwrap();
+            if msg.first() == Some(&6) {
+                return u32::from_be_bytes(msg[1..5].try_into().unwrap());
+            }
+        }
+    }
+
+    fn send_piece(&mut self, piece: u32, byte: u8) {
+        let mut body = piece.to_be_bytes().to_vec();
+        body.extend_from_slice(&[0; 4]);
+        body.resize(8 + PIECE_LEN, byte);
+        self.send(7, &body);
+    }
+}
+
+/// What a torrent received and threw away, each cause in its own counter: one
+/// good piece sent four times, three of them redundant, then a corrupt piece.
+#[test]
+fn the_counters_tell_redundant_failed_and_current_bytes_apart() {
+    let dir = Scratch::new("waste");
+    let s = make_session();
+    let torrent = payload_torrent("p");
+    let h = add(s, &torrent, &dir, 0, true).unwrap();
+    // A peer that connects before the torrent has checked is turned away.
+    let (mut port, mut checked) = (None, false);
+    let port = wait_for(s, |u| {
+        port = port.or_else(|| listen_port(u));
+        checked |= u.kind == lt_alert_kind_LT_ALERT_TORRENT_CHECKED;
+        port.filter(|_| checked)
+    })
+    .expect("the session listens and has checked the torrent");
+    let mut peer = RawPeer::connect(port, &v1_hash(&torrent));
+    let good = peer.requested();
+    for _ in 0..4 {
+        peer.send_piece(good, b'Z');
+    }
+    let bad = peer.requested();
+    assert_ne!(bad, good);
+    peer.send_piece(bad, b'X');
+
+    let piece = PIECE_LEN as u64;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut peak = 0;
+    loop {
+        let c = counters(s, h);
+        // The rate falls once the peer stops sending; no total does.
+        let rate = c.download_payload_rate;
+        if c.failed_bytes == piece && rate > 0 && rate < peak {
+            assert_eq!(c.redundant_bytes, 3 * piece);
+            assert_eq!(c.total_payload_download, 5 * piece);
+            break;
+        }
+        peak = peak.max(rate);
+        assert!(Instant::now() < deadline, "{c:?}, peak {peak}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    unsafe { lt_session_destroy(s) };
+}
+
+/// libtorrent zeroes what the header says it zeroes when announcing restarts,
+/// and keeps the lifetime total.
+#[test]
+fn a_resume_after_a_pause_zeroes_what_counts_since_announcing() {
+    let seed_dir = Scratch::new("zero-seed");
+    let dir = Scratch::new("zero");
+    let (seed, port) = seeder(&["p"], &seed_dir);
+    let s = make_session();
+    let h = add(s, &payload_torrent("p"), &dir, 0, true).unwrap();
+    let totalled = pump(s, h, port, || {
+        counters(s, h).all_time_download >= LEN as u64
+    });
+    assert!(totalled, "{:?}", counters(s, h));
+    unsafe { lt_session_destroy(seed) };
+    assert!(counters(s, h).total_payload_download >= LEN as u64);
+
+    assert_eq!(unsafe { lt_torrent_pause(s, h) }, LT_OK as i32);
+    assert_eq!(unsafe { lt_torrent_resume(s, h) }, LT_OK as i32);
+    let c = counters(s, h);
+    assert_eq!(c.total_payload_download, 0);
+    assert_eq!((c.failed_bytes, c.redundant_bytes), (0, 0));
+    assert!(c.all_time_download >= LEN as u64);
+    unsafe { lt_session_destroy(s) };
+}
+
+fn unhex(hex: &str) -> Vec<u8> {
+    (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
+}
+
+/// A hybrid `.torrent` of [`payload`]'s first piece alone.
+fn hybrid_torrent(name: &str) -> Vec<u8> {
+    /// SHA-256 of one piece: the v2 root of a file of one block.
+    const ROOT: &str = "7f7d7f621694cdc133548e9a3eb50d7f1dfdf6abd00bef37d46d18bc7967a433";
+    let n = name.len();
+    let mut out =
+        format!("d4:infod9:file treed{n}:{name}d0:d6:lengthi{PIECE_LEN}e11:pieces root32:")
+            .into_bytes();
+    out.extend_from_slice(&unhex(ROOT));
+    out.extend_from_slice(format!("eee6:lengthi{PIECE_LEN}e12:meta versioni2e").as_bytes());
+    out.extend_from_slice(
+        format!("4:name{n}:{name}12:piece lengthi{PIECE_LEN}e6:pieces20:").as_bytes(),
+    );
+    out.extend_from_slice(&unhex(PIECE_SHA1));
+    out.extend_from_slice(b"e12:piece layersdee");
+    out
+}
+
+/// A v2-only magnet is registered under its truncated v2 hash, and a later add
+/// under the v1 hash its metadata proved, with a second id. That add, made
+/// without the opt-in, still ends the one the first id was given.
+#[test]
+fn the_opt_in_ends_under_whichever_id_the_torrent_has() {
+    let seed_dir = Scratch::new("hybrid-seed");
+    let torrent = hybrid_torrent("p");
+    let seed = make_session();
+    keep_idle_connections(seed);
+    std::fs::write(seed_dir.0.join("p"), &payload()[..PIECE_LEN]).unwrap();
+    add(seed, &torrent, &seed_dir, 0, false).unwrap();
+    let port = wait_for(seed, listen_port).expect("the seeder listens");
+
+    let mut hashes: lt_info_hashes = unsafe { std::mem::zeroed() };
+    let mut err = [0 as c_char; 512];
+    let rc = unsafe {
+        lt_torrent_info_hashes(
+            torrent.as_ptr(),
+            torrent.len(),
+            &mut hashes,
+            err.as_mut_ptr(),
+            512,
+        )
+    };
+    assert_eq!(rc, LT_OK as i32, "{}", c_buf(&err));
+    assert_eq!((hashes.has_v1, hashes.has_v2), (1, 1));
+    let uri = CString::new(format!("magnet:?xt=urn:btmh:1220{}", hex_of(&hashes.v2))).unwrap();
+
+    let dir = Scratch::new("hybrid");
+    let s = make_session();
+    keep_idle_connections(s);
+    let mut ih = [0u8; 20];
+    let magnet = unsafe {
+        lt_add_torrent_magnet_download(
+            s,
+            uri.as_ptr(),
+            dir.c_path().as_ptr(),
+            0,
+            ih.as_mut_ptr(),
+            err.as_mut_ptr(),
+            512,
+        )
+    };
+    assert_ne!(magnet, 0, "{}", c_buf(&err));
+    assert_eq!(ih, hashes.v2[..20]);
+    let fetched = pump(s, magnet, port, || details(s, magnet).has_metadata == 1);
+    assert!(fetched, "the magnet fetches its metadata");
+
+    let resume = resume_for(&hashes.v1, false);
+    let second = add_resume(s, &resume, &torrent, &dir, 0, false).unwrap();
+    assert_ne!(second, magnet, "the key changed, so the id did");
+    assert_never_downloads(s, second);
+    for h in [magnet, second] {
+        assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_ERR);
+    }
+    unsafe { lt_session_destroy(s) };
+    unsafe { lt_session_destroy(seed) };
 }
 
 /// A magnet takes the opt-in too, and every opted-in add still drops the web

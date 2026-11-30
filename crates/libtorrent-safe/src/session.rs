@@ -835,7 +835,8 @@ impl Session {
     }
 
     /// Test-only: the payload bytes torrent `h` has received from peers since
-    /// it was added to this session (libtorrent's `total_payload_download`).
+    /// it last started announcing (libtorrent's `total_payload_download`,
+    /// which a resume after a pause, or a recheck, zeroes).
     ///
     /// How a test shows that no torrent added without the download opt-in
     /// downloads; [`Session::download_counters`] reads the same field.

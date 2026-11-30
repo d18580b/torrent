@@ -391,10 +391,23 @@ struct lt_session {
         return download_ids.count(id) != 0;
     }
 
-    // Returns whether `id` had opted in.
-    bool revoke_download(std::uintptr_t id) {
+    // Returns whether torrent `h` had opted in, under any of its ids. A v2-only
+    // magnet whose metadata proves hybrid changes torrent_key, so a later add
+    // of it registers a second id for the torrent that opted in under the
+    // first.
+    bool revoke_download(const lt::torrent_handle& h) {
         std::lock_guard<std::mutex> lk(handle_mutex);
-        return download_ids.erase(id) != 0;
+        bool revoked = false;
+        for (auto it = download_ids.begin(); it != download_ids.end();) {
+            auto const stored = handles_by_id.find(*it);
+            if (stored != handles_by_id.end() && stored->second == h) {
+                it = download_ids.erase(it);
+                revoked = true;
+            } else {
+                ++it;
+            }
+        }
+        return revoked;
     }
 };
 

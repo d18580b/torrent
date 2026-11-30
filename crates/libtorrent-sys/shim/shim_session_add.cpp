@@ -551,7 +551,7 @@ lt_handle finish_add(lt_session* s, lt::torrent_handle const& h, bool download,
     auto const id = s->register_handle(h, /*authoritative=*/true);
     if (download) {
         s->opt_in_download(id);
-    } else if (s->revoke_download(id)) {
+    } else if (s->revoke_download(h)) {
         enforce_no_download_live(h);
     }
     return id;
@@ -601,6 +601,19 @@ lt_handle add_torrent_magnet(lt_session* s,
     LT_SHIM_CATCH(err_out, err_len, 0)
 }
 
+// Whether the resume data itself carries seed mode, decoded under the limits
+// read_resume_data decodes it with. Any integer but 0 counts, as there.
+bool resume_says_seed_mode(lt::span<char const> resume)
+{
+    lt::load_torrent_limits const cfg{};
+    lt::error_code ec;
+    lt::bdecode_node const rd = lt::bdecode(resume, ec, nullptr,
+                                            cfg.max_decode_depth,
+                                            cfg.max_decode_tokens);
+    return !ec && rd.type() == lt::bdecode_node::dict_t
+        && rd.dict_find_int_value("seed_mode", 0) != 0;
+}
+
 lt_handle add_torrent_resume(lt_session* s,
                              const uint8_t* resume_buf, size_t resume_len,
                              const uint8_t* torrent_buf, size_t torrent_len,
@@ -612,8 +625,8 @@ lt_handle add_torrent_resume(lt_session* s,
     if (!s || !resume_buf) { set_err(err_out, err_len, "null arg"); return 0; }
     LT_SHIM_TRY
     lt::error_code ec;
-    lt::add_torrent_params atp = lt::read_resume_data(
-        lt::span<char const>(reinterpret_cast<const char*>(resume_buf), resume_len), ec);
+    lt::span<char const> const resume(reinterpret_cast<const char*>(resume_buf), resume_len);
+    lt::add_torrent_params atp = lt::read_resume_data(resume, ec);
     if (ec) { set_err(err_out, err_len, ec.message()); return 0; }
 
     // Resume data only carries the info dict when save_resume_data was called
@@ -632,8 +645,10 @@ lt_handle add_torrent_resume(lt_session* s,
     // each piece only as it first serves it. Out of seed mode libtorrent would
     // take that list as pieces it has verified, and never hash or fetch any of
     // them, so an add that clears seed mode drops it: whatever is on disk is
-    // checked in full instead.
-    if (download && ((atp.flags & lt::torrent_flags::seed_mode)
+    // checked in full instead. The resume data is asked rather than atp.flags:
+    // read_resume_data clears seed mode itself when a file priority is 0, and
+    // keeps the list.
+    if (download && (resume_says_seed_mode(resume)
                      || (flags_set & LT_TF_SEED_MODE))) {
         atp.have_pieces.clear();
         atp.verified_pieces.clear();

@@ -48,8 +48,12 @@ pub struct TorrentFile {
 /// said otherwise, as `Session::download_counters` reads it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DownloadCounters {
-    /// Received from peers since the torrent was added to this session,
-    /// protocol overhead included.
+    /// Received from peers since the torrent last started announcing,
+    /// protocol overhead included. libtorrent zeroes this,
+    /// `total_payload_download`, `failed_bytes` and `redundant_bytes` each
+    /// time announcing restarts in the same session, as when a pause ends or
+    /// a recheck completes, so a caller summing any of them must expect it to
+    /// fall.
     pub total_download: u64,
     /// The payload part of `total_download`.
     pub total_payload_download: u64,
@@ -61,9 +65,11 @@ pub struct DownloadCounters {
     pub total_wanted: u64,
     /// How much of `total_wanted` the torrent has.
     pub total_wanted_done: u64,
-    /// Received in pieces that failed their hash, since the add.
+    /// Received in pieces that failed their hash. Zeroed when
+    /// `total_download` is.
     pub failed_bytes: u64,
-    /// Received though the torrent already had it, since the add.
+    /// Received though the torrent already had it or never asked for it.
+    /// Zeroed when `total_download` is.
     pub redundant_bytes: u64,
     /// Payload bytes per second now.
     pub download_payload_rate: u64,

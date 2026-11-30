@@ -617,8 +617,11 @@ void        lt_torrent_details_free(struct lt_torrent_details* d);
  * (failed_bytes and redundant_bytes: total_failed_bytes and
  * total_redundant_bytes). */
 struct lt_download_counters {
-    /* Received from peers since the torrent was added to this session:
-     * protocol overhead included, and payload alone. */
+    /* Received from peers since the torrent last started announcing:
+     * protocol overhead included, and payload alone. libtorrent zeroes these
+     * two, failed_bytes and redundant_bytes each time announcing restarts in
+     * the same session, as when a pause ends or a recheck completes, so a
+     * caller summing any of them must expect it to fall. */
     uint64_t total_download;
     uint64_t total_payload_download;
     /* Payload received over the torrent's whole life; resume data keeps it. */
@@ -629,7 +632,8 @@ struct lt_download_counters {
     uint64_t total_wanted;
     uint64_t total_wanted_done;
     /* Received and thrown away: a piece that failed its hash, and data the
-     * torrent already had. Both since the add to this session. */
+     * torrent already had or never asked for. Both zeroed when
+     * total_download is. */
     uint64_t failed_bytes;
     uint64_t redundant_bytes;
     /* Payload bytes/sec now. */
@@ -825,8 +829,9 @@ int         lt_test_connect_peer(lt_session* s, lt_handle h,
                                  const char* ip, uint16_t port);
 
 /* Write torrent `h`'s `total_payload_download` to *out: the payload bytes it
- * has received from peers since it was added to this session, protocol
- * overhead and metadata excluded. Blocks on the session's thread. LT_OK, or
+ * has received from peers since it last started announcing (a resume after a
+ * pause, or a recheck, zeroes it), protocol overhead and metadata excluded.
+ * Blocks on the session's thread. LT_OK, or
  * LT_ERR for a null argument or an unknown handle (*out untouched). */
 int         lt_test_total_payload_download(lt_session* s, lt_handle h,
                                            uint64_t* out);

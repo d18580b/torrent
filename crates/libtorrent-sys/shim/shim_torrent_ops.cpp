@@ -113,7 +113,7 @@ extern "C" int lt_torrent_enforce_no_download(lt_session* s, lt_handle h) {
     if (!th.is_valid()) return LT_ERR;
     // It takes no flags, so it can only ever narrow what the torrent may do.
     // The opt-in goes first, so a throw below cannot leave it standing.
-    s->revoke_download(h);
+    s->revoke_download(th);
     enforce_no_download_live(th);
     return LT_OK;
     LT_SHIM_CATCH(nullptr, 0, LT_ERR)
