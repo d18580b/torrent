@@ -13,6 +13,7 @@ use crate::apply::test_support::assign;
 use crate::apply::test_support::engine_and_state;
 use crate::apply::test_support::failed;
 use crate::apply::test_support::long_rel_path;
+use crate::apply::test_support::plan_state;
 use crate::apply::test_support::relocate_plan;
 use crate::apply::test_support::service;
 use crate::apply::test_support::unclaimed_loaded;
@@ -1161,26 +1162,74 @@ fn an_unreadable_file_list_after_a_move_is_an_unknown_outcome() {
     }
 }
 
+/// A torrent removed mid-move gets no report: the wait ends at once, with
+/// the outcome unknown.
 #[test]
-fn a_storage_move_libtorrent_never_reports_on_is_unknown_not_failed() {
+fn a_storage_move_whose_torrent_is_removed_is_unknown_not_failed() {
     let state = StateMap::new();
     let hash = libtorrent_safe::InfoHash([3; 20]);
-    match await_storage_move_within(
-        &state,
-        &hash,
-        "/w",
-        "/x",
-        std::time::Duration::ZERO,
-        STORAGE_MOVE_STOP_GRACE,
-        &|| false,
-    ) {
-        Err(StepFailure::Unknown(e)) => {
+    match await_storage_move(&state, &hash, "/w", "/x", &|| None, &|| false) {
+        Err(MoveFailure::Step(StepFailure::Unknown(e))) => {
             assert!(e.contains("outcome unknown"), "{e}");
             assert_names_the_unknown_outcome_remedy(&e);
         }
-        Err(StepFailure::Failed(e)) => panic!("recorded as failed: {e}"),
-        Ok(p) => panic!("reported moved to {p}"),
+        other => panic!("{other:?}"),
     }
+}
+
+/// A move that outlasts the deadline is waited for: one that lands after it
+/// is confirmed like any other, rather than left with nothing recorded.
+#[test]
+fn a_storage_move_that_lands_after_the_deadline_is_confirmed() {
+    let hash = libtorrent_safe::InfoHash([7; 20]);
+    let state = state_with(hash);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            state.update(&hash, |s| {
+                s.storage_move = Some(StorageMove::Moved {
+                    path: "/pool/new/T".into(),
+                })
+            });
+        });
+        let moved = await_storage_move_within(
+            &state,
+            &hash,
+            "/pool/old/T",
+            "/pool/new/T",
+            std::time::Duration::ZERO,
+            STORAGE_MOVE_STOP_GRACE,
+            // Still where it was, as a session mid-move says.
+            &|| Some("/pool/old/T".to_owned()),
+            &|| false,
+        );
+        assert!(
+            matches!(moved, Ok(ref p) if p == "/pool/new/T"),
+            "{moved:?}"
+        );
+    });
+}
+
+/// The report of a move can be dropped. Past the deadline the session is
+/// asked, and its save path, which only a done move changes, is the verdict.
+#[test]
+fn a_storage_move_whose_report_was_dropped_is_confirmed_by_the_session() {
+    let hash = libtorrent_safe::InfoHash([8; 20]);
+    let state = state_with(hash);
+    let moved = await_storage_move_within(
+        &state,
+        &hash,
+        "/pool/old/T",
+        "/pool/new/T",
+        std::time::Duration::ZERO,
+        STORAGE_MOVE_STOP_GRACE,
+        &|| Some("/pool/new/T/".to_owned()),
+        &|| false,
+    );
+    assert!(
+        matches!(moved, Ok(ref p) if p == "/pool/new/T/"),
+        "{moved:?}"
+    );
 }
 
 /// A state map holding one torrent, at `hash`, with no move reported.
@@ -1217,9 +1266,10 @@ fn a_shutdown_cuts_off_a_storage_move_still_copying_as_unknown() {
         "/pool/new/T",
         STORAGE_MOVE_DEADLINE,
         std::time::Duration::ZERO,
+        &|| None,
         &|| true,
     ) {
-        Err(StepFailure::Unknown(e)) => {
+        Err(MoveFailure::CutOff(e)) => {
             assert!(
                 e.contains("shut down while libtorrent was still moving"),
                 "{e}"
@@ -1229,16 +1279,10 @@ fn a_shutdown_cuts_off_a_storage_move_still_copying_as_unknown() {
                 "{e}"
             );
             // The move may still finish after the cut-off and delete the
-            // source, so the remedy never presumes which copy is whole.
-            assert!(
-                e.contains("holds the complete payload before removing anything"),
-                "{e}"
-            );
-            assert!(!e.contains("remove what does not belong"), "{e}");
-            assert_names_the_unknown_outcome_remedy(&e);
+            // source, so nothing invites removing either copy.
+            assert!(e.contains("leave both as they are"), "{e}");
         }
-        Err(StepFailure::Failed(e)) => panic!("recorded as failed: {e}"),
-        Ok(p) => panic!("reported moved to {p}"),
+        other => panic!("{other:?}"),
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
@@ -1261,6 +1305,7 @@ fn a_storage_move_that_landed_is_recorded_done_even_under_a_shutdown() {
         "/pool/new/T",
         STORAGE_MOVE_DEADLINE,
         std::time::Duration::ZERO,
+        &|| None,
         &|| true,
     );
     assert!(matches!(moved, Ok(ref p) if p == "/pool/new/T"));
@@ -1290,10 +1335,225 @@ fn a_shutdown_gives_a_storage_move_its_grace_before_cutting_it_off() {
         "/pool/new/T",
         STORAGE_MOVE_DEADLINE,
         std::time::Duration::from_secs(30),
+        &|| None,
         &|| true,
     );
     landing.join().unwrap();
     assert!(matches!(moved, Ok(ref p) if p == "/pool/new/T"));
+}
+
+/// A shutdown that cuts a move off leaves its plan `applying` and its step
+/// `in_progress`: what the next boot's re-drive picks up.
+#[test]
+fn a_move_a_shutdown_cut_off_is_left_for_the_next_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    write(&root, "old/T/a.bin", 100);
+    let pool = service(dir.path(), true);
+    pool.scan().unwrap();
+    let ih = "ab".repeat(20);
+    let (plan_id, mock, source, state) = loaded_session(&pool, &root, &ih, &root.join("old"));
+    // Latched once the move is asked for, and past its grace from the second
+    // look on.
+    let stop = || moved_storage(&mock);
+    let out = apply(&pool, &source, &state, plan_id, &stop).unwrap();
+    assert_eq!(
+        (out.done, out.failed, out.status.as_str()),
+        (0, 0, "applying"),
+        "{out:?}"
+    );
+    let (status, steps) = plan_state(&pool, plan_id);
+    assert_eq!(
+        (status.as_str(), steps.as_slice()),
+        ("applying", &["in_progress".to_owned()][..])
+    );
+    let why = pool.with_store(|st| st.plan_steps(plan_id)).unwrap()[0]
+        .error
+        .clone();
+    assert!(why.unwrap().contains("The next boot"));
+}
+
+/// A relocate a dead process left `in_progress`, as the next boot's re-drive
+/// finds it: the plan `applying`, `T` loaded at `held_at`, and the payload
+/// wherever `place` puts it under the root. Re-drives it.
+fn redrive_interrupted(
+    dir: &Path,
+    held_at: &str,
+    place: impl FnOnce(&Path),
+) -> (Arc<PoolService>, i64, Arc<torrentd_engine::MockEngine>) {
+    let root = dir.join("pool");
+    write(&root, "old/T/a.bin", 100);
+    let pool = service(dir, true);
+    pool.scan().unwrap();
+    let ih = "ab".repeat(20);
+    let (plan_id, mock, source, state) = loaded_session(&pool, &root, &ih, &root.join(held_at));
+    pool.with_store(|s| {
+        s.claim_plan_for_apply(plan_id, false)?;
+        s.set_step_status(plan_id, 0, step_status::IN_PROGRESS, None)
+    })
+    .unwrap();
+    place(&root);
+    let hash = libtorrent_safe::InfoHash::from_hex(&ih).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // libtorrent's part: a move asked for lands at once.
+        let (done, state, mock, root) = (&done, &state, &mock, &root);
+        s.spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                if moved_storage(mock) {
+                    std::fs::create_dir_all(root.join("new")).unwrap();
+                    if root.join("old/T").exists() && !root.join("new/T").exists() {
+                        std::fs::rename(root.join("old/T"), root.join("new/T")).unwrap();
+                    }
+                    state.update(&hash, |t| {
+                        t.storage_move = Some(StorageMove::Moved {
+                            path: root.join("new").to_string_lossy().into_owned(),
+                        })
+                    });
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let plans = crate::apply::unfinished_at_boot(&pool);
+        crate::apply::recovery::resume_unfinished(&pool, &source, state, &plans, &|| false);
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    (pool, plan_id, mock)
+}
+
+/// Rename the payload under `root` to the destination, as a move that landed.
+fn land(root: &Path) {
+    std::fs::create_dir_all(root.join("new")).unwrap();
+    std::fs::rename(root.join("old/T"), root.join("new/T")).unwrap();
+}
+
+fn assert_settled(pool: &PoolService, plan_id: i64, dir: &Path) {
+    let (status, steps) = plan_state(pool, plan_id);
+    assert_eq!(
+        (status.as_str(), steps.as_slice()),
+        ("applied", &["done".to_owned()][..])
+    );
+    let base = pool
+        .with_store(|s| s.adoption_base(&"ab".repeat(20)))
+        .unwrap();
+    assert_eq!(base.map(|(_, b)| b), Some("new".to_owned()));
+    assert!(dir.join("pool/new/T/a.bin").exists());
+}
+
+/// A move that landed with nobody to record it is finished by the next boot:
+/// base recorded, payload and directories fsynced, the step done. A session
+/// still at the source is moved, which has libtorrent recheck what it finds.
+#[test]
+fn a_move_that_landed_across_a_restart_is_recorded_and_made_durable() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    fsat::FSYNCED.with_borrow_mut(Vec::clear);
+    let (pool, plan_id, mock) = redrive_interrupted(dir.path(), "old", land);
+    let synced = fsat::FSYNCED.take();
+    assert_settled(&pool, plan_id, dir.path());
+    assert!(moved_storage(&mock), "the session was left at the source");
+    for p in ["new/T/a.bin", "new/T", "new", ""] {
+        let md = std::fs::metadata(dir.path().join("pool").join(p)).unwrap();
+        assert!(
+            synced.contains(&(md.dev(), md.ino())),
+            "{p} was not fsynced"
+        );
+    }
+}
+
+/// A session whose resume data already names the destination is not moved.
+#[test]
+fn a_landed_move_whose_session_followed_it_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, mock) = redrive_interrupted(dir.path(), "new", land);
+    assert_settled(&pool, plan_id, dir.path());
+    assert!(!moved_storage(&mock), "{:?}", mock.calls());
+}
+
+/// A move that never started runs as if for the first time.
+#[test]
+fn an_interrupted_move_that_never_started_is_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, mock) = redrive_interrupted(dir.path(), "old", |_| {});
+    assert_settled(&pool, plan_id, dir.path());
+    assert!(moved_storage(&mock));
+}
+
+/// A payload not whole in exactly one place is for a human: a partial copy
+/// beside the source, a truncated file at the destination, or a file in both.
+#[test]
+fn an_interrupted_move_that_cannot_be_told_is_parked() {
+    for (what, len, keep_source) in [
+        ("a partial copy", 40, true),
+        ("a truncated file", 40, false),
+        ("a file in both", 100, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, plan_id, mock) = redrive_interrupted(dir.path(), "old", |root| {
+            write(root, "new/T/a.bin", len);
+            if !keep_source {
+                std::fs::remove_file(root.join("old/T/a.bin")).unwrap();
+            }
+        });
+        let (status, steps) = plan_state(&pool, plan_id);
+        assert_eq!(
+            (status.as_str(), steps.as_slice()),
+            ("failed", &["in_progress".to_owned()][..]),
+            "{what}"
+        );
+        assert!(!moved_storage(&mock), "{what}: {:?}", mock.calls());
+        let base = pool
+            .with_store(|s| s.adoption_base(&"ab".repeat(20)))
+            .unwrap();
+        assert_eq!(base.map(|(_, b)| b), Some("old".to_owned()), "{what}");
+    }
+}
+
+/// A landed move whose fsync fails is not journalled done.
+#[test]
+fn a_landed_move_that_cannot_be_made_durable_is_parked() {
+    let dir = tempfile::tempdir().unwrap();
+    fsat::FAIL_FSYNC.set(true);
+    let (pool, plan_id, _) = redrive_interrupted(dir.path(), "new", land);
+    fsat::FAIL_FSYNC.set(false);
+    let (status, steps) = plan_state(&pool, plan_id);
+    assert_eq!(
+        (status.as_str(), steps.as_slice()),
+        ("failed", &["in_progress".to_owned()][..])
+    );
+}
+
+/// A session holding the torrent in neither place is not moved from there.
+#[test]
+fn a_landed_move_whose_session_is_elsewhere_is_parked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, mock) = redrive_interrupted(dir.path(), "elsewhere", land);
+    assert_eq!(plan_state(&pool, plan_id).0, "failed");
+    assert!(!moved_storage(&mock));
+}
+
+/// An unowned directory's rename that outlived its process is recorded too.
+#[test]
+fn an_interrupted_rename_of_an_unowned_directory_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, src) = unowned_relocate(dir.path());
+    let dst = dir.path().join("pool/new");
+    pool.with_store(|s| {
+        s.claim_plan_for_apply(plan_id, false)?;
+        s.set_step_status(plan_id, 0, step_status::IN_PROGRESS, None)
+    })
+    .unwrap();
+    std::fs::rename(dir.path().join("pool/old"), &dst).unwrap();
+    assert!(!src.exists());
+    let (source, state) = engine_and_state();
+    let plans = crate::apply::unfinished_at_boot(&pool);
+    crate::apply::recovery::resume_unfinished(&pool, &source, &state, &plans, &|| false);
+    let (status, steps) = plan_state(&pool, plan_id);
+    assert_eq!(
+        (status.as_str(), steps.as_slice()),
+        ("applied", &["done".to_owned()][..])
+    );
 }
 
 #[test]

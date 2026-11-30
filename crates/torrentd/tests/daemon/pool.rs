@@ -1288,6 +1288,58 @@ fn a_cross_device_relocate_syncs_the_copy_before_it_removes_the_source() {
     child.stop();
 }
 
+/// A move that lands in a daemon killed before it could record it is
+/// recorded by the next boot: the plan ends `applied`, the torrent is served
+/// from the destination, and it verifies there.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_cross_device_relocate_that_lands_under_a_sigkill_is_recorded_at_the_next_boot() {
+    let lib = CrossDevice::new();
+    let log = DaemonLog::new(lib.tmp.path());
+    // The move stops inside the source's removal, so its report never comes.
+    let mut child = lib.traced(&log, &[("TRACE_HOLD", &lib.src())]);
+    let plan_id = lib.adopt_and_plan();
+    let addr = lib.addr.clone();
+    let path = format!("/v1/pool/plans/{plan_id}/apply");
+    let apply =
+        std::thread::spawn(move || try_http_as(&addr, "POST", &path, Some("{}"), "localhost"));
+    poll("the source to be removed", Duration::from_secs(60), || {
+        (!lib.src().exists()).then_some(())
+    });
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    // It was cut off by the kill, whatever it answers.
+    let _ = apply.join();
+
+    let child = lib.traced(&log, &[]);
+    let addr = &lib.addr;
+    let status = poll("the plan to be settled", Duration::from_secs(60), || {
+        let (code, body) = http(addr, "GET", &format!("/v1/pool/plans/{plan_id}"), None);
+        assert_eq!(code, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let status = v["status"].as_str().unwrap().to_owned();
+        (status != "applying").then_some(status)
+    });
+    assert_eq!(status, "applied");
+    let settled = settled_in(addr, &lib.ih, Duration::from_secs(60), |phase, progress| {
+        phase == "seeding" && progress == 1.0
+    });
+    assert!(settled.is_ok(), "settled as {settled:?}, not seeding");
+    let (_, body) = http(addr, "GET", &format!("/v1/torrents/{}", lib.ih), None);
+    let new = lib.dst().parent().unwrap().display().to_string();
+    assert!(body.contains(&new), "not served from {new}: {body}");
+    assert_eq!(std::fs::read(lib.dst()).unwrap(), lib.data);
+    child.stop();
+
+    // And it stays there: what was recorded is what the next boot loads.
+    let child = lib.traced(&log, &[]);
+    let settled = settled_in(addr, &lib.ih, Duration::from_secs(60), |phase, progress| {
+        phase == "seeding" && progress == 1.0
+    });
+    assert!(settled.is_ok(), "reloaded as {settled:?}, not seeding");
+    child.stop();
+}
+
 /// A copy that cannot be made durable fails the move, and the source stays.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent; run with --ignored"]

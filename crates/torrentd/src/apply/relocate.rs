@@ -34,7 +34,7 @@ pub(super) fn move_torrent(
     state: &StateMap,
     step: &PlanStepRow,
     stop: StopCheck<'_>,
-) -> Result<(), StepFailure> {
+) -> Result<(), MoveFailure> {
     let dst = step
         .dst
         .as_deref()
@@ -81,7 +81,7 @@ pub(super) fn move_torrent(
         if !matches!(moved, Err(StepFailure::Failed(_))) {
             record_new_base(pool, &infohash, Path::new(dst));
         }
-        return moved;
+        return Ok(moved?);
     };
     let engine = source
         .engine_for(&st.profile_id)
@@ -159,20 +159,206 @@ pub(super) fn move_torrent(
     // `move_storage` returns as soon as the move is queued. Treating that as
     // success reported a *failed* move as a completed plan step, and the
     // resume path then never retried it because the step said done.
-    let moved_to = await_storage_move(state, &hash, &step.src, dst, stop)?;
-    record_new_base(pool, &infohash, Path::new(&moved_to));
-    // The save path recorded beside the `.torrent` is where the boot scan
-    // re-adds a torrent whose resume file is lost; it follows the payload.
-    pool.record_save_path(&st.profile_id, &infohash, &moved_to);
+    let held_at = || session_save_path(&*engine, &st);
+    let moved_to = await_storage_move(state, &hash, &step.src, dst, &held_at, stop)?;
+    record_moved(pool, &st.profile_id, &infohash, &moved_to);
     // libtorrent serves from the new path either way, so the base and save
     // path above follow it; but a file it skipped is still at the source and
     // the step is not the move the plan asked for.
     left_behind(pool, &infohash, src, dst)?;
     arrived(&present, src, dst)?;
     present.extend(carry_part_files(parts, src, Path::new(dst))?);
-    // The executor journals the step done as soon as this returns, and
-    // across devices libtorrent has already removed the source.
-    make_durable(&present, src, Path::new(dst), root)
+    // Across devices the shim made each copy durable before libtorrent
+    // removed its source. A rename has nothing behind it yet, and the
+    // executor journals the step done as soon as this returns.
+    Ok(make_durable(&present, src, Path::new(dst), root)?)
+}
+
+/// How a relocate step did not succeed.
+#[derive(Debug)]
+pub(super) enum MoveFailure {
+    /// As any step's.
+    Step(StepFailure),
+    /// A shutdown ended the wait while libtorrent was still moving the
+    /// payload. The step stays `in_progress` and the plan `applying`: the
+    /// next boot's re-drive settles it ([`settle_interrupted`]).
+    CutOff(String),
+}
+
+impl From<StepFailure> for MoveFailure {
+    fn from(e: StepFailure) -> Self {
+        MoveFailure::Step(e)
+    }
+}
+
+impl From<String> for MoveFailure {
+    fn from(e: String) -> Self {
+        MoveFailure::Step(e.into())
+    }
+}
+
+impl From<&str> for MoveFailure {
+    fn from(e: &str) -> Self {
+        MoveFailure::Step(e.into())
+    }
+}
+
+/// Where the session of `st` says it holds the torrent, if it can say.
+fn session_save_path(
+    engine: &dyn torrentd_engine::TorrentEngine,
+    st: &torrentd_engine::TorrentState,
+) -> Option<String> {
+    engine.torrent_details(st.handle).ok().map(|d| d.save_path)
+}
+
+/// Record `dir` as where `infohash`'s payload now is: its adoption base, and
+/// the save path beside its `.torrent`, where the boot scan re-adds a torrent
+/// whose resume file is lost.
+fn record_moved(
+    pool: &PoolService,
+    profile: &torrentd_engine::ProfileId,
+    infohash: &str,
+    dir: &str,
+) {
+    record_new_base(pool, infohash, Path::new(dir));
+    pool.record_save_path(profile, infohash, dir);
+}
+
+/// What the disk says became of a relocate step a previous process left
+/// `in_progress`.
+#[derive(Debug)]
+pub(super) enum Interrupted {
+    /// The payload is at the destination, recorded there and durable.
+    Landed,
+    /// Nothing moved: the step can run as if it never started.
+    NotMoved,
+    /// A shutdown came first; the step stays as it is for the next boot.
+    Stopped,
+    /// Neither can be shown. A human has to look.
+    Unknown(String),
+}
+
+/// Settle a relocate step the process that ran it did not live to record.
+///
+/// libtorrent removes a source only once every file is copied, and the shim
+/// makes a copy durable before that, so a destination holding every file at
+/// its full size, with nothing left at the source, is a move that landed. It
+/// is finished here as [`move_torrent`] would have: recorded, checked and
+/// made durable. Where the session still holds the torrent at the source (the
+/// move's resume data was never saved), it is moved to the destination, where
+/// libtorrent finds every file there already and rechecks them.
+///
+/// A source still whole, with nothing at the destination, never moved.
+/// Anything between is not guessed at.
+pub(super) fn settle_interrupted(
+    pool: &PoolService,
+    source: &Arc<dyn AlertSource>,
+    state: &StateMap,
+    step: &PlanStepRow,
+    stop: StopCheck<'_>,
+) -> Interrupted {
+    match settle(pool, source, state, step, stop) {
+        Ok(settled) => settled,
+        Err(MoveFailure::CutOff(_)) => Interrupted::Stopped,
+        Err(MoveFailure::Step(StepFailure::Failed(e) | StepFailure::Unknown(e))) => {
+            Interrupted::Unknown(e)
+        }
+    }
+}
+
+fn settle(
+    pool: &PoolService,
+    source: &Arc<dyn AlertSource>,
+    state: &StateMap,
+    step: &PlanStepRow,
+    stop: StopCheck<'_>,
+) -> Result<Interrupted, MoveFailure> {
+    let dst = step
+        .dst
+        .as_deref()
+        .ok_or("move_torrent step has no destination")?;
+    let (src_dir, dst_dir) = (Path::new(&step.src), Path::new(dst));
+    let root = managed_root_of(pool, dst_dir)
+        .ok_or_else(|| format!("destination {dst} is outside every managed root"))?;
+    // At the destination where the base was recorded before the process died.
+    let infohash =
+        torrent_at(pool, src_dir).or_else(|e| torrent_at(pool, dst_dir).map_err(|_| e))?;
+    let files: Vec<_> = pool
+        .with_store(|s| s.torrent_files(&infohash))
+        .map_err(|e| format!("could not read torrent {infohash}'s file list: {e}"))?
+        .into_iter()
+        .filter(|f| f.is_on_disk())
+        .collect();
+    let whole = |dir: &Path| {
+        files.iter().all(|f| {
+            dir.join(&f.rel_path)
+                .symlink_metadata()
+                .is_ok_and(|md| md.is_file() && md.len() == f.size)
+        })
+    };
+    let none = |dir: &Path| {
+        files.iter().all(|f| {
+            matches!(
+                dir.join(&f.rel_path).symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        })
+    };
+    if files.is_empty() {
+        return Err(format!("torrent {infohash} has no files to look for").into());
+    }
+    if whole(src_dir) && none(dst_dir) {
+        return Ok(Interrupted::NotMoved);
+    }
+    if !(whole(dst_dir) && none(src_dir)) {
+        return Err(format!(
+            "the payload is not whole in exactly one of {} and {dst}",
+            src_dir.display()
+        )
+        .into());
+    }
+    let mut present: Vec<String> = files.into_iter().map(|f| f.rel_path).collect();
+
+    let hash = libtorrent_safe::InfoHash::from_hex(&infohash).ok_or("bad infohash")?;
+    let Some(st) = state.get(&hash) else {
+        // As in `move_torrent`: only a directory nothing owns was renamed by
+        // torrentd. A torrent whose profile did not load has a session's
+        // record of the source that cannot be brought along from here.
+        if let Some(why) = pool.unloaded_owner(&infohash)? {
+            return Err(format!("torrent {infohash} is not loaded, but {why}").into());
+        }
+        record_new_base(pool, &infohash, dst_dir);
+        make_durable(&present, src_dir, dst_dir, root)?;
+        return Ok(Interrupted::Landed);
+    };
+    let engine = source
+        .engine_for(&st.profile_id)
+        .ok_or("no engine for the torrent's profile")?;
+    let held_at = session_save_path(&*engine, &st)
+        .ok_or_else(|| format!("could not read where the session holds torrent {infohash}"))?;
+    if !same_directory(Path::new(&held_at), dst_dir) {
+        if !same_directory(Path::new(&held_at), src_dir) {
+            return Err(format!(
+                "the session serves torrent {infohash} from {held_at}, which is neither {} \
+                 nor {dst}",
+                src_dir.display()
+            )
+            .into());
+        }
+        state.update(&hash, |s| s.storage_move = Some(StorageMove::Pending));
+        engine
+            .move_storage(st.handle, dst, MoveFlags::DontReplace)
+            .map_err(|e| e.to_string())?;
+        let held_at = || session_save_path(&*engine, &st);
+        await_storage_move(state, &hash, &step.src, dst, &held_at, stop)?;
+    }
+    record_moved(pool, &st.profile_id, &infohash, dst);
+    let parts = pool
+        .with_store(|s| s.part_file_names(&infohash))
+        .map_err(|e| format!("could not read torrent {infohash}'s part file names: {e}"))?;
+    present.extend(carry_part_files(parts, src_dir, dst_dir)?);
+    make_durable(&present, src_dir, dst_dir, root)?;
+    Ok(Interrupted::Landed)
 }
 
 /// Move whichever part file in `names` the storage move left at `src` to
@@ -440,12 +626,14 @@ fn record_new_base(pool: &PoolService, infohash: &str, dir: &Path) {
     }
 }
 
-/// How long to wait for `storage_moved_alert` before giving up on a verdict.
+/// How long a move may go unreported before the session itself is asked
+/// where it holds the torrent, and how often after that.
 ///
-/// A move inside one filesystem is a rename and lands almost immediately;
-/// across filesystems libtorrent copies, which is bounded by the payload size.
-/// Timing out is not a failure — it means the verdict is still unknown, which
-/// is reported as such rather than guessed either way.
+/// Not a limit on the move. One inside one filesystem is a rename and lands
+/// almost immediately; across filesystems libtorrent copies, for as long as
+/// the payload takes, and a wait that gave up on it left a move that then
+/// landed with nothing recorded. Asking the session is for the report that
+/// was dropped: its save path changes only once the move is done.
 const STORAGE_MOVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 const STORAGE_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -459,16 +647,18 @@ const STORAGE_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(
 const STORAGE_MOVE_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Block until libtorrent reports the move from `src` done or failed, the
-/// deadline runs out, or a shutdown latched in `stop` outlasts
-/// [`STORAGE_MOVE_STOP_GRACE`]. `Ok` carries the save path libtorrent
-/// reported.
+/// session says it holds the torrent at `dst` (`held_at`, asked every
+/// [`STORAGE_MOVE_DEADLINE`]), the torrent is removed, or a shutdown latched
+/// in `stop` outlasts [`STORAGE_MOVE_STOP_GRACE`]. `Ok` carries the save path
+/// libtorrent reported.
 fn await_storage_move(
     state: &StateMap,
     hash: &libtorrent_safe::InfoHash,
     src: &str,
     dst: &str,
+    held_at: &dyn Fn() -> Option<String>,
     stop: StopCheck<'_>,
-) -> Result<String, StepFailure> {
+) -> Result<String, MoveFailure> {
     await_storage_move_within(
         state,
         hash,
@@ -476,10 +666,12 @@ fn await_storage_move(
         dst,
         STORAGE_MOVE_DEADLINE,
         STORAGE_MOVE_STOP_GRACE,
+        held_at,
         stop,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn await_storage_move_within(
     state: &StateMap,
     hash: &libtorrent_safe::InfoHash,
@@ -487,14 +679,25 @@ fn await_storage_move_within(
     dst: &str,
     within: std::time::Duration,
     stop_grace: std::time::Duration,
+    held_at: &dyn Fn() -> Option<String>,
     stop: StopCheck<'_>,
-) -> Result<String, StepFailure> {
-    let deadline = std::time::Instant::now() + within;
+) -> Result<String, MoveFailure> {
+    let started = std::time::Instant::now();
+    let mut ask_at = started + within;
     // When the grace a latched shutdown gives the move runs out; `None`
     // until the latch is seen.
     let mut cut_off_at: Option<std::time::Instant> = None;
     loop {
-        match state.get(hash).and_then(|s| s.storage_move) {
+        // No report can arrive for a torrent that is gone.
+        let Some(torrent) = state.get(hash) else {
+            return Err(StepFailure::Unknown(format!(
+                "outcome unknown: the torrent was removed while libtorrent was moving the \
+                 payload from {src} to {dst}. {}",
+                unknown_outcome_remedy(src, Some(dst)),
+            ))
+            .into());
+        };
+        match torrent.storage_move {
             Some(StorageMove::Moved { path }) => {
                 info!(
                     target: "torrentd::pool::apply",
@@ -507,7 +710,8 @@ fn await_storage_move_within(
             Some(StorageMove::Failed { message }) => {
                 return Err(StepFailure::Failed(format!(
                     "libtorrent could not move the payload to {dst}: {message}"
-                )));
+                ))
+                .into());
             }
             _ => {}
         }
@@ -533,22 +737,36 @@ fn await_storage_move_within(
                 infohash = %hash,
                 src,
                 dst,
-                "shutting down while libtorrent is still moving the payload; the move \
-                 is cut off and its step's outcome is unknown",
+                "shutting down while libtorrent is still moving the payload; the wait is \
+                 cut off, and the next boot settles the step by where the payload is",
             );
-            return Err(StepFailure::Unknown(format!(
+            return Err(MoveFailure::CutOff(format!(
                 "outcome unknown: the daemon shut down while libtorrent was still moving the \
-                 payload from {src} to {dst}, so the wait for it was cut off. {}",
-                unknown_outcome_remedy(src, Some(dst)),
+                 payload from {src} to {dst}, so the wait for it was cut off. The next boot \
+                 finds where the payload is and settles the step; leave both as they are \
+                 until then"
             )));
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(StepFailure::Unknown(format!(
-                "outcome unknown: libtorrent has not reported the move to {dst} after {}s, \
-                 and may still be copying. {}",
-                within.as_secs(),
-                unknown_outcome_remedy(src, Some(dst)),
-            )));
+        if std::time::Instant::now() >= ask_at {
+            match held_at() {
+                Some(path) if same_directory(Path::new(&path), Path::new(dst)) => {
+                    info!(
+                        target: "torrentd::pool::apply",
+                        infohash = %hash,
+                        save_path = %path,
+                        "storage move confirmed by the session; its report never came",
+                    );
+                    return Ok(path);
+                }
+                _ => info!(
+                    target: "torrentd::pool::apply",
+                    infohash = %hash,
+                    dst,
+                    waited_secs = started.elapsed().as_secs(),
+                    "libtorrent is still moving the payload",
+                ),
+            }
+            ask_at = std::time::Instant::now() + within;
         }
         std::thread::sleep(STORAGE_MOVE_POLL);
     }
