@@ -458,6 +458,42 @@ fn another_profiles_quiet_disk_settles_nothing_here() {
     assert_eq!(w.download(h).unwrap().stage, DownloadStage::Flushing);
 }
 
+/// The session's own statistics, by the index this libtorrent gives them:
+/// only a finished download moves on, and only while nothing is queued.
+#[test]
+fn quiet_session_statistics_move_only_finished_downloads_on() {
+    let w = World::new();
+    let (done, fetching) = (w.add(1), w.add(2));
+    w.has(done, SIZE);
+    w.finished(done);
+    let i = libtorrent_safe::session_stats_metric_index("disk.queued_write_bytes").unwrap();
+    let mut counters = vec![0; i + 1];
+    counters[i] = 1;
+    on_session_stats(&counters, &w.ctx());
+    assert_eq!(w.download(done).unwrap().stage, DownloadStage::Flushing);
+    counters[i] = 0;
+    on_session_stats(&counters, &w.ctx());
+    assert_eq!(
+        w.download(done).unwrap().stage,
+        DownloadStage::Saving { accepted: false }
+    );
+    assert_eq!(w.download(fetching).unwrap().stage, DownloadStage::Fetching);
+}
+
+/// Missing pieces it is not taking read incomplete, as any torrent's do, and
+/// only a torrent libtorrent reports downloading can have lost an alert.
+#[test]
+fn a_download_that_is_not_taking_reads_incomplete() {
+    let w = World::new();
+    let h = w.add(1);
+    w.status(h, 1, TorrentFlags::UPLOAD_MODE);
+    assert!(w.download(h).unwrap().is_taking());
+    w.state
+        .update_download(&p(), h, |d| d.stopped = Some(WriteStop::Refused));
+    w.status(h, 3, TorrentFlags::UPLOAD_MODE);
+    assert_eq!(w.phase(h), TorrentPhase::Incomplete);
+}
+
 /// Completion by its status alone, for a finished alert an overflow dropped.
 #[test]
 fn a_finished_status_completes_too() {
