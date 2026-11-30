@@ -1,0 +1,651 @@
+//! Download intent: which torrents may take payload from peers, and how far
+//! each has got.
+//!
+//! Every torrent the daemon adds is in upload mode unless it was added through
+//! this module. An opted-in torrent has three records, and all must agree
+//! before it downloads:
+//!
+//! * the shim's own opt-in, for the torrent's life in its session;
+//! * a [`Download`] in the state map, which the alert loop's handlers read to
+//!   leave the torrent out of upload mode, and which is bound to the handle
+//!   its add returned, so a torrent added under the same info-hash since is
+//!   not covered by it;
+//! * an `<infohash>.download` file beside its `.torrent`
+//!   ([`TorrentStore::record_download`]), which is what the next boot reads.
+//!   Resume data never grants the opt-in, whatever it carries.
+//!
+//! The file is written after the session took the torrent and removed before
+//! anything else of a removed one, so a crash in between leaves a torrent that
+//! does not download rather than one that does.
+//!
+//! # Completion
+//!
+//! A torrent that has all it wants goes back to upload mode for good, in an
+//! order that loses nothing to a power cut ([`DownloadStage`]): downloading
+//! stops at once; the session is seen to have no disk write outstanding; resume
+//! data is saved, after the payload it claims is flushed; and once that file is
+//! durable the `.download` record is removed and the opt-in ended. A crash
+//! before the last step boots a torrent that still opts in, from resume data
+//! that claims no more than the disk holds.
+
+use std::sync::OnceLock;
+
+use libtorrent_safe::alert::TorrentStatusView;
+use libtorrent_safe::AddParams;
+use libtorrent_safe::InfoHash;
+use libtorrent_safe::ResumeFlags;
+use libtorrent_safe::TorrentFlags;
+use libtorrent_safe::TorrentHandle;
+use thiserror::Error;
+use tracing::error;
+use tracing::info;
+use tracing::warn;
+
+use crate::engine::EngineError;
+use crate::engine::TorrentEngine;
+use crate::handlers::HandlerCtx;
+use crate::profile::ProfileId;
+use crate::resume_store::Payload;
+use crate::resume_store::ResumeStore;
+use crate::source::AlertSource;
+use crate::state::RetryState;
+use crate::state::StateMap;
+use crate::state::TorrentPhase;
+use crate::torrent_store::TorrentStore;
+use crate::torrent_store::TorrentStoreError;
+
+/// How far an opted-in torrent has got.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DownloadStage {
+    /// Taking payload, or waiting to.
+    Fetching,
+    /// Has all it wants, and has stopped. Its last blocks may still be queued
+    /// for the disk: libtorrent counts a piece once its hash passes, which can
+    /// precede its write, and resume data for a torrent with every piece
+    /// claims them all.
+    Flushing,
+    /// The session was seen with nothing queued for the disk since. `accepted`
+    /// once resume data answered after that was handed to the resume store.
+    Saving { accepted: bool },
+}
+
+/// Why an opted-in torrent stopped taking payload before it had it all.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum WriteStop {
+    /// The filesystem is full (`ENOSPC`).
+    NoSpace,
+    /// The quota is used up (`EDQUOT`).
+    Quota,
+    /// Any other refused write: read-only, not permitted, file too large.
+    Refused,
+}
+
+impl WriteStop {
+    /// Whether space coming back is what ends it.
+    pub fn is_disk_full(self) -> bool {
+        matches!(self, Self::NoSpace | Self::Quota)
+    }
+
+    /// What a `file_error_alert`'s error code stops, if anything: the codes
+    /// libtorrent answers a failed write with by setting upload mode
+    /// (`torrent::handle_disk_error`), and `EDQUOT`, which it pauses on.
+    pub(crate) fn of(error_code: i32) -> Option<Self> {
+        match error_code {
+            libc::ENOSPC => Some(Self::NoSpace),
+            libc::EDQUOT => Some(Self::Quota),
+            libc::EROFS | libc::EACCES | libc::EPERM | libc::EFBIG => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+
+/// One opted-in torrent, as the state map holds it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Download {
+    pub profile_id: ProfileId,
+    /// The torrent the opt-in belongs to; `None` while its add is running.
+    pub handle: Option<TorrentHandle>,
+    /// The `.download` file is on disk.
+    pub recorded: bool,
+    pub stage: DownloadStage,
+    /// Set while a failed write keeps it in upload mode.
+    pub stopped: Option<WriteStop>,
+    /// A write failed since the payload was last checked. libtorrent may have
+    /// passed a piece's hash from memory before its write failed, and counts
+    /// it, so the payload is checked before the torrent may complete.
+    pub recheck: bool,
+    /// That check was asked for and has not completed, so the torrent's own
+    /// report of being finished is not to be believed.
+    pub checking: bool,
+}
+
+impl Download {
+    pub(crate) fn new(profile_id: ProfileId) -> Self {
+        Self {
+            profile_id,
+            handle: None,
+            recorded: false,
+            stage: DownloadStage::Fetching,
+            stopped: None,
+            recheck: false,
+            checking: false,
+        }
+    }
+
+    /// Whether this is `profile`'s torrent `h`'s.
+    pub(crate) fn covers(&self, profile: &ProfileId, h: TorrentHandle) -> bool {
+        self.profile_id == *profile && self.handle.is_none_or(|own| own == h)
+    }
+
+    /// Whether the torrent should be out of upload mode now.
+    pub fn is_taking(&self) -> bool {
+        self.stage == DownloadStage::Fetching && self.stopped.is_none()
+    }
+}
+
+/// Why [`add`] did not add a download.
+#[derive(Debug, Error)]
+pub enum AddDownloadError {
+    /// The info-hash is loaded, or is being added. A torrent never gains the
+    /// opt-in after its add.
+    #[error("the torrent is already loaded")]
+    AlreadyLoaded,
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+    /// The session keyed the torrent by another info-hash than the one it was
+    /// added as. It is in the session, under upload mode.
+    #[error("the session keys the torrent by another info-hash, {}", .0.infohash)]
+    Rekeyed(TorrentHandle),
+    /// The torrent is in the session, under upload mode: its intent could not
+    /// be recorded, so no boot would know it.
+    #[error("the download's intent could not be recorded: {1}")]
+    NotRecorded(TorrentHandle, #[source] TorrentStoreError),
+}
+
+/// Add `ih` to `profile`'s session as a download, and record that it is one.
+pub fn add(
+    engine: &dyn TorrentEngine,
+    state: &StateMap,
+    torrents: &dyn TorrentStore,
+    profile: &ProfileId,
+    ih: InfoHash,
+    params: AddParams,
+) -> Result<TorrentHandle, AddDownloadError> {
+    if state.contains(&ih) || !state.begin_download(profile, ih) {
+        return Err(AddDownloadError::AlreadyLoaded);
+    }
+    let h = add_opted_in(engine, state, profile, ih, params)?;
+    if h.infohash != ih {
+        return Err(AddDownloadError::Rekeyed(h));
+    }
+    let Err(e) = torrents.record_download(profile, &ih) else {
+        // Completion waits for this, so no record is written after the one
+        // a finished download removed.
+        state.update_download(profile, h, |d| d.recorded = true);
+        return Ok(h);
+    };
+    state.forget_download(&ih);
+    end_opt_in(engine, h);
+    // A write that failed may still have landed its file.
+    if let Err(e) = torrents.clear_download(profile, &ih) {
+        error!(
+            target: "torrentd_engine::downloads",
+            profile_id = %profile,
+            infohash = %ih,
+            error.cause = %e,
+            "could not remove a download record whose write failed",
+        );
+    }
+    Err(AddDownloadError::NotRecorded(h, e))
+}
+
+/// Add `ih` at boot: as a download where its record says it is one, and under
+/// upload mode otherwise. Every boot path adds through this.
+///
+/// A caller that must not let a recorded download run (its directory is
+/// missing, say) must not add it at all: a torrent added without its opt-in
+/// loses its record once its add alert is handled
+/// ([`drop_unclaimed_record`]).
+pub fn add_at_boot(
+    engine: &dyn TorrentEngine,
+    state: &StateMap,
+    torrents: &dyn TorrentStore,
+    profile: &ProfileId,
+    ih: InfoHash,
+    params: AddParams,
+) -> Result<TorrentHandle, EngineError> {
+    let recorded = torrents.is_download(profile, &ih).unwrap_or_else(|e| {
+        error!(
+            target: "torrentd_engine::downloads",
+            profile_id = %profile,
+            infohash = %ih,
+            error.cause = %e,
+            "could not read whether the torrent is a download; loading it in upload mode",
+        );
+        false
+    });
+    if !recorded || !state.begin_download(profile, ih) {
+        return engine.add_torrent(params);
+    }
+    let h = add_opted_in(engine, state, profile, ih, params)?;
+    state.update_download(profile, h, |d| d.recorded = true);
+    Ok(h)
+}
+
+/// Add with the opt-in and bind the [`Download`] begun for `ih` to the
+/// torrent. One the session keys otherwise keeps no opt-in: nothing the daemon
+/// records under `ih` would name it.
+fn add_opted_in(
+    engine: &dyn TorrentEngine,
+    state: &StateMap,
+    profile: &ProfileId,
+    ih: InfoHash,
+    params: AddParams,
+) -> Result<TorrentHandle, EngineError> {
+    let h = engine
+        .add_torrent_download(params)
+        .inspect_err(|_| state.forget_download(&ih))?;
+    if h.infohash == ih {
+        state.update_download(profile, h, |d| d.handle = Some(h));
+    } else {
+        state.forget_download(&ih);
+        end_opt_in(engine, h);
+    }
+    Ok(h)
+}
+
+/// End a torrent's opt-in in its session. A failure is logged: the state map
+/// no longer covers the torrent, so its next status re-asserts upload mode.
+fn end_opt_in(engine: &dyn TorrentEngine, h: TorrentHandle) {
+    if let Err(e) = engine.enforce_no_download(h) {
+        error!(
+            target: "torrentd_engine::downloads",
+            infohash = %h.infohash,
+            error.cause = %e,
+            "could not end a torrent's download opt-in; its next status puts it under upload mode",
+        );
+    }
+}
+
+/// Remove a `.download` record no opt-in stands behind, for a torrent just
+/// added without one: left by a removal whose delete failed, say. Kept, it
+/// would turn this torrent into a download at the next boot.
+pub(crate) fn drop_unclaimed_record(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
+    if ctx.state.download(&ctx.profile_id, h).is_some() {
+        return;
+    }
+    let dropped = match ctx.torrents.is_download(&ctx.profile_id, &h.infohash) {
+        Ok(false) => return,
+        Ok(true) => ctx.torrents.clear_download(&ctx.profile_id, &h.infohash),
+        Err(e) => Err(e),
+    };
+    match dropped {
+        Ok(()) => warn!(
+            target: "torrentd_engine::downloads",
+            infohash = %h.infohash,
+            "removed the download record of a torrent added without the opt-in",
+        ),
+        Err(e) => error!(
+            target: "torrentd_engine::downloads",
+            infohash = %h.infohash,
+            error.cause = %e,
+            "could not check for, or remove, the download record of a torrent added without the \
+             opt-in; the next boot may load it as a download",
+        ),
+    }
+}
+
+/// The phase of a torrent libtorrent reports `downloading`.
+pub(crate) fn phase(download: Option<&Download>) -> TorrentPhase {
+    match download {
+        Some(d) if d.stopped.is_some_and(WriteStop::is_disk_full) => TorrentPhase::DiskFull,
+        Some(d) if d.is_taking() => TorrentPhase::Downloading,
+        _ => TorrentPhase::Incomplete,
+    }
+}
+
+/// Act on an opted-in torrent's status: complete it, take a completion back,
+/// or put its upload mode where its stage says it belongs.
+pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &HandlerCtx<'_>) {
+    let h = s.handle;
+    let flags = TorrentFlags::from_bits_truncate(s.flags);
+    let upload_mode = flags.contains(TorrentFlags::UPLOAD_MODE);
+    let forbidden = flags.intersects(crate::policy::forbidden());
+    let running = s.state == 3 && !flags.contains(TorrentFlags::PAUSED) && !s.has_error;
+
+    if s.is_finished && matches!(s.state, 4 | 5) {
+        complete(h, ctx);
+    } else if d.stage != DownloadStage::Fetching && d.stopped.is_none() {
+        // A recheck found a piece it lacks, or is looking.
+        ctx.state
+            .update_download(&ctx.profile_id, h, |d| d.stage = DownloadStage::Fetching);
+    } else if d.stopped.is_some() && running && !upload_mode {
+        // libtorrent sets upload mode as it posts the failed write, so a later
+        // status without it is of a torrent restarted since.
+        ctx.state
+            .update_download(&ctx.profile_id, h, |d| d.stopped = None);
+    } else if d.is_taking() && running && upload_mode && !forbidden {
+        // Upload mode nobody here set: the failed write's alert was lost.
+        // Left alone, nothing would ever restart it.
+        ctx.state
+            .update_download(&ctx.profile_id, h, |d| d.stopped = Some(WriteStop::Refused));
+        let now = ctx.clock.now();
+        ctx.state.update(&h.infohash, |st| {
+            st.retry.get_or_insert_with(|| RetryState::first(now));
+        });
+    }
+    match ctx.state.download(&ctx.profile_id, h) {
+        Some(now) => d = now,
+        None => return,
+    }
+    let taking = d.is_taking();
+    // Stopped by libtorrent's own upload mode, or its pause; only a forbidden
+    // flag, or an upload mode that should not be there or is not, is acted on.
+    if !forbidden && (d.stopped.is_some() || taking != upload_mode) {
+        return;
+    }
+    if forbidden {
+        ctx.metrics.inc_counter(
+            "upload_mode_reasserts_total",
+            &[("profile_id", ctx.profile_id.as_str())],
+        );
+        warn!(
+            target: "torrentd_engine::downloads",
+            infohash = %h.infohash,
+            flags = ?flags,
+            "a download's status showed a forbidden flag set; clearing it",
+        );
+    }
+    set_download(h, taking, ctx);
+}
+
+fn set_download(h: TorrentHandle, enable: bool, ctx: &HandlerCtx<'_>) -> bool {
+    let done = ctx.engine.set_download(h, enable);
+    if let Err(e) = &done {
+        error!(
+            target: "torrentd_engine::downloads",
+            infohash = %h.infohash,
+            enable,
+            error.cause = %e,
+            "could not start or stop a download; tried again at its next status",
+        );
+    }
+    done.is_ok()
+}
+
+/// Stop an opted-in torrent that has all it wants, and start its completion.
+/// Does nothing for any other torrent.
+///
+/// Asked again of the session, because a torrent that wants nothing is
+/// `finished` too: one whose files are all deselected has not completed.
+pub(crate) fn complete(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
+    let Some(d) = ctx
+        .state
+        .download(&ctx.profile_id, h)
+        .filter(|d| d.is_taking() && !d.checking && d.handle.is_some())
+    else {
+        return;
+    };
+    match ctx.engine.download_counters(h) {
+        Ok(c) if c.total_wanted > 0 && c.total_wanted_done >= c.total_wanted => {}
+        Ok(_) => return,
+        Err(e) => {
+            warn!(
+                target: "torrentd_engine::downloads",
+                infohash = %h.infohash,
+                error.cause = %e,
+                "could not read whether a finished download has all it wants; asked again at its \
+                 next status",
+            );
+            return;
+        }
+    }
+    if d.recheck {
+        check_before_completing(h, ctx);
+        return;
+    }
+    // The opt-in is kept until the resume data is durable: a write that
+    // still fails needs it back.
+    if set_download(h, false, ctx) {
+        ctx.state
+            .update_download(&ctx.profile_id, h, |d| d.stage = DownloadStage::Flushing);
+        info!(
+            target: "torrentd_engine::downloads",
+            infohash = %h.infohash,
+            "download has all it wants; stopped",
+        );
+    }
+}
+
+/// Check a finished torrent that had a write fail, rather than complete it.
+/// Not while it is paused: libtorrent would not check it, and the report that
+/// follows its resume asks again.
+fn check_before_completing(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
+    if ctx
+        .state
+        .get(&h.infohash)
+        .is_none_or(|st| st.phase == TorrentPhase::Paused)
+    {
+        return;
+    }
+    if let Err(e) = ctx.engine.force_recheck(h) {
+        error!(
+            target: "torrentd_engine::downloads",
+            infohash = %h.infohash,
+            error.cause = %e,
+            "could not check a finished download that had a write fail; tried again at its next \
+             status",
+        );
+        return;
+    }
+    ctx.state.update_download(&ctx.profile_id, h, |d| {
+        d.recheck = false;
+        d.checking = true;
+    });
+    ctx.state.update(&h.infohash, |st| {
+        st.phase = TorrentPhase::Checking;
+        st.is_finished = false;
+    });
+    info!(
+        target: "torrentd_engine::downloads",
+        infohash = %h.infohash,
+        "checking a finished download that had a write fail before it completes",
+    );
+}
+
+/// A check completed: a finished report is worth believing again.
+pub(crate) fn note_checked(ih: &InfoHash, ctx: &HandlerCtx<'_>) {
+    if let Some(st) = ctx.state.get(ih) {
+        ctx.state
+            .update_download(&ctx.profile_id, st.handle, |d| d.checking = false);
+    }
+}
+
+/// Note a `file_error_alert` against an opted-in torrent. Returns what it
+/// stopped, or `None` where it stopped nothing.
+pub(crate) fn note_file_error(
+    h: TorrentHandle,
+    error_code: i32,
+    operation: &str,
+    ctx: &HandlerCtx<'_>,
+) -> Option<WriteStop> {
+    let stop = WriteStop::of(error_code)?;
+    // A read that is not permitted says nothing about writing.
+    if stop == WriteStop::Refused && operation.contains("read") {
+        return None;
+    }
+    ctx.state.update_download(&ctx.profile_id, h, |d| {
+        d.recheck = true;
+        d.stage = DownloadStage::Fetching;
+        d.stopped = Some(stop);
+        stop
+    })
+}
+
+/// The session's statistics show nothing queued for the disk: every block its
+/// finished downloads took has been written, so a save asked for from here on
+/// claims only what was.
+///
+/// Alerts arrive in the order the session posted them, and a download is
+/// marked `Flushing` by an alert or a status of its own, so these statistics
+/// are later than the last block it took.
+pub(crate) fn on_session_stats(counters: &[i64], ctx: &HandlerCtx<'_>) {
+    static QUEUED_WRITES: OnceLock<Option<usize>> = OnceLock::new();
+    let idx = *QUEUED_WRITES.get_or_init(|| {
+        let idx = libtorrent_safe::session_stats_metric_index("disk.queued_write_bytes");
+        if idx.is_none() {
+            error!(
+                target: "torrentd_engine::downloads",
+                "this libtorrent does not report disk.queued_write_bytes; finished downloads \
+                 cannot be settled, and stay in upload mode with their record kept",
+            );
+        }
+        idx
+    });
+    if let Some(queued) = idx.and_then(|i| counters.get(i)) {
+        on_queued_writes(*queued, ctx);
+    }
+}
+
+pub(crate) fn on_queued_writes(queued: i64, ctx: &HandlerCtx<'_>) {
+    if queued != 0 {
+        return;
+    }
+    for d in ctx.state.downloads() {
+        let Some(h) = d.handle else { continue };
+        if d.profile_id == ctx.profile_id && d.stage == DownloadStage::Flushing {
+            ctx.state.update_download(&ctx.profile_id, h, |d| {
+                d.stage = DownloadStage::Saving { accepted: false }
+            });
+            ctx.state.queue_resume_save_now(h.infohash);
+        }
+    }
+}
+
+/// What stands behind the resume data just produced for a torrent.
+pub(crate) enum PayloadBehind {
+    /// Not a download's, or of a torrent with no files yet: nothing to wait
+    /// for.
+    Settled,
+    /// Every block it claims was written, and may not have been flushed.
+    Unflushed(Payload),
+    /// It may claim a block that has not been written.
+    Unwritten,
+}
+
+/// What has to happen before resume data just answered for `ih` is written.
+///
+/// libtorrent claims a piece in resume data once every block of it is written,
+/// except in a torrent that has them all, which claims all of them as soon as
+/// the last one's hash passes. Asking the session after the answer errs the
+/// safe way: one that has not got them all now had not when it answered.
+pub(crate) fn payload_behind(ih: &InfoHash, ctx: &HandlerCtx<'_>) -> PayloadBehind {
+    let Some(h) = ctx.state.get(ih).map(|st| st.handle) else {
+        return PayloadBehind::Settled;
+    };
+    let Some(d) = ctx.state.download(&ctx.profile_id, h) else {
+        return PayloadBehind::Settled;
+    };
+    let read = || -> Result<PayloadBehind, EngineError> {
+        let details = ctx.engine.torrent_details(h)?;
+        let Some(files) = ctx.engine.torrent_files(h)? else {
+            return Ok(PayloadBehind::Settled);
+        };
+        if !matches!(d.stage, DownloadStage::Saving { .. }) {
+            let has = ctx.engine.download_counters(h)?.total_done;
+            if details.total_size.is_none_or(|size| has >= size) {
+                return Ok(PayloadBehind::Unwritten);
+            }
+        }
+        Ok(PayloadBehind::Unflushed(Payload::new(
+            details.save_path,
+            files.into_iter().map(|f| f.path),
+        )))
+    };
+    read().unwrap_or_else(|e| {
+        warn!(
+            target: "torrentd_engine::downloads",
+            infohash = %ih,
+            error.cause = %e,
+            "could not read a download's files; its resume data is not saved",
+        );
+        PayloadBehind::Unwritten
+    })
+}
+
+/// Resume data for `ih` was accepted for writing.
+pub(crate) fn note_saved(ih: &InfoHash, ctx: &HandlerCtx<'_>) {
+    if let Some(st) = ctx.state.get(ih) {
+        ctx.state.update_download(&ctx.profile_id, st.handle, |d| {
+            if let DownloadStage::Saving { accepted } = &mut d.stage {
+                *accepted = true;
+            }
+        });
+    }
+}
+
+/// Queue a save of every download still taking payload, so what a crash makes
+/// it fetch again is bounded by
+/// [`DOWNLOAD_SAVE_INTERVAL`](crate::alert_loop::DOWNLOAD_SAVE_INTERVAL)
+/// rather than by the half-hourly sweep.
+pub(crate) fn queue_saves(state: &StateMap) {
+    for d in state.downloads() {
+        let Some(h) = d.handle else { continue };
+        if matches!(d.stage, DownloadStage::Saving { .. }) {
+            // Its save was refused, or its write failed, or it would have
+            // settled by now.
+            state.queue_resume_save(h.infohash, ResumeFlags::empty());
+        } else if state
+            .get(&h.infohash)
+            .is_some_and(|st| st.needs_save_resume || st.resume_write_failed)
+        {
+            state.queue_resume_save(h.infohash, ResumeFlags::ONLY_IF_MODIFIED);
+        }
+    }
+}
+
+/// End every completed download whose resume data has reached the disk: remove
+/// its record, then its opt-in. Nothing opts it in again.
+pub(crate) fn settle_completed(
+    source: &dyn AlertSource,
+    state: &StateMap,
+    resume: &dyn ResumeStore,
+    torrents: &dyn TorrentStore,
+) {
+    for d in state.downloads() {
+        let (Some(h), DownloadStage::Saving { accepted: true }) = (d.handle, d.stage) else {
+            continue;
+        };
+        let profile = &d.profile_id;
+        // Read before the failure mark, which the writer sets before it lets
+        // go of the write.
+        let pending = resume.write_pending(profile, &h.infohash);
+        let saved = state
+            .get(&h.infohash)
+            .is_some_and(|st| st.handle == h && st.is_finished && !st.resume_write_failed);
+        let Some(engine) = source.engine_for(profile) else {
+            continue;
+        };
+        if pending || !saved || !d.recorded || d.stopped.is_some() {
+            continue;
+        }
+        if let Err(e) = torrents.clear_download(profile, &h.infohash) {
+            warn!(
+                target: "torrentd_engine::downloads",
+                profile_id = %profile,
+                infohash = %h.infohash,
+                error.cause = %e,
+                "could not remove a completed download's record; trying again",
+            );
+            continue;
+        }
+        state.forget_download(&h.infohash);
+        end_opt_in(engine.as_ref(), h);
+        info!(
+            target: "torrentd_engine::downloads",
+            profile_id = %profile,
+            infohash = %h.infohash,
+            "download completed; the torrent is in upload mode for good",
+        );
+    }
+}

@@ -169,11 +169,11 @@ pub async fn get_status(
                 Seeding => status.seeding += 1,
                 Paused => status.paused += 1,
                 Checking => status.checking += 1,
-                DiskError => status.disk_error += 1,
+                DiskError | DiskFull => status.disk_error += 1,
                 Errored => status.errored += 1,
                 // Not counted: none has a counter of its own in this
                 // payload. `phase` on the listing filters for each.
-                Idle | Removed | Incomplete | AwaitingMetadata => {}
+                Idle | Removed | Incomplete | AwaitingMetadata | Downloading => {}
             }
         }
     });

@@ -177,6 +177,7 @@ pub fn track_known(handle: TorrentHandle, has_metadata: bool, ctx: &HandlerCtx<'
         .state
         .track_added(handle, &ctx.profile_id, has_metadata, ctx.clock.now());
     hold_if_fenced(handle, ctx);
+    crate::downloads::drop_unclaimed_record(handle, ctx);
     queue_first_resume_save(handle, ctx);
     fresh
 }

@@ -13,6 +13,7 @@ use tracing::warn;
 use super::builder::CheckSlots;
 use super::builder::ProfileFenced;
 use crate::clock::Clock;
+use crate::downloads::WriteStop;
 use crate::engine::TorrentEngine;
 use crate::metrics::MetricsSink;
 use crate::profile::ProfileId;
@@ -101,6 +102,16 @@ pub(super) fn execute_due_retries(
                         clock.now() + crate::state::RetryState::delay_for_attempt(r.attempts);
                 }
             });
+            continue;
+        }
+        // A download a failed write stopped, which libtorrent left serving
+        // what it has: restart it, once there is room. One libtorrent paused
+        // with an error is resumed below first, and restarted when next due.
+        let stopped = state
+            .download(&st.profile_id, handle)
+            .and_then(|d| d.stopped);
+        if let (Some(stop), false) = (stopped, st.has_error) {
+            restart_download(source, state, clock, handle, &st.profile_id, stop);
             continue;
         }
         if !st.has_error && st.phase != TorrentPhase::DiskError {
@@ -263,6 +274,115 @@ pub(super) fn execute_due_retries(
             }
         }
     }
+}
+
+/// The disk-error retry for a download a failed write stopped: take it out of
+/// the upload mode libtorrent put it in.
+///
+/// Where the filesystem was full, only once it has room again, asked every
+/// [`RetryState::INITIAL_DELAY`](crate::state::RetryState::INITIAL_DELAY) and
+/// without backing off: a restart into a full disk fetches blocks only to
+/// throw them away, and one held back for an hour after space returned is
+/// idle for nothing. A quota, and a write refused for any other reason, cannot
+/// be asked about, so each restart is an attempt and backs off.
+///
+/// A restart changes no pause, so a paused download stays paused.
+fn restart_download(
+    source: &Arc<dyn AlertSource>,
+    state: &StateMap,
+    clock: &Arc<dyn Clock>,
+    handle: libtorrent_safe::TorrentHandle,
+    profile_id: &ProfileId,
+    stop: WriteStop,
+) {
+    let Some(engine) = source.engine_for(profile_id) else {
+        defer_retry(state, clock, &handle.infohash);
+        return;
+    };
+    if stop == WriteStop::NoSpace && !has_room(engine.as_ref(), handle) {
+        debug!(
+            target: "torrentd_engine::alert_loop",
+            profile_id = %profile_id,
+            infohash = %handle.infohash,
+            "download still stopped: its disk has no room",
+        );
+        defer_retry(state, clock, &handle.infohash);
+        return;
+    }
+    match engine.set_download(handle, true) {
+        Ok(()) => {
+            state.update_download(profile_id, handle, |d| d.stopped = None);
+            info!(
+                target: "torrentd_engine::alert_loop",
+                profile_id = %profile_id,
+                infohash = %handle.infohash,
+                "disk-error retry: restarted a download a failed write had stopped",
+            );
+        }
+        Err(e) => warn!(
+            target: "torrentd_engine::alert_loop",
+            profile_id = %profile_id,
+            infohash = %handle.infohash,
+            error.cause = %e,
+            "disk-error retry: could not restart a download",
+        ),
+    }
+    let restarted = state
+        .download(profile_id, handle)
+        .is_some_and(|d| d.is_taking());
+    state.update(&handle.infohash, |s| {
+        // Out of the phases a status update keeps.
+        if restarted && matches!(s.phase, TorrentPhase::DiskError | TorrentPhase::DiskFull) {
+            s.phase = TorrentPhase::Downloading;
+        }
+    });
+    if stop == WriteStop::NoSpace {
+        defer_retry(state, clock, &handle.infohash);
+    } else {
+        back_off_if_armed(state, clock, &handle.infohash);
+    }
+}
+
+/// The free space a download is restarted at, where it has that much left to
+/// fetch: enough that it does not fill up again at once.
+const RESTART_ROOM: u64 = 64 * 1024 * 1024;
+
+/// Whether the filesystem `handle` is saved to has room for it. One that
+/// cannot be asked has none: its directory may be gone with its disk.
+fn has_room(engine: &dyn TorrentEngine, handle: libtorrent_safe::TorrentHandle) -> bool {
+    let room = || -> Result<bool, Box<dyn std::error::Error>> {
+        let details = engine.torrent_details(handle)?;
+        let c = engine.download_counters(handle)?;
+        let left = c.total_wanted.saturating_sub(c.total_wanted_done);
+        Ok(enough_room(free_space(&details.save_path)?, left))
+    };
+    room().unwrap_or_else(|e| {
+        warn!(
+            target: "torrentd_engine::alert_loop",
+            infohash = %handle.infohash,
+            error.cause = %e,
+            "disk-error retry: could not read a stopped download's free space",
+        );
+        false
+    })
+}
+
+/// Whether `free` bytes are room for a download with `left` to fetch. One
+/// with nothing left still needs some: a piece it counts was not written.
+pub(super) fn enough_room(free: u64, left: u64) -> bool {
+    free >= left.clamp(1024 * 1024, RESTART_ROOM)
+}
+
+/// The bytes an unprivileged process may still write under `path`.
+fn free_space(path: &str) -> std::io::Result<u64> {
+    let path = std::ffi::CString::new(path)?;
+    // SAFETY: plain integers, for which all-zero is a value.
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `vfs` is writable for the call.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut vfs) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(vfs.f_bavail.saturating_mul(vfs.f_frsize))
 }
 
 /// The disk-error retry for a torrent in `DiskError` that libtorrent kept

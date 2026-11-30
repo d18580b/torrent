@@ -75,8 +75,8 @@ pub trait TorrentStore: Send + Sync + std::fmt::Debug {
     /// Return once every batched write accepted so far is durable.
     fn flush(&self) {}
 
-    /// Delete the `.torrent` file for `(profile, ih)`, and the magnet URI,
-    /// trackers and save path recorded beside it, before returning, then `fsync` the directory: a
+    /// Delete the `.torrent` file for `(profile, ih)`, and the download record,
+    /// magnet URI, trackers and save path beside it, before returning, then `fsync` the directory: a
     /// crash after this returns does not bring them back, and a power loss
     /// can only where that `fsync` failed ([`crate::resume_store`]'s
     /// Durability section). Missing files are not an error.
@@ -151,6 +151,19 @@ pub trait TorrentStore: Send + Sync + std::fmt::Debug {
         ih: &InfoHash,
     ) -> Result<Vec<Vec<String>>, TorrentStoreError>;
 
+    /// Record, durably before returning (as [`crate::resume_store`]'s
+    /// Durability section defines it), that `(profile, ih)` was added as a
+    /// download, beside its `.torrent`. The next boot adds it as one.
+    fn record_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError>;
+
+    /// Whether `(profile, ih)` is recorded as a download. An error where that
+    /// cannot be told.
+    fn is_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<bool, TorrentStoreError>;
+
+    /// Remove the record [`TorrentStore::record_download`] wrote, then
+    /// `fsync` the directory. Missing is not an error.
+    fn clear_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError>;
+
     /// The info-hash of every magnet URI recorded for `profile`, by name and
     /// with no file read, after removing the temp files an interrupted
     /// [`TorrentStore::write_magnet`] left.
@@ -186,7 +199,8 @@ pub enum TorrentStoreError {
 /// sidecar in the same directory holding the UTF-8 save path it was added at,
 /// and, for a magnet add, an `<infohash>.magnet` sidecar holding its URI,
 /// and, for an adoption that announces to its previous client's trackers, an
-/// `<infohash>.trackers` sidecar holding them. The `.torrent` scan reads only its own suffix, so the sidecars never show
+/// `<infohash>.trackers` sidecar holding them, and, for a download, an empty
+/// `<infohash>.download` sidecar. The `.torrent` scan reads only its own suffix, so the sidecars never show
 /// up as entries.
 #[derive(Debug)]
 pub struct FsTorrentStore {
@@ -194,6 +208,7 @@ pub struct FsTorrentStore {
     save_paths: PartitionedDir,
     magnets: PartitionedDir,
     trackers: PartitionedDir,
+    downloads: PartitionedDir,
 }
 
 impl FsTorrentStore {
@@ -203,7 +218,8 @@ impl FsTorrentStore {
             torrents: PartitionedDir::new(base.clone(), ".torrent", "torrent"),
             save_paths: PartitionedDir::new(base.clone(), SAVE_PATH_SUFFIX, "save path"),
             magnets: PartitionedDir::new(base.clone(), MAGNET_SUFFIX, "magnet"),
-            trackers: PartitionedDir::new(base, TRACKERS_SUFFIX, "trackers"),
+            trackers: PartitionedDir::new(base.clone(), TRACKERS_SUFFIX, "trackers"),
+            downloads: PartitionedDir::new(base, DOWNLOAD_SUFFIX, "download"),
         }
     }
 
@@ -221,7 +237,8 @@ impl FsTorrentStore {
         self.torrents.pin(profile.clone(), dir.clone());
         self.save_paths.pin(profile.clone(), dir.clone());
         self.magnets.pin(profile.clone(), dir.clone());
-        self.trackers.pin(profile, dir);
+        self.trackers.pin(profile.clone(), dir.clone());
+        self.downloads.pin(profile, dir);
         self
     }
 
@@ -253,6 +270,10 @@ const MAGNET_SUFFIX: &str = ".magnet";
 
 /// The trackers sidecar's suffix, beside `<infohash>.torrent`.
 const TRACKERS_SUFFIX: &str = ".trackers";
+
+/// The download record's suffix, beside `<infohash>.torrent`. The file is
+/// empty: that it is there is the record.
+const DOWNLOAD_SUFFIX: &str = ".download";
 
 /// The trackers sidecar's text: one announce URL per line, a blank line
 /// between tiers. A URL holding a line break, which no tracker's does, could
@@ -302,6 +323,7 @@ impl TorrentStore for FsTorrentStore {
         self.save_paths.remove_stale_temps(profile)?;
         self.magnets.remove_stale_temps(profile)?;
         self.trackers.remove_stale_temps(profile)?;
+        self.downloads.remove_stale_temps(profile)?;
         Ok(self.torrents.scan(profile)?)
     }
 
@@ -309,6 +331,7 @@ impl TorrentStore for FsTorrentStore {
         self.save_paths.remove_stale_temps(profile)?;
         self.magnets.remove_stale_temps(profile)?;
         self.trackers.remove_stale_temps(profile)?;
+        self.downloads.remove_stale_temps(profile)?;
         Ok(self.torrents.list(profile)?)
     }
 
@@ -335,7 +358,11 @@ impl TorrentStore for FsTorrentStore {
     }
 
     fn delete(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
-        // The `.torrent` and the magnet first, the two the boot re-adds a
+        // The download record before all: left behind by a failure after it,
+        // any of the others costs less than a torrent added later under the
+        // info-hash downloading because this one did.
+        self.downloads.delete(profile, ih)?;
+        // Then the `.torrent` and the magnet, the two the boot re-adds a
         // torrent from: trackers or a save path left behind by a failure
         // after them are never read, since nothing is left to re-add.
         self.torrents.delete(profile, ih)?;
@@ -407,6 +434,18 @@ impl TorrentStore for FsTorrentStore {
             .unwrap_or_default())
     }
 
+    fn record_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
+        Ok(self.downloads.write(profile, ih, b"")?)
+    }
+
+    fn is_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<bool, TorrentStoreError> {
+        Ok(self.downloads.exists(profile, ih)?)
+    }
+
+    fn clear_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
+        Ok(self.downloads.delete(profile, ih)?)
+    }
+
     fn list_magnets(&self, profile: &ProfileId) -> Result<Listing, TorrentStoreError> {
         Ok(self.magnets.list(profile)?)
     }
@@ -431,6 +470,7 @@ pub struct MemoryTorrentStore {
     save_paths: DashMap<(ProfileId, InfoHash), String>,
     magnets: DashMap<(ProfileId, InfoHash), String>,
     trackers: DashMap<(ProfileId, InfoHash), Vec<Vec<String>>>,
+    downloads: DashMap<(ProfileId, InfoHash), ()>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -488,6 +528,7 @@ impl TorrentStore for MemoryTorrentStore {
         self.save_paths.remove(&(profile.clone(), *ih));
         self.magnets.remove(&(profile.clone(), *ih));
         self.trackers.remove(&(profile.clone(), *ih));
+        self.downloads.remove(&(profile.clone(), *ih));
         Ok(())
     }
 
@@ -576,6 +617,20 @@ impl TorrentStore for MemoryTorrentStore {
             .get(&(profile.clone(), *ih))
             .map(|e| e.value().clone())
             .unwrap_or_default())
+    }
+
+    fn record_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
+        self.downloads.insert((profile.clone(), *ih), ());
+        Ok(())
+    }
+
+    fn is_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<bool, TorrentStoreError> {
+        Ok(self.downloads.contains_key(&(profile.clone(), *ih)))
+    }
+
+    fn clear_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
+        self.downloads.remove(&(profile.clone(), *ih));
+        Ok(())
     }
 
     fn list_magnets(&self, profile: &ProfileId) -> Result<Listing, TorrentStoreError> {

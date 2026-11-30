@@ -85,9 +85,19 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
             // `file_error` from a check that fails before any update is still
             // recorded as libtorrent's error-and-pause. A check started
             // without that mark would have its failure read as a peer read.
+            //
+            // A download whose disk is full is in a phase of its own, and the
+            // retry restarts it rather than re-checking it.
+            let stop = ctx.state.get(&ih).and_then(|st| {
+                crate::downloads::note_file_error(st.handle, *error_code, operation, ctx)
+            });
             ctx.state.update(&ih, |st| {
-                let still_serving = st.phase == TorrentPhase::DiskError && !st.has_error;
-                st.phase = TorrentPhase::DiskError;
+                let still_serving = !st.has_error
+                    && matches!(st.phase, TorrentPhase::DiskError | TorrentPhase::DiskFull);
+                st.phase = match stop {
+                    Some(stop) if stop.is_disk_full() => TorrentPhase::DiskFull,
+                    _ => TorrentPhase::DiskError,
+                };
                 if !still_serving {
                     st.has_error = true;
                 }
@@ -116,15 +126,32 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
         Alert::HashFailed { hdr, piece_index } => {
             let _enter = ctx.span.enter();
             let Some(ih) = hdr.infohash else { return };
-            ctx.state.update(&ih, |st| {
-                st.phase = TorrentPhase::Checking;
-            });
-            warn!(
-                target: "torrentd_engine::handler::error",
-                infohash = %ih,
-                piece_index = *piece_index,
-                "hash failed; libtorrent will recheck full torrent",
-            );
+            // A download's failed piece came from a peer: libtorrent discards
+            // it, blames the peer and fetches it again, and nothing about
+            // what the torrent has is in doubt.
+            let from_peer = ctx
+                .state
+                .get(&ih)
+                .and_then(|st| ctx.state.download(&ctx.profile_id, st.handle))
+                .is_some();
+            if from_peer {
+                warn!(
+                    target: "torrentd_engine::handler::error",
+                    infohash = %ih,
+                    piece_index = *piece_index,
+                    "a downloaded piece failed its hash; libtorrent will fetch it again",
+                );
+            } else {
+                ctx.state.update(&ih, |st| {
+                    st.phase = TorrentPhase::Checking;
+                });
+                warn!(
+                    target: "torrentd_engine::handler::error",
+                    infohash = %ih,
+                    piece_index = *piece_index,
+                    "hash failed; libtorrent will recheck full torrent",
+                );
+            }
             ctx.metrics.inc_counter(
                 "hash_failures_total",
                 &[("profile_id", ctx.profile_id.as_str())],

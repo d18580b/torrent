@@ -47,11 +47,13 @@ impl TorrentPhase {
         match state.map(|s| s.phase) {
             Some(P::Checking) => Self::Checking,
             Some(P::AwaitingMetadata) => Self::AwaitingMetadata,
-            Some(P::Incomplete) => Self::Incomplete,
+            // No API call adds a download yet, so the wire has no name for
+            // either of a download's phases.
+            Some(P::Incomplete | P::Downloading) => Self::Incomplete,
             Some(P::Idle) => Self::Idle,
             Some(P::Seeding) => Self::Seeding,
             Some(P::Paused) => Self::Paused,
-            Some(P::DiskError) => Self::DiskError,
+            Some(P::DiskError | P::DiskFull) => Self::DiskError,
             Some(P::Errored) => Self::Errored,
             Some(P::Removed) => Self::Removed,
             None => Self::Unknown,

@@ -21,6 +21,7 @@ use libtorrent_safe::ResumeFlags;
 use libtorrent_safe::TorrentHandle;
 use parking_lot::Mutex;
 
+use crate::downloads::Download;
 use crate::profile::ProfileId;
 
 /// Lifecycle phases the daemon tracks for a torrent. Mostly mirrors
@@ -28,10 +29,11 @@ use crate::profile::ProfileId;
 /// for the window after a `file_error_alert`.
 ///
 /// None of these phases reads libtorrent's `upload_mode` flag. Every torrent
-/// carries that flag from the moment it is added (`policy::no_download`), so
-/// it says nothing about a torrent's health; the phase is derived from
-/// `state` and the `PAUSED` bit (`handlers::state_update`) and from the error
-/// handlers.
+/// but an opted-in download carries that flag from the moment it is added
+/// (`policy::no_download`), so it says nothing about a torrent's health; the
+/// phase is derived from `state` and the `PAUSED` bit
+/// (`handlers::state_update`), from the error handlers, and for a download
+/// from its [`crate::downloads::Download`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum TorrentPhase {
     /// libtorrent is hashing pieces; the torrent isn't seeding yet.
@@ -41,10 +43,16 @@ pub enum TorrentPhase {
     /// under upload mode.
     AwaitingMetadata,
     /// Has metadata, and pieces it wants are missing (libtorrent's
-    /// `downloading`). Upload mode keeps it from requesting any, so it stays
-    /// here until the payload is supplied and rechecked: a failed check, or a
+    /// `downloading`), and it is not a download taking them. Upload mode keeps
+    /// it from requesting any, so it stays here until the payload is supplied and rechecked: a failed check, or a
     /// payload that was never there.
     Incomplete,
+    /// An opted-in download taking the pieces it is missing (libtorrent's
+    /// `downloading`, out of upload mode).
+    Downloading,
+    /// An opted-in download whose disk or quota is full. It stays in upload
+    /// mode until the disk-error retry restarts it.
+    DiskFull,
     /// Has metadata but no peers yet; rare for a seeder.
     Idle,
     /// Actively seeding (or paused while ready to seed).
@@ -73,6 +81,8 @@ impl TorrentPhase {
             TorrentPhase::Checking => "checking",
             TorrentPhase::AwaitingMetadata => "awaiting_metadata",
             TorrentPhase::Incomplete => "incomplete",
+            TorrentPhase::Downloading => "downloading",
+            TorrentPhase::DiskFull => "disk_full",
             TorrentPhase::Idle => "idle",
             TorrentPhase::Seeding => "seeding",
             TorrentPhase::Paused => "paused",
@@ -329,6 +339,8 @@ pub struct StateMap {
     /// Bumped after every change to which torrents `inner` holds: each
     /// insert, each replaced entry, each remove. See [`Self::generation`].
     generation: AtomicU64,
+    /// The opted-in downloads, by info-hash: see [`crate::downloads`].
+    downloads: DashMap<InfoHash, Download>,
     saves: Mutex<ResumeSaves>,
     /// `(next_attempt, infohash)` for every retry ever armed, earliest first.
     /// Entries go stale when a retry is re-armed or retired; `retries_due`
@@ -351,6 +363,7 @@ impl Default for StateMap {
         Self {
             inner: DashMap::new(),
             generation: AtomicU64::new(0),
+            downloads: DashMap::new(),
             saves: Mutex::new(ResumeSaves::default()),
             retry_heap: Mutex::new(BinaryHeap::new()),
             removals: Mutex::new(HashMap::new()),
@@ -485,7 +498,63 @@ impl StateMap {
         if removed.is_some() {
             self.changed();
         }
+        // Its opt-in goes with it. One begun since, for a torrent being added
+        // again, is not bound to the removed torrent, and stands.
+        self.downloads.remove_if(ih, |_, d| {
+            d.profile_id == *profile && d.handle.is_some_and(|own| handle.is_none_or(|h| h == own))
+        });
         removed
+    }
+
+    /// Note that `ih` is about to be added to `profile`'s session as a
+    /// download, before it is, so that no status of it is read as one of a
+    /// torrent that should be in upload mode. Returns `false`, and notes
+    /// nothing, where a download of it is being added or is loaded.
+    pub(crate) fn begin_download(&self, profile: &ProfileId, ih: InfoHash) -> bool {
+        use dashmap::mapref::entry::Entry;
+        // Read before the entry is taken: no lock order between the two maps
+        // is assumed.
+        let loaded = self.inner.contains_key(&ih);
+        match self.downloads.entry(ih) {
+            // Of a removed torrent whose alert is not handled yet.
+            Entry::Occupied(mut e) if e.get().handle.is_some() && !loaded => {
+                e.insert(Download::new(profile.clone()));
+                true
+            }
+            Entry::Occupied(_) => false,
+            Entry::Vacant(e) => {
+                e.insert(Download::new(profile.clone()));
+                true
+            }
+        }
+    }
+
+    /// The download `profile`'s torrent `h` is, where it is one.
+    pub fn download(&self, profile: &ProfileId, h: TorrentHandle) -> Option<Download> {
+        self.downloads
+            .get(&h.infohash)
+            .filter(|d| d.covers(profile, h))
+            .map(|d| d.clone())
+    }
+
+    /// Every download.
+    pub fn downloads(&self) -> Vec<Download> {
+        self.downloads.iter().map(|e| e.value().clone()).collect()
+    }
+
+    /// Change the download `profile`'s torrent `h` is, where it is one.
+    pub(crate) fn update_download<R>(
+        &self,
+        profile: &ProfileId,
+        h: TorrentHandle,
+        f: impl FnOnce(&mut Download) -> R,
+    ) -> Option<R> {
+        let mut d = self.downloads.get_mut(&h.infohash)?;
+        d.covers(profile, h).then(|| f(d.value_mut()))
+    }
+
+    pub(crate) fn forget_download(&self, ih: &InfoHash) {
+        self.downloads.remove(ih);
     }
 
     /// Record that the session is being asked to remove `profile`'s torrent

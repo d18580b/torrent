@@ -31,11 +31,13 @@ use super::retry::execute_due_retries;
 use super::saves::dispatch_saves;
 use super::saves::run_shutdown;
 use super::saves::schedule_periodic_resume_saves;
+use super::DOWNLOAD_SAVE_INTERVAL;
 use super::POLL_IDLE_INTERVAL;
 use super::POST_STATS_INTERVAL;
 use super::POST_UPDATES_INTERVAL;
 use super::RESUME_SAVE_INTERVAL;
 use crate::clock::Clock;
+use crate::downloads;
 use crate::engine::TorrentEngine;
 use crate::handlers::listen::ListenFailures;
 use crate::handlers::warning::TrackerFailureLog;
@@ -98,6 +100,7 @@ pub(super) fn run(
     let mut last_post_updates = clock.now();
     let mut last_post_stats = clock.now();
     let mut last_resume_save = clock.now();
+    let mut last_download_save = clock.now();
     // Which of each profile's listen sockets are failed. Kept here rather
     // than derived from the last listen alert: a profile's sockets each
     // report on their own.
@@ -301,6 +304,12 @@ pub(super) fn run(
         let now = clock.now();
         if now.saturating_duration_since(last_post_updates) >= POST_UPDATES_INTERVAL {
             source.post_updates_all();
+            downloads::settle_completed(
+                source.as_ref(),
+                &state,
+                resume.as_ref(),
+                torrents.as_ref(),
+            );
             last_post_updates = now;
         }
         if now.saturating_duration_since(last_post_stats) >= POST_STATS_INTERVAL {
@@ -310,6 +319,10 @@ pub(super) fn run(
         if now.saturating_duration_since(last_resume_save) >= RESUME_SAVE_INTERVAL {
             schedule_periodic_resume_saves(&state);
             last_resume_save = now;
+        }
+        if now.saturating_duration_since(last_download_save) >= DOWNLOAD_SAVE_INTERVAL {
+            downloads::queue_saves(&state);
+            last_download_save = now;
         }
         // Top the in-flight saves back up from the queue: the sweep above,
         // and saves re-queued after an alert overflow.

@@ -168,6 +168,9 @@ fn global() -> &'static StatsMetrics {
 /// use, then emits gauges.
 pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
     handle_with(alert, ctx, global());
+    if let Alert::SessionStats { counters, .. } = alert {
+        crate::downloads::on_session_stats(counters, ctx);
+    }
 }
 
 /// Core logic with an explicit metric table (testable without libtorrent).

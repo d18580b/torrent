@@ -12,6 +12,7 @@
 
 pub mod batch_writer;
 pub mod clock;
+pub mod downloads;
 pub mod engine;
 pub mod handlers;
 pub mod metrics;

@@ -7,6 +7,8 @@
 //!   - 30-second tick: `post_session_stats` per profile.
 //!   - 30-minute tick: queue a resume save, `ONLY_IF_MODIFIED`, for every
 //!     torrent flagged `needs_save_resume`.
+//!   - 2-minute tick: the same for every download ([`crate::downloads`]), whose
+//!     completions are settled on the 2-second tick.
 //!   - Resume saves: every save is queued per info-hash in the state map and
 //!     handed to libtorrent at most [`RESUME_SAVES_IN_FLIGHT`] at a time,
 //!     topped up as their alerts return. A dropped-alerts notice naming the
@@ -78,6 +80,9 @@ const POLL_IDLE_INTERVAL: Duration = Duration::from_millis(100);
 pub const POST_UPDATES_INTERVAL: Duration = Duration::from_secs(2);
 const POST_STATS_INTERVAL: Duration = Duration::from_secs(30);
 const RESUME_SAVE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// How often a download's progress is saved. Each save flushes its payload
+/// first, so this is also how much a crash can make it fetch again.
+pub const DOWNLOAD_SAVE_INTERVAL: Duration = Duration::from_secs(2 * 60);
 const SHUTDOWN_DRAIN_INTERVAL: Duration = Duration::from_millis(50);
 /// The resume-save drain's deadline when the daemon sets none.
 pub const DEFAULT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(30);

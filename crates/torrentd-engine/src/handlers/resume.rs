@@ -9,6 +9,7 @@ use libtorrent_safe::Alert;
 use tracing::debug;
 use tracing::error;
 
+use crate::downloads::PayloadBehind;
 use crate::handlers::HandlerCtx;
 
 pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
@@ -21,6 +22,24 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
                     "save_resume_data alert missing infohash",
                 );
                 return;
+            };
+            // A download's resume data waits for the payload it claims to
+            // reach the disk, and where it may claim a block still queued for
+            // it, is not written at all: the mark has the next save ask for
+            // it again, unconditionally.
+            let payload = match crate::downloads::payload_behind(&ih, ctx) {
+                PayloadBehind::Settled => None,
+                PayloadBehind::Unflushed(payload) => Some(payload),
+                PayloadBehind::Unwritten => {
+                    debug!(
+                        target: "torrentd_engine::handler::resume",
+                        infohash = %ih,
+                        "resume data may claim payload not yet written; not saving it",
+                    );
+                    ctx.state.note_resume_write_failed(&ih);
+                    ctx.state.note_resume_settled(&ih);
+                    return;
+                }
             };
             // Batched: two fsyncs per file on this thread were what made a
             // 100K-torrent drain outlast its deadline. The shutdown drain
@@ -39,11 +58,18 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
             ctx.state.update(&ih, |st| {
                 was_stale = std::mem::take(&mut st.resume_write_failed);
             });
-            match ctx
-                .resume
-                .write_batched(&ctx.profile_id, &ih, data.as_bytes())
-            {
+            let written = match payload {
+                None => ctx
+                    .resume
+                    .write_batched(&ctx.profile_id, &ih, data.as_bytes()),
+                Some(payload) => {
+                    ctx.resume
+                        .write_batched_after(&ctx.profile_id, &ih, data.as_bytes(), payload)
+                }
+            };
+            match written {
                 Ok(()) => {
+                    crate::downloads::note_saved(&ih, ctx);
                     debug!(
                         target: "torrentd_engine::handler::resume",
                         infohash = %ih,

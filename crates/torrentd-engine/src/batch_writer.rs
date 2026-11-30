@@ -69,6 +69,7 @@ use tracing::debug;
 use tracing::warn;
 
 use crate::profile::ProfileId;
+use crate::resume_store::Payload;
 
 /// One durable-write step, as the tests see it. Every step that orders a
 /// write against a crash is recorded where it succeeds, so a test can assert
@@ -147,6 +148,8 @@ struct Queued {
     profile: ProfileId,
     ih: InfoHash,
     data: Arc<[u8]>,
+    /// Flushed before `data` is written, which makes claims about it.
+    payload: Option<Arc<Payload>>,
 }
 
 #[derive(Default)]
@@ -161,6 +164,12 @@ struct Shared {
     /// Held for the whole of a batch, so the thread's batches and
     /// [`BatchWriter::flush`] do not run at once.
     io: Mutex<()>,
+    /// The targets a payload flush failed for. The kernel reports a writeback
+    /// error once and then counts the lost pages clean, so a later flush of
+    /// the same payload succeeds without it being on disk. No write that
+    /// depends on that payload is performed again in this process: the file
+    /// already there makes only claims an earlier flush stood behind.
+    payload_lost: Mutex<HashSet<PathBuf>>,
     stop: AtomicBool,
     /// Set by the writer thread as it dies by a panic. See [`DeathWatch`].
     dead: AtomicBool,
@@ -189,6 +198,7 @@ impl BatchWriter {
             pending: Mutex::new(Pending::default()),
             wake: Condvar::new(),
             io: Mutex::new(()),
+            payload_lost: Mutex::new(HashSet::new()),
             stop: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             on_error,
@@ -212,6 +222,31 @@ impl BatchWriter {
     /// Queue `data` to replace `path`. A write already queued for `path` is
     /// superseded: only the newest reaches the disk.
     pub fn enqueue(&self, path: PathBuf, profile: &ProfileId, ih: &InfoHash, data: &[u8]) {
+        self.queue(path, profile, ih, data, None);
+    }
+
+    /// [`BatchWriter::enqueue`], with `payload` flushed, on the writer's
+    /// thread, before `data` is written. A flush that fails fails this write
+    /// and every later one for `path`, until it is deleted.
+    pub fn enqueue_after(
+        &self,
+        path: PathBuf,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        data: &[u8],
+        payload: Payload,
+    ) {
+        self.queue(path, profile, ih, data, Some(Arc::new(payload)));
+    }
+
+    fn queue(
+        &self,
+        path: PathBuf,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        data: &[u8],
+        payload: Option<Arc<Payload>>,
+    ) {
         let mut p = self.shared.pending.lock();
         p.next_generation += 1;
         let generation = p.next_generation;
@@ -222,6 +257,7 @@ impl BatchWriter {
                 profile: profile.clone(),
                 ih: *ih,
                 data: Arc::from(data),
+                payload,
             },
         );
         self.shared.wake.notify_one();
@@ -257,6 +293,7 @@ impl BatchWriter {
     pub fn delete_now(&self, path: &Path) -> io::Result<()> {
         let mut p = self.shared.pending.lock();
         p.by_path.remove(path);
+        self.shared.payload_lost.lock().remove(path);
         remove_if_present(path)
     }
 
@@ -488,6 +525,9 @@ fn run_batch(shared: &Shared) {
             if let Some(Err(kind)) = dir_fds.get(dir) {
                 return Err(io::Error::from(*kind));
             }
+            if let Some(payload) = &q.payload {
+                sync_payload(shared, path, payload)?;
+            }
             let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -590,6 +630,20 @@ fn run_batch(shared: &Shared) {
             p.by_path.remove(path);
         }
     }
+}
+
+/// Flush the payload the write to `path` makes claims about, or refuse where
+/// an earlier flush of it failed.
+fn sync_payload(shared: &Shared, path: &Path, payload: &Payload) -> io::Result<()> {
+    if shared.payload_lost.lock().contains(path) {
+        return Err(io::Error::other(
+            "an earlier flush of the payload it claims failed; restart the daemon to load the \
+             torrent from what was saved before",
+        ));
+    }
+    payload.sync().inspect_err(|_| {
+        shared.payload_lost.lock().insert(path.to_path_buf());
+    })
 }
 
 /// `syncfs(2)` on the filesystem holding `f`.
