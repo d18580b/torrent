@@ -20,7 +20,6 @@
 //! bind libtorrent to the returned public port.
 
 use std::io;
-use std::net::IpAddr;
 use std::net::UdpSocket;
 use std::time::Duration;
 use std::time::Instant;
@@ -62,9 +61,9 @@ pub struct NatpmpForwarder {
     /// Whether `map` releases a UDP mapping the gateway put on a different
     /// port from the TCP one.
     ///
-    /// That release is `delete_one`, i.e. RFC 6886 §3.4's *wildcard* delete:
-    /// internal port 0, lifetime 0, which removes **every** mapping the
-    /// requesting address holds for the protocol. On the daemon's own paths
+    /// That release is `delete_one`, which for Proton's request is RFC 6886
+    /// §3.4's *wildcard* delete: internal port 0, lifetime 0, which removes
+    /// **every** mapping the requesting address holds for the protocol. On the daemon's own paths
     /// that is what is wanted — the orphan is the daemon's and a UDP mapping
     /// on a port libtorrent cannot bind is useless to it. For a client that is
     /// only *asking what the gateway would do*, it is not: the socket is bound
@@ -137,19 +136,16 @@ impl NatpmpForwarder {
 
     /// Issue one mapping request (single protocol) with retransmission, and
     /// return the gateway-assigned public port, epoch and granted lifetime.
-    /// `suggested_external` is the port we'd prefer (0 = no preference); the
-    /// gateway is free to assign a different one.
     fn map_one(
         &self,
         sock: &UdpSocket,
         opcode: u8,
         req: &PortMapRequest,
-        suggested_external: u16,
     ) -> Result<Mapped, PortForwardError> {
         let msg = encode_request(
             opcode,
             req.internal_port,
-            suggested_external,
+            req.suggested_port,
             req.lifetime_secs,
         );
         let answer = exchange(sock, &msg, &self.timeouts, opcode)?;
@@ -161,36 +157,41 @@ impl NatpmpForwarder {
         }
     }
 
-    /// Release this client's mappings (RFC 6886 §3.4: internal port 0 + lifetime
-    /// 0 deletes all of the client's mappings for the protocol). Best-effort,
-    /// bound to the tunnel IP like `map`, and used on graceful shutdown so a
-    /// stale mapping doesn't linger for the ~60s lease. Uses a short retransmit
+    /// Release the mappings `req` made, UDP and TCP. Best-effort, bound to
+    /// the tunnel IP like `map`, and used on graceful shutdown so a stale
+    /// mapping doesn't linger for the ~60s lease. Uses a short retransmit
     /// budget so it can't stall shutdown.
-    pub fn unmap(&self, gateway: IpAddr, bind_ip: IpAddr) -> Result<(), PortForwardError> {
-        let sock = UdpSocket::bind((bind_ip, 0))
-            .map_err(|e| PortForwardError::Io(format!("bind {bind_ip}: {e}")))?;
-        sock.connect((gateway, self.gateway_port))
-            .map_err(|e| PortForwardError::Io(format!("connect {gateway}: {e}")))?;
-        self.delete_one(&sock, OP_MAP_UDP, gateway)?;
-        self.delete_one(&sock, OP_MAP_TCP, gateway)?;
+    pub fn unmap(&self, req: &PortMapRequest) -> Result<(), PortForwardError> {
+        let sock = UdpSocket::bind((req.bind_ip, 0))
+            .map_err(|e| PortForwardError::Io(format!("bind {}: {e}", req.bind_ip)))?;
+        sock.connect((req.gateway, self.gateway_port))
+            .map_err(|e| PortForwardError::Io(format!("connect {}: {e}", req.gateway)))?;
+        self.delete_one(&sock, OP_MAP_UDP, req)?;
+        self.delete_one(&sock, OP_MAP_TCP, req)?;
         Ok(())
     }
 
+    /// Delete `req`'s mapping for one protocol: its internal port, external
+    /// 0, lifetime 0 (RFC 6886 §3.4). For a standard request that is the one
+    /// mapping it made. Proton's is keyed on internal port 0, so its delete
+    /// is the wildcard, every mapping this address holds for the protocol;
+    /// Proton's form has no narrower one.
     fn delete_one(
         &self,
         sock: &UdpSocket,
         opcode: u8,
-        gateway: IpAddr,
+        req: &PortMapRequest,
     ) -> Result<(), PortForwardError> {
-        // internal port 0, suggested external 0, lifetime 0 = delete.
-        let msg = encode_request(opcode, 0, 0, 0);
+        let msg = encode_request(opcode, req.internal_port, 0, 0);
         let timeouts: Vec<Duration> = TEARDOWN_TIMEOUTS_MS
             .iter()
             .map(|&m| Duration::from_millis(m))
             .collect();
         match exchange(sock, &msg, &timeouts, opcode)? {
             Some(buf) => decode_delete(&buf, opcode),
-            None => Err(PortForwardError::Timeout { gateway }),
+            None => Err(PortForwardError::Timeout {
+                gateway: req.gateway,
+            }),
         }
     }
 }
@@ -259,17 +260,19 @@ fn exchange(
 /// checked here — a refusal is an answer.
 ///
 /// The echoed internal port is deliberately not matched. RFC 6886 §3.3 says
-/// the gateway echoes it, but this client sends the non-standard internal
-/// port `1` a provider documents, and nothing here has established what every
-/// provider's gateway puts back for it; a match on it would turn a gateway
-/// that answers correctly in every other respect into one that never answers,
-/// and every renewal into a timeout.
+/// the gateway echoes it, but Proton's request names internal port 0, and
+/// nothing here has established what its gateway puts back for it; a match
+/// on it would turn a gateway that answers correctly in every other respect
+/// into one that never answers, and every renewal into a timeout.
 fn answers(buf: &[u8], opcode: u8) -> bool {
     buf.len() >= 16 && buf[0] == 0 && buf[1] == opcode | RESP_OPCODE_FLAG
 }
 
 impl PortForwarder for NatpmpForwarder {
     fn map(&self, req: &PortMapRequest) -> Result<MapResult, PortForwardError> {
+        if req.lifetime_secs == 0 {
+            return Err(PortForwardError::ZeroLifetime);
+        }
         // Bind to the tunnel IP so the request never leaves the tunnel.
         let sock = UdpSocket::bind((req.bind_ip, 0))
             .map_err(|e| PortForwardError::Io(format!("bind {}: {e}", req.bind_ip)))?;
@@ -277,26 +280,35 @@ impl PortForwarder for NatpmpForwarder {
             .map_err(|e| PortForwardError::Io(format!("connect {}: {e}", req.gateway)))?;
 
         // TCP carries inbound BitTorrent peers, so map it first and let it be
-        // authoritative, suggesting the port the caller already holds (0 on
-        // the first negotiation) so a renewal asks to keep it. Then ask for a
-        // UDP (uTP) mapping on the *same* external port so libtorrent — which
-        // binds TCP + uTP to one listen port — gets a consistent forward.
-        let tcp = self.map_one(&sock, OP_MAP_TCP, req, req.suggested_port)?;
+        // authoritative. Then send the same request for UDP (uTP): libtorrent
+        // binds both to one listen port, and Proton's gateway answers the
+        // pair with one external port.
+        let tcp = self.map_one(&sock, OP_MAP_TCP, req)?;
         let tcp_port = tcp.port;
+        // A standard gateway forwards to the internal port, which the session
+        // listens on and announces. Nothing is deleted here: the mapping
+        // lapses with its lease.
+        if req.internal_port != PortMapRequest::PROTON_INTERNAL_PORT
+            && tcp_port != req.internal_port
+        {
+            return Err(PortForwardError::ExternalPortDiffers {
+                internal: req.internal_port,
+                mapped: tcp_port,
+            });
+        }
         let mut lifetime_secs = tcp.lifetime_secs;
-        let udp_mapped = match self.map_one(&sock, OP_MAP_UDP, req, tcp_port) {
+        let udp_mapped = match self.map_one(&sock, OP_MAP_UDP, req) {
             Ok(udp) if udp.port == tcp_port => {
                 // The renewal is due when the first of the two leases is.
                 lifetime_secs = lifetime_secs.min(udp.lifetime_secs);
                 true
             }
             Ok(Mapped { port: udp_port, .. }) => {
-                // Gateway wouldn't honour the suggestion. A UDP mapping on a
-                // different port is useless (we can't split the listen port), so
+                // The gateway put it elsewhere. A UDP mapping on a different port is useless (we can't split the listen port), so
                 // release it rather than leave it orphaned until the lease ends.
                 //
-                // Except for a probe client: the release is the wildcard
-                // delete, and it is issued from the tunnel address, which is
+                // Except for a probe client: the release is, in Proton's
+                // form, the wildcard delete, and it is issued from the tunnel address, which is
                 // the *daemon's* NAT-PMP identity. Tidying an orphan is worth
                 // a wildcard delete on the paths that own the mapping; it is
                 // never worth one on a path whose contract is that it changes
@@ -310,7 +322,7 @@ impl PortForwarder for NatpmpForwarder {
                     );
                     // ignore-result: tidying only; a mapping the delete
                     // misses lapses when its lease ends.
-                    let _ = self.delete_one(&sock, OP_MAP_UDP, req.gateway);
+                    let _ = self.delete_one(&sock, OP_MAP_UDP, req);
                 } else {
                     warn!(
                         target: "torrentd::vpn::natpmp",
@@ -527,7 +539,7 @@ mod tests {
                 gw.send_to(&resp, peer).unwrap();
             }
         });
-        let m = test_forwarder(gw_port).map(&loopback_req(0)).unwrap();
+        let m = test_forwarder(gw_port).map(&loopback_req()).unwrap();
         server.join().unwrap();
         assert_eq!(m.lifetime_secs, 20);
     }
@@ -557,7 +569,7 @@ mod tests {
             gw.send_to(&success_response(OP_MAP_UDP, 40001), peer)
                 .unwrap();
         });
-        let m = test_forwarder(gw_port).map(&loopback_req(0)).unwrap();
+        let m = test_forwarder(gw_port).map(&loopback_req()).unwrap();
         server.join().unwrap();
         assert_eq!(m.port, 40001);
         assert!(m.udp_mapped, "the UDP answer after the strays was found");
@@ -628,16 +640,32 @@ mod tests {
         }
     }
 
-    /// A request against a loopback fake gateway, the way the daemon builds
-    /// one: the fixed internal port and the caller's suggested external port.
-    fn loopback_req(suggested_port: u16) -> PortMapRequest {
-        PortMapRequest {
-            gateway: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            internal_port: PortMapRequest::INTERNAL_PORT,
-            suggested_port,
-            lifetime_secs: 60,
-        }
+    const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    /// Proton's request against a loopback fake gateway, as the daemon
+    /// builds it.
+    fn loopback_req() -> PortMapRequest {
+        PortMapRequest::proton(LOOPBACK, LOOPBACK, 60)
+    }
+
+    /// Answer `n` requests with the external port `port` gives for their
+    /// opcode, and return every request seen.
+    fn fake_gateway(n: usize, port: fn(u8) -> u16) -> (u16, thread::JoinHandle<Vec<[u8; 12]>>) {
+        let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let gw_port = gw.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            (0..n)
+                .map(|_| {
+                    let mut buf = [0u8; 12];
+                    let (_n, peer) = gw.recv_from(&mut buf).unwrap();
+                    gw.send_to(&success_response(buf[1], port(buf[1])), peer)
+                        .unwrap();
+                    buf
+                })
+                .collect()
+        });
+        (gw_port, server)
     }
 
     #[test]
@@ -655,49 +683,98 @@ mod tests {
         });
 
         let fwd = test_forwarder(gw_port);
-        let req = loopback_req(0);
+        let req = loopback_req();
         let m = fwd.map(&req).unwrap();
         assert_eq!(m.port, 40001);
         assert!(m.udp_mapped, "UDP landed on the TCP port");
         server.join().unwrap();
     }
 
+    /// The bytes `natpmpc -a 1 0 tcp 60` and `… udp 60` send: libnatpmp reads
+    /// `-a <public> <private>` and writes the private port at offset 4, the
+    /// public one at offset 6. Proton documents that pair and repeats it
+    /// unchanged to renew.
     #[test]
-    fn a_renewal_names_internal_port_1_and_asks_to_keep_the_held_port() {
-        // What goes on the wire: RFC 6886 reserves internal port 0 for the
-        // delete-all request, and Proton documents `natpmpc -a 1 0 …`. The
-        // TCP request suggests the port the session already listens on; the
-        // UDP request then suggests whatever TCP was given.
-        let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let gw_port = gw.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            let mut seen = Vec::new();
-            for _ in 0..2 {
-                let mut buf = [0u8; 12];
-                let (_n, peer) = gw.recv_from(&mut buf).unwrap();
-                seen.push(buf);
-                gw.send_to(&success_response(buf[1], 51413), peer).unwrap();
-            }
-            seen
-        });
+    fn proton_s_request_is_external_1_internal_0_for_tcp_and_udp() {
+        let (gw_port, server) = fake_gateway(2, |_| 51413);
+        let m = test_forwarder(gw_port).map(&loopback_req()).unwrap();
+        assert_eq!(m.port, 51413);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                [0, OP_MAP_TCP, 0, 0, 0, 0, 0, 1, 0, 0, 0, 60],
+                [0, OP_MAP_UDP, 0, 0, 0, 0, 0, 1, 0, 0, 0, 60],
+            ],
+        );
+    }
 
+    #[test]
+    fn a_standard_request_is_the_listen_port_both_ways() {
+        let (gw_port, server) = fake_gateway(2, |_| 6891);
+        let req = PortMapRequest::standard(LOOPBACK, LOOPBACK, 6891, 60);
+        let m = test_forwarder(gw_port).map(&req).unwrap();
+        assert_eq!((m.port, m.udp_mapped), (6891, true));
+        let [hi, lo] = 6891u16.to_be_bytes();
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                [0, OP_MAP_TCP, 0, 0, hi, lo, hi, lo, 0, 0, 0, 60],
+                [0, OP_MAP_UDP, 0, 0, hi, lo, hi, lo, 0, 0, 0, 60],
+            ],
+        );
+    }
+
+    /// The external port a standard gateway forwards to the listen port must
+    /// be the one announced, which is the listen port itself.
+    #[test]
+    fn a_standard_gateway_that_maps_another_external_port_is_refused() {
+        let (gw_port, server) = fake_gateway(1, |_| 40001);
+        let req = PortMapRequest::standard(LOOPBACK, LOOPBACK, 6891, 60);
+        assert!(matches!(
+            test_forwarder(gw_port).map(&req),
+            Err(PortForwardError::ExternalPortDiffers {
+                internal: 6891,
+                mapped: 40001
+            })
+        ));
+        server.join().unwrap();
+    }
+
+    /// Every delete a standard request leads to names its own mapping: the
+    /// divergent UDP release, and both halves of the shutdown release.
+    #[test]
+    fn a_standard_delete_is_never_the_wildcard() {
+        let (gw_port, server) = fake_gateway(5, |op| match op {
+            OP_MAP_TCP => 6891,
+            _ => 40002,
+        });
+        let req = PortMapRequest::standard(LOOPBACK, LOOPBACK, 6891, 60);
         let fwd = test_forwarder(gw_port);
-        assert_eq!(fwd.map(&loopback_req(51413)).unwrap().port, 51413);
-        let seen = server.join().unwrap();
-        assert_eq!(seen[0][1], OP_MAP_TCP);
-        assert_eq!(&seen[0][4..6], &1u16.to_be_bytes(), "internal port 1");
+        assert!(!fwd.map(&req).unwrap().udp_mapped);
+        fwd.unmap(&req).unwrap();
+        let [hi, lo] = 6891u16.to_be_bytes();
+        let delete = |op| [0, op, 0, 0, hi, lo, 0, 0, 0, 0, 0, 0];
         assert_eq!(
-            &seen[0][6..8],
-            &51413u16.to_be_bytes(),
-            "held port suggested"
+            server.join().unwrap()[2..],
+            [delete(OP_MAP_UDP), delete(OP_MAP_UDP), delete(OP_MAP_TCP)],
         );
-        assert_eq!(seen[1][1], OP_MAP_UDP);
-        assert_eq!(&seen[1][4..6], &1u16.to_be_bytes(), "internal port 1");
-        assert_eq!(
-            &seen[1][6..8],
-            &51413u16.to_be_bytes(),
-            "TCP's port suggested"
-        );
+    }
+
+    /// With lifetime 0 Proton's request would be the delete-all, so nothing
+    /// is sent at all, by the daemon's client or the probe's.
+    #[test]
+    fn a_mapping_request_with_lifetime_0_is_not_sent() {
+        let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gw.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let gw_port = gw.local_addr().unwrap().port();
+        for fwd in [test_forwarder(gw_port), test_probe_forwarder(gw_port)] {
+            assert!(matches!(
+                fwd.map(&PortMapRequest::proton(LOOPBACK, LOOPBACK, 0)),
+                Err(PortForwardError::ZeroLifetime)
+            ));
+        }
+        assert!(gw.recv_from(&mut [0u8; 12]).is_err(), "nothing was sent");
     }
 
     #[test]
@@ -719,7 +796,7 @@ mod tests {
         });
 
         let fwd = test_forwarder(gw_port);
-        let m = fwd.map(&loopback_req(0)).unwrap();
+        let m = fwd.map(&loopback_req()).unwrap();
         server.join().unwrap();
         assert_eq!(m.port, 40001);
         assert!(!m.udp_mapped);
@@ -738,14 +815,14 @@ mod tests {
         });
 
         let fwd = test_forwarder(gw_port);
-        let req = loopback_req(0);
+        let req = loopback_req();
         assert!(matches!(fwd.map(&req), Err(PortForwardError::Gateway(2))));
         server.join().unwrap();
     }
 
     #[test]
     fn loopback_divergent_udp_is_released_and_tcp_bound() {
-        // Gateway maps TCP=40001 but ignores the suggestion and hands UDP=40002.
+        // Gateway maps TCP=40001 and hands UDP=40002.
         // map() must return the TCP port and release the orphan UDP mapping.
         let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let gw_port = gw.local_addr().unwrap().port();
@@ -757,10 +834,9 @@ mod tests {
             let (_n, peer) = gw.recv_from(&mut buf).unwrap();
             assert_eq!(buf[1], OP_MAP_TCP);
             gw.send_to(&success_response(buf[1], 40001), peer).unwrap();
-            // 2) UDP map, suggested 40001 → gateway insists on 40002
+            // 2) UDP map → 40002
             let (_n, peer) = gw.recv_from(&mut buf).unwrap();
             assert_eq!(buf[1], OP_MAP_UDP);
-            assert_eq!(&buf[6..8], &40001u16.to_be_bytes()); // we suggested TCP's port
             gw.send_to(&success_response(buf[1], 40002), peer).unwrap();
             // 3) UDP deletion (lifetime 0)
             let (_n, peer) = gw.recv_from(&mut buf).unwrap();
@@ -771,7 +847,7 @@ mod tests {
         });
 
         let fwd = test_forwarder(gw_port);
-        let req = loopback_req(0);
+        let req = loopback_req();
         assert_eq!(fwd.map(&req).unwrap().port, 40001);
         server.join().unwrap();
         assert!(
@@ -784,7 +860,7 @@ mod tests {
     fn a_probe_client_issues_no_delete_on_the_divergent_udp_branch() {
         // The check's contract is that the flagless path deletes nothing. The
         // call site cannot hold that: the delete lives *inside* `map`, on the
-        // branch where the gateway ignores the suggested UDP port, and the
+        // branch where the gateway puts UDP on another port, and the
         // socket it is sent from is bound to the tunnel address — the running
         // daemon's own NAT-PMP identity. `delete_one` is the RFC 6886 §3.4
         // wildcard form, so what it removes is every mapping that address
@@ -806,7 +882,7 @@ mod tests {
             let (_n, peer) = gw.recv_from(&mut buf).unwrap();
             assert_eq!(buf[1], OP_MAP_TCP);
             gw.send_to(&success_response(buf[1], 40001), peer).unwrap();
-            // 2) UDP map, suggested 40001 → gateway insists on 40002
+            // 2) UDP map → 40002
             let (_n, peer) = gw.recv_from(&mut buf).unwrap();
             assert_eq!(buf[1], OP_MAP_UDP);
             gw.send_to(&success_response(buf[1], 40002), peer).unwrap();
@@ -817,7 +893,7 @@ mod tests {
         });
 
         let fwd = test_probe_forwarder(gw_port);
-        let req = loopback_req(0);
+        let req = loopback_req();
         // The TCP port is still what the caller gets: refusing to delete does
         // not cost the answer the check exists to obtain.
         assert_eq!(fwd.map(&req).unwrap().port, 40001);
@@ -862,19 +938,16 @@ mod tests {
             for _ in 0..2 {
                 let mut buf = [0u8; 12];
                 let (_n, peer) = gw.recv_from(&mut buf).unwrap();
-                // A deletion request carries lifetime 0 (RFC 6886 §3.4).
-                assert_eq!(&buf[8..12], &0u32.to_be_bytes());
+                // Proton's mapping is keyed on internal port 0, whose delete
+                // (lifetime 0, RFC 6886 §3.4) is the wildcard.
+                assert_eq!(buf[4..], [0; 8]);
                 let resp = success_response(buf[1], 0); // external port 0 = deleted
                 gw.send_to(&resp, peer).unwrap();
             }
         });
 
         let fwd = test_forwarder(gw_port);
-        fwd.unmap(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        )
-        .unwrap();
+        fwd.unmap(&loopback_req()).unwrap();
         server.join().unwrap();
     }
 

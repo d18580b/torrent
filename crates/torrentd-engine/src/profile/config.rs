@@ -10,6 +10,7 @@ use serde::Serializer;
 
 use super::ProfileId;
 use crate::port_forward::PortForwardMode;
+use crate::port_forward::PortMapRequest;
 use crate::vpn::VpnTunnel;
 use crate::vpn::VpnType;
 
@@ -40,8 +41,10 @@ pub enum ProfileNetwork {
         /// Path to the WireGuard/OpenVPN profile for the tunnel.
         vpn_config: PathBuf,
         vpn_interface: String,
-        /// Static listening port. Required for `port_forward = "static"`;
-        /// omitted for `natpmp`, where the gateway assigns one at runtime.
+        /// Listening port. Required for `port_forward = "static"`. Under
+        /// `natpmp` it is present exactly when `port_forward_mapping` is
+        /// `"listen_port"`, and is then the port asked for and bound;
+        /// without it the gateway assigns one at runtime (Proton's form).
         listen_port: Option<u16>,
         /// How this profile's listening port is chosen (default: static).
         port_forward: PortForwardMode,
@@ -73,6 +76,19 @@ pub enum TrackerDns {
     /// comes up; an OpenVPN profile, whose resolver is pushed at runtime,
     /// must name them.
     Tunnel { servers: Vec<std::net::IpAddr> },
+}
+
+/// `port_forward_mapping` as written: which request a natpmp profile sends.
+///
+/// Held in `ProfileNetwork::Vpn` as whether a natpmp profile has a
+/// `listen_port`, which each value requires or refuses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PortForwardMapping {
+    /// Proton's form: external 1, internal 0, and the gateway picks the port.
+    Proton,
+    /// RFC 6886: `listen_port` as both the internal and the external port.
+    ListenPort,
 }
 
 /// `tracker_dns` as written.
@@ -180,6 +196,8 @@ struct RawProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     port_forward_gateway: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    port_forward_mapping: Option<PortForwardMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tracker_dns: Option<TrackerDnsMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tracker_dns_servers: Option<Vec<std::net::IpAddr>>,
@@ -258,6 +276,12 @@ impl TryFrom<RawProfile> for ProfileConfig {
                     "port_forward_gateway",
                     "vpn",
                 )?;
+                r.reject(
+                    &id,
+                    r.port_forward_mapping.is_some(),
+                    "port_forward_mapping",
+                    "vpn",
+                )?;
                 r.reject(&id, r.tracker_dns.is_some(), "tracker_dns", "vpn")?;
                 r.reject(
                     &id,
@@ -290,23 +314,7 @@ impl TryFrom<RawProfile> for ProfileConfig {
                         id.as_str()
                     )
                 };
-                // `listen_port` under NAT-PMP is a value nothing reads. The
-                // gateway assigns the port at runtime, nothing binds the
-                // configured one, Safety Rule 8 does not enter it into
-                // `seen_port` — and `/v1/profiles` then reports it back
-                // under a field documented as "`null` for natpmp profiles".
-                // Accepting and ignoring it is the shape every other
-                // wrong-posture rule in this function exists to refuse.
-                if r.port_forward == Some(PortForwardMode::Natpmp) && r.listen_port.is_some() {
-                    return Err(format!(
-                        "profile {:?} sets port_forward = \"natpmp\" and listen_port. The \
-                         gateway assigns the port at runtime and renews its lease, so nothing \
-                         binds the configured one; read the negotiated port from \
-                         GET /v1/profiles/{} instead.",
-                        id.as_str(),
-                        id.as_str(),
-                    ));
-                }
+                Self::check_port_forward_mapping(&id, &r)?;
                 let vpn_type = r.vpn_type.ok_or_else(|| missing("vpn_type"))?;
                 let tracker_dns = Self::read_tracker_dns(&id, vpn_type, &r)?;
                 ProfileNetwork::Vpn {
@@ -338,6 +346,35 @@ impl TryFrom<RawProfile> for ProfileConfig {
 }
 
 impl ProfileConfig {
+    /// `port_forward_mapping` and `listen_port`, read together on a vpn
+    /// profile.
+    ///
+    /// Proton's request names no port, so a `listen_port` beside it is a
+    /// value nothing reads: refused, like every other key that would be
+    /// accepted and ignored, rather than taken as a wish for the standard
+    /// request, which Proton's gateway is not known to honour.
+    fn check_port_forward_mapping(id: &ProfileId, r: &RawProfile) -> Result<(), String> {
+        let id = id.as_str();
+        let natpmp = r.port_forward == Some(PortForwardMode::Natpmp);
+        match (natpmp, r.port_forward_mapping, r.listen_port) {
+            (false, Some(_), _) => Err(format!(
+                "profile {id:?} sets port_forward_mapping, which only applies to \
+                 port_forward = \"natpmp\""
+            )),
+            (true, Some(PortForwardMapping::ListenPort), None | Some(0)) => Err(format!(
+                "profile {id:?} sets port_forward_mapping = \"listen_port\" and must set a \
+                 listen_port other than 0: it is the port the gateway is asked to forward to"
+            )),
+            (true, None | Some(PortForwardMapping::Proton), Some(_)) => Err(format!(
+                "profile {id:?} sets port_forward = \"natpmp\" and listen_port. Proton's \
+                 gateway assigns the port at runtime and renews its lease, so nothing binds the \
+                 configured one; read the negotiated port from GET /v1/profiles/{id} instead. \
+                 For a standard RFC 6886 gateway, set port_forward_mapping = \"listen_port\"."
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// A vpn profile's `tracker_dns` and `tracker_dns_servers`, read
     /// together: the servers only mean anything with `tracker_dns =
     /// "tunnel"`, and each one is a resolver the tunnel reaches.
@@ -396,6 +433,7 @@ impl ProfileConfig {
             listen_port: None,
             port_forward: None,
             port_forward_gateway: None,
+            port_forward_mapping: None,
             tracker_dns: None,
             tracker_dns_servers: None,
             peer_fingerprint: c.peer_fingerprint.clone(),
@@ -435,6 +473,9 @@ impl ProfileConfig {
                 raw.listen_port = *listen_port;
                 raw.port_forward = Some(*port_forward);
                 raw.port_forward_gateway = port_forward_gateway.clone();
+                if *port_forward == PortForwardMode::Natpmp && listen_port.is_some() {
+                    raw.port_forward_mapping = Some(PortForwardMapping::ListenPort);
+                }
             }
         }
         raw
@@ -533,8 +574,8 @@ impl ProfileConfig {
 
     /// Every port this profile's session is configured to listen on: each
     /// port a host profile's `listen_interfaces` names, or a vpn profile's
-    /// static `listen_port`. Empty for a NAT-PMP profile, whose port the
-    /// gateway assigns at runtime.
+    /// `listen_port`. Empty for a NAT-PMP profile without one, whose port
+    /// the gateway assigns at runtime.
     pub fn configured_listen_ports(&self) -> std::collections::BTreeSet<u16> {
         match &self.network {
             ProfileNetwork::Host {
@@ -563,6 +604,20 @@ impl ProfileConfig {
                 .as_deref()
                 .unwrap_or(Self::DEFAULT_NATPMP_GATEWAY),
             ProfileNetwork::Host { .. } => Self::DEFAULT_NATPMP_GATEWAY,
+        }
+    }
+
+    /// The NAT-PMP request a natpmp profile negotiates, renews and releases
+    /// its mapping with.
+    pub fn port_map_request(
+        &self,
+        gateway: std::net::IpAddr,
+        bind_ip: std::net::IpAddr,
+        lifetime_secs: u32,
+    ) -> PortMapRequest {
+        match self.listen_port() {
+            Some(port) => PortMapRequest::standard(gateway, bind_ip, port, lifetime_secs),
+            None => PortMapRequest::proton(gateway, bind_ip, lifetime_secs),
         }
     }
 

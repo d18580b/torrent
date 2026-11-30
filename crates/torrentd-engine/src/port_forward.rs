@@ -80,32 +80,59 @@ pub struct PortMapRequest {
     /// request egresses *inside* the tunnel and never leaks over the bare
     /// interface.
     pub bind_ip: IpAddr,
-    /// Internal port the mapping is keyed on. Always
-    /// [`PortMapRequest::INTERNAL_PORT`] on the daemon's own paths, so a
-    /// renewal names the same mapping the startup negotiation created.
+    /// Internal port the mapping is keyed on, in the TCP and the UDP request
+    /// alike and in the delete that releases them.
     pub internal_port: u16,
-    /// External port to ask the gateway for. `0` means no preference (the
-    /// first negotiation); a renewal suggests the port the session already
-    /// listens on, so the gateway keeps it where it can. The gateway is free
-    /// to assign a different one either way.
+    /// External port to ask the gateway for. The gateway is free to assign a
+    /// different one.
     pub suggested_port: u16,
     /// Requested lease lifetime, in seconds.
     pub lifetime_secs: u32,
 }
 
 impl PortMapRequest {
-    /// The internal port every mapping request carries: `1`, the value
-    /// ProtonVPN documents (`natpmpc -a 1 0 tcp 60 -g 10.2.0.1`).
+    /// The internal port of the request Proton documents, `natpmpc -a 1 0 tcp
+    /// 60 -g 10.2.0.1`: `-a` takes the *public* port first, so that is
+    /// external 1, internal 0.
     ///
-    /// Not `0`: RFC 6886 §3.4 gives internal port 0 its own meaning, the
-    /// "delete every mapping" request (with lifetime 0), and a mapping
-    /// request carrying it leaves the gateway to guess. Proton's gateway
-    /// forwards the assigned external port to the same port number on the
-    /// tunnel address whatever internal port is named, so the value only has
-    /// to be stable — NAT-PMP keys a mapping on (client, internal port,
-    /// protocol), and a renewal that named a different one would ask for a
-    /// second mapping rather than extend the first.
-    pub const INTERNAL_PORT: u16 = 1;
+    /// RFC 6886 gives a mapping request for internal port 0 no meaning of its
+    /// own; Proton's gateway answers it with a port it picks. With lifetime 0
+    /// the request is §3.4's delete-all, so nothing sends that lifetime
+    /// unless deleting is what it means to do.
+    pub const PROTON_INTERNAL_PORT: u16 = 0;
+
+    /// The external port of the request Proton documents.
+    pub const PROTON_EXTERNAL_PORT: u16 = 1;
+
+    /// Proton's request: the same bytes for the first negotiation and for
+    /// every renewal, as its documented loop sends them.
+    pub fn proton(gateway: IpAddr, bind_ip: IpAddr, lifetime_secs: u32) -> Self {
+        Self {
+            gateway,
+            bind_ip,
+            internal_port: Self::PROTON_INTERNAL_PORT,
+            suggested_port: Self::PROTON_EXTERNAL_PORT,
+            lifetime_secs,
+        }
+    }
+
+    /// The request for a standard RFC 6886 gateway, which forwards to the
+    /// internal port it is asked for: `listen_port`, the port the session
+    /// listens on, and asks to be reachable at.
+    pub fn standard(
+        gateway: IpAddr,
+        bind_ip: IpAddr,
+        listen_port: u16,
+        lifetime_secs: u32,
+    ) -> Self {
+        Self {
+            gateway,
+            bind_ip,
+            internal_port: listen_port,
+            suggested_port: listen_port,
+            lifetime_secs,
+        }
+    }
 }
 
 /// Failure negotiating a forwarded port. `Clone` so test doubles can script a
@@ -120,6 +147,18 @@ pub enum PortForwardError {
     Parse(String),
     #[error("port-forward io error: {0}")]
     Io(String),
+    /// A standard gateway forwards `mapped` to `internal`, but the session
+    /// announces the port it listens on, so only a mapping of that same
+    /// number reaches it.
+    #[error(
+        "gateway mapped external port {mapped} to listen port {internal}; the session announces \
+         the port it listens on, so the two must be the same"
+    )]
+    ExternalPortDiffers { internal: u16, mapped: u16 },
+    /// A lifetime of 0 makes a mapping request a delete (RFC 6886 §3.4), and
+    /// the delete-all where its internal port is 0.
+    #[error("a mapping request with a lifetime of 0 would delete mappings; not sent")]
+    ZeroLifetime,
 }
 
 /// A successful NAT-PMP mapping: the gateway-assigned public port plus the

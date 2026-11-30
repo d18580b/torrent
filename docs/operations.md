@@ -970,7 +970,9 @@ new one until you set it online.
 - `session_state-<profile>.dat` is optional. Without it, the DHT spends a few
   minutes bootstrapping.
 - NAT-PMP ports are negotiated at each bring-up. A `natpmp` profile gets
-  whatever port the gateway hands out, and announces it.
+  whatever port the gateway hands out, and announces it. One with
+  `port_forward_mapping = "listen_port"` asks for its `listen_port` and
+  refuses any other: it is disabled unless the gateway grants that port.
 
 **If a path has to change.** Mount the disks at the old paths if you can, for
 example with a bind mount, and list them in `ReadWritePaths`. List the bind

@@ -5,7 +5,8 @@
 # Runs the real daemon, in a private namespace (see netns.sh), against a
 # NAT-PMP gateway in the peer namespace that moves every renewal to a new
 # port and answers it only at its client's last retransmit, so each renewal
-# spends most of its time on the wire (probe.py natpmp-gateway). The daemon
+# spends most of its time on the wire (probe.py natpmp-gateway). It answers
+# only Proton's request, external port 1 and internal port 0. The daemon
 # raises the tunnel itself from a config under /etc/wireguard, which the
 # drill mounts a private tmpfs over. Then, as route-fence.sh does, the drill
 # deletes the tunnel's `from <address>` rule and waits for the VPN monitor's
