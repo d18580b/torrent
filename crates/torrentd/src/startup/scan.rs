@@ -2531,4 +2531,6 @@ mod tests {
 }
 
 #[cfg(test)]
+mod download_tests;
+#[cfg(test)]
 mod tombstone_tests;

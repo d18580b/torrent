@@ -973,6 +973,328 @@ fn an_upload_mode_torrent_never_takes_a_piece_from_a_willing_seeder() {
     }
 }
 
+/// The mirror of the test above, through the daemon's own alert loop and
+/// stores: of two torrents beside each other in one session, connected to the
+/// same willing seeder, the one added as a download takes its payload and the
+/// other takes nothing.
+///
+/// Across three boots. The first stops before any peer is connected, so the
+/// second downloads on nothing but the recorded intent: the resume data it
+/// loads was written by a session, and the flags it is loaded with are every
+/// boot's, upload mode included. A peer with a corrupt copy is connected
+/// first, so the download survives bad pieces. The third boot finds the
+/// download complete, in upload mode, and unable to leave it.
+#[test]
+#[ignore = "real libtorrent + disk + loopback peers; run with --ignored"]
+fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use libtorrent_safe::TorrentHandle;
+    use torrentd_engine::downloads;
+    use torrentd_engine::policy::apply_download_settings;
+    use torrentd_engine::resume_flags_clear;
+    use torrentd_engine::resume_flags_set;
+    use torrentd_engine::verify_flags;
+    use torrentd_engine::AlertLoopBuilder;
+    use torrentd_engine::AlertLoopHandle;
+    use torrentd_engine::FsResumeStore;
+    use torrentd_engine::FsTorrentStore;
+    use torrentd_engine::ProfileConfig;
+    use torrentd_engine::ProfileId;
+    use torrentd_engine::ProfileNetwork;
+    use torrentd_engine::ProfileSource;
+    use torrentd_engine::RealEngine;
+    use torrentd_engine::RecordingSink;
+    use torrentd_engine::ResumeStore;
+    use torrentd_engine::ShutdownReason;
+    use torrentd_engine::StateMap;
+    use torrentd_engine::SystemClock;
+    use torrentd_engine::TorrentEngine;
+    use torrentd_engine::TorrentPhase;
+
+    let mut settings = support::local_seed_settings();
+    settings.close_redundant_connections = Some(false);
+    let profile = ProfileConfig {
+        id: ProfileId::new("public"),
+        network: ProfileNetwork::Host {
+            listen_interfaces: "127.0.0.1:0".into(),
+            dht: false,
+        },
+        peer_fingerprint: None,
+        user_agent: None,
+        resume_dir: None,
+        torrent_dir: None,
+        allowed_tracker_domains: vec![],
+        allowed_tracker_urls: vec![],
+        upload_rate_limit: None,
+    };
+    let p = &profile.id;
+
+    let names = ["opted-in", "not-opted-in"];
+    let payloads = [
+        support::payload(0x71, FILE_LEN),
+        support::payload(0x72, FILE_LEN),
+    ];
+    let torrents: Vec<Vec<u8>> = (0..2)
+        .map(|i| support::single_file_torrent(names[i], &payloads[i], PIECE_LEN))
+        .collect();
+    let hashes: Vec<_> = torrents
+        .iter()
+        .map(|t| libtorrent_safe::info_hash_from_torrent(t).unwrap())
+        .collect();
+
+    // A peer seeding both payloads, whole or, once it has checked them, with
+    // every byte on its disk wrong. It serves those as they are: libtorrent
+    // hashes a piece again before serving it only in seed mode.
+    let peer = |good: bool, settings: &libtorrent_safe::Settings| {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(settings).unwrap();
+        let handles: Vec<TorrentHandle> = (0..2)
+            .map(|i| {
+                std::fs::write(dir.path().join(names[i]), &payloads[i]).unwrap();
+                session
+                    .add_torrent(AddParams::File {
+                        bytes: torrents[i].clone(),
+                        save_path: dir.path().to_str().unwrap().to_string(),
+                        flags: verify_flags(&profile),
+                        trackers: Vec::new(),
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !session
+            .torrent_statuses()
+            .unwrap()
+            .iter()
+            .all(|st| st.is_seeding)
+        {
+            assert!(Instant::now() < deadline, "the peer checks its payloads");
+            session.drain_alerts();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for i in 0..2 {
+            if !good {
+                let wrong: Vec<u8> = payloads[i].iter().map(|b| b ^ 0xff).collect();
+                std::fs::write(dir.path().join(names[i]), wrong).unwrap();
+            }
+        }
+        (dir, session, handles)
+    };
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let save_dir = tempfile::tempdir().unwrap();
+    let save = save_dir.path().to_str().unwrap().to_string();
+    let torrent_store = Arc::new(FsTorrentStore::new(state_dir.path().join("torrents")));
+
+    struct Boot {
+        engine: Arc<RealEngine>,
+        state: Arc<StateMap>,
+        metrics: Arc<RecordingSink>,
+        resume: Arc<FsResumeStore>,
+        addr: SocketAddr,
+        alert_loop: Option<AlertLoopHandle>,
+    }
+    impl Boot {
+        fn stop(mut self) {
+            let alert_loop = self.alert_loop.take().unwrap();
+            assert!(alert_loop.signal_shutdown(ShutdownReason::Test));
+            alert_loop.join().unwrap();
+            self.engine.close();
+        }
+    }
+    let boot = || {
+        let mut settings = settings.clone();
+        apply_download_settings(&mut settings);
+        let engine = Arc::new(RealEngine::new(&settings).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut addr = None;
+        while addr.is_none() {
+            assert!(Instant::now() < deadline, "the session listens");
+            for alert in engine.pop_alerts() {
+                if let Alert::ListenSucceeded { endpoint, .. } = alert {
+                    let parsed = endpoint.parse::<SocketAddr>().ok();
+                    addr = addr.or(parsed.filter(|a| a.port() != 0));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let state = Arc::new(StateMap::new());
+        let metrics = Arc::new(RecordingSink::new());
+        let resume =
+            Arc::new(FsResumeStore::new(state_dir.path().join("resume")).with_batched_writes(None));
+        let alert_loop = AlertLoopBuilder::new(
+            Arc::new(ProfileSource::new(vec![(
+                p.clone(),
+                Arc::clone(&engine) as Arc<dyn TorrentEngine>,
+            )])),
+            state.clone(),
+            resume.clone(),
+            torrent_store.clone(),
+            metrics.clone(),
+            Arc::new(SystemClock),
+        )
+        .spawn();
+        Boot {
+            engine,
+            state,
+            metrics,
+            resume,
+            addr: addr.unwrap(),
+            alert_loop: Some(alert_loop),
+        }
+    };
+    // Every later boot loads both the one way: the resume data as it was
+    // saved, with the flags the boot's resume scan asserts.
+    let load = |b: &Boot| -> Vec<TorrentHandle> {
+        (0..2)
+            .map(|i| {
+                let bytes = b.resume.read(p, &hashes[i]).unwrap().expect("resume data");
+                let params = AddParams::Resume {
+                    bytes: bytes.into_inner(),
+                    torrent: Some(torrents[i].clone()),
+                    save_path: None,
+                    flags_set: resume_flags_set(&profile),
+                    flags_clear: resume_flags_clear(),
+                };
+                downloads::add_at_boot(&*b.engine, &b.state, &*torrent_store, p, hashes[i], params)
+                    .unwrap()
+            })
+            .collect()
+    };
+    let phase = |b: &Boot, i: usize| b.state.get(&hashes[i]).map(|st| st.phase);
+    let until = |what: &str, secs: u64, done: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // --- the first boot: both added, nothing to take from ---
+    let first = boot();
+    for i in 0..2 {
+        let params = AddParams::File {
+            bytes: torrents[i].clone(),
+            save_path: save.clone(),
+            flags: verify_flags(&profile),
+            trackers: Vec::new(),
+        };
+        if i == 0 {
+            downloads::add(
+                &*first.engine,
+                &first.state,
+                &*torrent_store,
+                p,
+                hashes[i],
+                params,
+            )
+            .unwrap();
+        } else {
+            first.engine.add_torrent(params).unwrap();
+        }
+    }
+    until("both are told apart", 15, &mut || {
+        phase(&first, 0) == Some(TorrentPhase::Downloading)
+            && phase(&first, 1) == Some(TorrentPhase::Incomplete)
+    });
+    first.stop();
+
+    // --- the second: the corrupt peer, then the good one ---
+    let second = boot();
+    let handles = load(&second);
+    until("the intent survived the boot", 15, &mut || {
+        phase(&second, 0) == Some(TorrentPhase::Downloading)
+            && phase(&second, 1) == Some(TorrentPhase::Incomplete)
+    });
+    // A bad peer is banned by its address, so it is given one of its own.
+    let mut elsewhere = settings.clone();
+    elsewhere.listen_interfaces = Some("127.0.0.2:0".into());
+    elsewhere.outgoing_interfaces = Some("127.0.0.2".into());
+    let (_bad_dir, bad, bad_handles) = peer(false, &elsewhere);
+    let dial = |s: &Session, handles: &[TorrentHandle], to: SocketAddr| {
+        s.drain_alerts();
+        for st in s.torrent_statuses().unwrap() {
+            if st.num_peers == 0 {
+                let h = handles.iter().find(|h| h.id == st.handle.id).unwrap();
+                s.connect_peer(*h, to).unwrap();
+            }
+        }
+    };
+    let mut phases = Vec::new();
+    until("a bad piece arrives", 30, &mut || {
+        dial(&bad, &bad_handles, second.addr);
+        phases.push(phase(&second, 0));
+        second.metrics.count_for("hash_failures_total") > 0
+    });
+    drop(bad);
+    let (_good_dir, good, good_handles) = peer(true, &settings);
+    let record = torrent_store
+        .path_for(p, &hashes[0])
+        .with_extension("download");
+    assert!(record.exists());
+    let mut seen_together = false;
+    // Completion waits for the 30-second statistics.
+    until("the download completes and is settled", 90, &mut || {
+        dial(&good, &good_handles, second.addr);
+        let statuses = good.torrent_statuses().unwrap();
+        seen_together |= statuses
+            .iter()
+            .any(|st| st.handle.id == good_handles[1].id && st.num_peers > 0);
+        phases.push(phase(&second, 0));
+        !record.exists()
+    });
+    assert!(
+        seen_together,
+        "the other torrent had the seeder to take from"
+    );
+    for bad in [
+        TorrentPhase::Checking,
+        TorrentPhase::Errored,
+        TorrentPhase::DiskError,
+    ] {
+        assert!(!phases.contains(&Some(bad)), "{bad:?}: {phases:?}");
+    }
+    let taken = |b: &Boot, h| b.engine.download_counters(h).unwrap();
+    assert_eq!(
+        std::fs::read(save_dir.path().join(names[0])).unwrap(),
+        payloads[0]
+    );
+    assert!(taken(&second, handles[0]).failed_bytes > 0);
+    assert_eq!(taken(&second, handles[1]).total_payload_download, 0);
+    assert!(!save_dir.path().join(names[1]).exists());
+    assert_eq!(
+        second.metrics.count_for("upload_mode_reasserts_total"),
+        0,
+        "neither torrent was found where it should not be",
+    );
+    let upload_mode = |b: &Boot| {
+        let statuses = b.engine.torrent_statuses().unwrap();
+        assert_eq!(statuses.len(), 2);
+        statuses.iter().all(|st| {
+            TorrentFlags::from_bits_truncate(st.flags).contains(TorrentFlags::UPLOAD_MODE)
+        })
+    };
+    assert!(upload_mode(&second));
+    assert!(second.engine.set_download(handles[0], true).is_err());
+    second.stop();
+
+    // --- the third: complete, and a seed like any other ---
+    let third = boot();
+    let handles = load(&third);
+    until("the finished download seeds", 15, &mut || {
+        phase(&third, 0) == Some(TorrentPhase::Seeding)
+    });
+    assert!(upload_mode(&third));
+    assert!(third.state.downloads().is_empty());
+    for h in handles {
+        assert!(third.engine.set_download(h, true).is_err());
+    }
+    third.stop();
+}
+
 /// A magnet on a DHT-enabled host profile, before its metadata arrives.
 ///
 /// A host profile trusts a torrent's own `private` bit, and a magnet has none
