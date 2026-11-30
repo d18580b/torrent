@@ -128,6 +128,16 @@ impl World {
     }
 
     fn status(&self, h: TorrentHandle, state: u32, flags: TorrentFlags) {
+        self.status_finished(h, state, flags, matches!(state, 4 | 5));
+    }
+
+    fn status_finished(
+        &self,
+        h: TorrentHandle,
+        state: u32,
+        flags: TorrentFlags,
+        is_finished: bool,
+    ) {
         let s = TorrentStatusView {
             handle: h,
             state,
@@ -142,7 +152,7 @@ impl World {
             progress: 0.0,
             has_metadata: true,
             needs_save_resume: false,
-            is_finished: matches!(state, 4 | 5),
+            is_finished,
             is_seeding: state == 5,
             has_error: false,
         };
@@ -508,6 +518,23 @@ fn a_finished_status_completes_too() {
     w.status(h, 5, TorrentFlags::empty());
     assert_eq!(w.last_set(), Some(false));
     assert!(w.mock.set_download(h, true).is_ok());
+}
+
+/// A check takes a completion back even from a status that still says
+/// finished, and a finished state alone, without that bit, completes nothing.
+#[test]
+fn only_a_finished_state_that_says_finished_completes() {
+    let w = World::new();
+    let (checked, unsure) = (w.add(1), w.add(2));
+    w.has(checked, SIZE);
+    w.finished(checked);
+    assert_eq!(w.download(checked).unwrap().stage, DownloadStage::Flushing);
+    w.status_finished(checked, 1, TorrentFlags::UPLOAD_MODE, true);
+    assert_eq!(w.download(checked).unwrap().stage, DownloadStage::Fetching);
+
+    w.has(unsure, SIZE);
+    w.status_finished(unsure, 4, TorrentFlags::empty(), false);
+    assert_eq!(w.download(unsure).unwrap().stage, DownloadStage::Fetching);
 }
 
 #[test]
