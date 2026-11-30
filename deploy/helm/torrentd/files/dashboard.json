@@ -392,7 +392,7 @@
       "id": 27,
       "type": "timeseries",
       "title": "Port-forward failures by stage",
-      "description": "NAT-PMP attempts that failed: renew when the gateway did not answer or refused the lease (provider side, TorrentdPortForwardRenewFailed), rebind when it named a new port the session could not be rebound to (local side, TorrentdPortForwardRebindFailed). natpmp profiles only.",
+      "description": "NAT-PMP attempts that failed: renew when the gateway did not answer or refused the lease (provider side, TorrentdPortForwardRenewFailed), rebind when the session was not confirmed listening on the port it forwards: a new port it could not be rebound to, a lost listener that could not be reopened, or sockets that could not be read (local side, TorrentdPortForwardRebindFailed). natpmp profiles only.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 68 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0 }, "overrides": [] },

@@ -973,7 +973,15 @@ pub(crate) fn record_outcome(
             metrics.inc_counter("profile_port_forward_rebind_failures_total", &labels);
             metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
             e.update_health(|h| h.port_forward_ok = false);
-            if previous == new {
+            if let RebindFailure::Unchecked(_) = reason {
+                warn!(
+                    target: "torrentd::port_forward_monitor",
+                    profile_id = %profile_id, forwarded_port = new,
+                    error.cause = %reason,
+                    "NAT-PMP renewed the port but whether the session listens on it could not \
+                     be read; its sockets were left as they are, and the next renewal asks again",
+                );
+            } else if previous == new {
                 warn!(
                     target: "torrentd::port_forward_monitor",
                     profile_id = %profile_id, forwarded_port = new,
@@ -2192,6 +2200,80 @@ mod tests {
         assert_eq!(sink.count_for("profile_forwarded_port_changes_total"), 0);
         let lease = entry.health().forwarded_lease.unwrap();
         assert_eq!(lease.udp, Some(lease.tcp), "UDP is mapped too");
+    }
+
+    /// This thread's log, until the guard is dropped.
+    fn captured_log() -> (
+        crate::tracing_init::Buf,
+        torrentd_engine::testing::SubscriberGuard,
+    ) {
+        let log = crate::tracing_init::Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        (log, torrentd_engine::testing::set_subscriber(subscriber))
+    }
+
+    /// The fence drill tells a held renewal from no renewal by this line's
+    /// start, `HELD` in `deploy/drill/probe.py`.
+    #[test]
+    fn the_fence_drill_reads_a_held_renewal_s_log_line() {
+        let probe = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/drill/probe.py"),
+        )
+        .unwrap();
+        let (_, held) = probe.split_once("\nHELD = (").expect("HELD is defined");
+        let (held, _) = held.split_once("\n)").expect("HELD's parenthesis ends");
+        // Adjacent string literals, which Python joins.
+        let held: String = held.split('"').skip(1).step_by(2).collect();
+        assert!(!held.is_empty());
+
+        let (entry, _) = natpmp_entry("acct_a", 6881);
+        let (log, guard) = captured_log();
+        record_outcome(
+            &entry,
+            &RecordingSink::new(),
+            RenewOutcome::RebindFailed {
+                previous: 6881,
+                new: 40001,
+                epoch: GatewayEpoch::now(1),
+                rebooted: false,
+                lifetime_secs: LEASE_SECS,
+                reason: RebindFailure::Fenced,
+            },
+        );
+        drop(guard);
+        let log = log.text();
+        assert!(log.contains(&held), "{held:?} is not in {log}");
+    }
+
+    /// Sockets that cannot be read may hold the listener, so nothing is closed
+    /// and the log does not say connections are refused; but the profile is
+    /// not known to listen, so it is counted and reads down.
+    #[tokio::test]
+    async fn an_unreadable_listener_is_counted_and_down_and_left_alone() {
+        let (entry, engine) = natpmp_entry("acct_a", 6881);
+        let sink = RecordingSink::new();
+        let listen = ListenEvents::with_probe(|_, _| Err(std::io::Error::other("no /proc")));
+        listen.attach();
+        let fwd = MockForwarder::with_ports([6881]);
+
+        let (log, guard) = captured_log();
+        let listen = Arc::new(listen);
+        let next = renew_once(&entry, &sink, &forwarder(&fwd), &listen, free, unfenced).await;
+        drop(guard);
+        let log = log.text();
+
+        assert_eq!(next.delay, RETRY_INTERVAL);
+        assert!(next.rebound_at.is_none());
+        assert_eq!(failure_stages(&sink), ["rebind"]);
+        assert_eq!(gauge(&sink, "profile_port_forward_up"), Some(0.0));
+        assert!(!entry.health().port_forward_ok);
+        assert!(engine.calls().is_empty(), "got {:?}", engine.calls());
+        assert!(log.contains("could not be read"), "{log}");
+        assert!(log.contains("no /proc"), "{log}");
+        assert!(!log.contains("accepts no incoming connections"), "{log}");
     }
 
     /// A renewal on the wire when the daemon stops leaves the sockets as they

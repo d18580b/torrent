@@ -407,17 +407,21 @@ pub const CATALOGUE: &[Series] = catalogue! {
          checked.";
     "profile_vpn_handshake_age_seconds" Gauge VpnProfile OnFirstEvent => "Age of the last WireGuard handshake.";
     // port forwarding
-    "profile_port_forward_up" Gauge NatpmpProfile Owner("live natpmp profiles") => "1 while the NAT-PMP lease is held.";
+    "profile_port_forward_up" Gauge NatpmpProfile Owner("live natpmp profiles") =>
+        "1 while the NAT-PMP lease is held and the session listens on the forwarded port, as the \
+         last renewal found; 1 at boot until the first.";
     "profile_forwarded_port" Gauge NatpmpProfile Owner("live natpmp profiles") => "The forwarded port.";
     "profile_port_forward_renewals_total" Counter NatpmpProfile Owner("live natpmp profiles") =>
         "NAT-PMP lease renewals.";
     "profile_port_forward_failures_total" Counter NatpmpProfile ("stage": &["renew", "rebind", "port_taken"])
         Owner("live natpmp profiles") =>
         "NAT-PMP attempts that failed, by stage: renew when the gateway did not answer or \
-         refused the lease, rebind when it named a new port the session could not be rebound to, \
-         port_taken when it named a port another profile holds.";
+         refused the lease, rebind when the session was not confirmed listening on the port it \
+         forwards (a new port it could not be rebound to, a lost listener that could not be \
+         reopened, or sockets that could not be read), port_taken when it named a port another profile holds.";
     "profile_port_forward_rebind_failures_total" Counter NatpmpProfile Owner("live natpmp profiles") =>
-        "The failures above where the gateway named a new port and the session could not be rebound to it.";
+        "The failures above at stage rebind: the session was not confirmed listening on the port \
+         the gateway forwards.";
     "profile_forwarded_port_changes_total" Counter NatpmpProfile Owner("live natpmp profiles") =>
         "Times the gateway handed out a different port.";
     "profile_vpn_gateway_reboots_total" Counter NatpmpProfile Owner("live natpmp profiles") =>

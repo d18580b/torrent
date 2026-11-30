@@ -250,7 +250,10 @@ def natpmp_gateway(addr, log, first_port="40000", hold_attempts="4"):
 
 FENCE = "VPN tunnel unhealthy"
 REBOUND = "NAT-PMP port changed; rebound live session"
-HELD = "NAT-PMP renewed with a new port after the profile was fenced"
+HELD = (
+    "NAT-PMP renewed with a new port, or one the session does not listen on, "
+    "after the profile was fenced"
+)
 REANNOUNCED = "reannounced the profile's torrents after the port change"
 
 

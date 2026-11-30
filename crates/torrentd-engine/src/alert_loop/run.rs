@@ -216,7 +216,14 @@ pub(super) fn run(
                     );
                     // Before the drain, which can last `shutdown_drain_secs`
                     // (up to an hour), and before the failure is published,
-                    // which wakes a rebind waiting on it.
+                    // which wakes a rebind waiting on it. The stream is closed
+                    // first: the monitor that would stop the renewals hears
+                    // of this only once `on_fatal` fires, after the rest of
+                    // the batch, and one answered until then would find no
+                    // listener and reopen the sockets.
+                    if let Some(events) = &hooks.listen_events {
+                        events.close();
+                    }
                     take_profile_off_the_wire(&profile, &source);
                     wrong_device = Some(cause);
                 }
@@ -224,7 +231,8 @@ pub(super) fn run(
             if let Some(events) = &hooks.listen_events {
                 match &alert {
                     // Published as the failure it is, so a rebind waiting on
-                    // it reverts instead of announcing the new port.
+                    // it gives up instead of announcing the new port. The
+                    // stream is closed, so it does not revert either.
                     Alert::ListenSucceeded { endpoint, .. } => {
                         events.publish(&profile, endpoint, wrong_device)
                     }

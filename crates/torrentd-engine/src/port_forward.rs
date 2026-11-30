@@ -390,7 +390,8 @@ pub enum RebindFailure {
     TimedOut,
     /// The profile was fenced while the gateway was answering, so the
     /// session was left alone: a fenced profile is not moved onto a new port
-    /// or reannounced.
+    /// or reannounced. Also the alert loop having closed the stream
+    /// ([`ListenEvents::close`]) before the new listen interface was set.
     Fenced,
     /// Whether the session listens on the unchanged port could not be read;
     /// the message is the kernel's. The session was left alone.
@@ -495,6 +496,7 @@ pub struct ListenEvents {
     log: Mutex<ListenLog>,
     published: Condvar,
     probe: ListenProbe,
+    closed: Mutex<bool>,
 }
 
 type ListenProbeFn = dyn Fn(SocketAddr, &str) -> io::Result<bool> + Send + Sync;
@@ -542,6 +544,35 @@ impl ListenEvents {
     /// Whether a publisher is running and has cleared its boot backlog.
     pub fn is_attached(&self) -> bool {
         self.attached.load(Ordering::Acquire)
+    }
+
+    /// Mark the stream closed, for good: no renewal sets a listen interface
+    /// from here on, a revert included. The alert loop calls this before it
+    /// closes the sockets of a profile it found on the wrong device. The
+    /// daemon is stopping by then, so nothing would check the device of a
+    /// socket opened after it.
+    pub fn close(&self) {
+        *self.closed.lock() = true;
+    }
+
+    /// Set `engine`'s listen interface, unless the stream is closed. The lock
+    /// is held across the set, so one that got in before [`ListenEvents::close`]
+    /// is queued on the session ahead of the close that follows it.
+    fn apply_unless_closed(
+        &self,
+        engine: &dyn TorrentEngine,
+        listen_interfaces: String,
+    ) -> Result<(), RebindFailure> {
+        let closed = self.closed.lock();
+        if *closed {
+            return Err(RebindFailure::Fenced);
+        }
+        engine
+            .apply_settings(&Settings {
+                listen_interfaces: Some(listen_interfaces),
+                ..Default::default()
+            })
+            .map_err(|_| RebindFailure::Apply)
     }
 
     /// Record a listen outcome for `profile`. `endpoint` is the alert's
@@ -762,6 +793,8 @@ pub struct Reannounce {
 ///   reason. The session may then be listening on neither port, and the next
 ///   renewal, whichever port it is handed, finds that and reopens the
 ///   sockets.
+/// - Once the alert loop has closed `target.listen` ([`ListenEvents::close`]),
+///   neither the new port, the reopen nor the revert is applied.
 ///
 /// A gateway reboot ([`gateway_rebooted`] against `previous_epoch`) needs no special
 /// recovery here: the `map` call that observed it already re-created the
@@ -833,9 +866,9 @@ pub fn renew_and_rebind(
             if !target.listen.is_attached() {
                 return failed(RebindFailure::Unobserved);
             }
-            let listen_on = |p: u16| Settings {
-                listen_interfaces: Some(crate::profile::bind_endpoint(iface, p)),
-                ..Default::default()
+            let listen_on = |p: u16| {
+                let at = crate::profile::bind_endpoint(iface, p);
+                target.listen.apply_unless_closed(engine, at)
             };
             let new_endpoint = SocketAddr::new(tunnel_ip, port);
             // Held until the rebind is settled, so a `listen_failed` for the
@@ -857,16 +890,12 @@ pub fn renew_and_rebind(
             // name this port. Emptied first, applying the port always
             // reopens it and posts an outcome to wait for.
             if matches!(listening, Ok(false)) {
-                let close = Settings {
-                    listen_interfaces: Some(String::new()),
-                    ..Default::default()
-                };
-                if engine.apply_settings(&close).is_err() {
-                    return failed(RebindFailure::Apply);
+                if let Err(reason) = target.listen.apply_unless_closed(engine, String::new()) {
+                    return failed(reason);
                 }
             }
-            if engine.apply_settings(&listen_on(port)).is_err() {
-                return failed(RebindFailure::Apply);
+            if let Err(reason) = listen_on(port) {
+                return failed(reason);
             }
             let confirmation =
                 target
@@ -885,8 +914,9 @@ pub fn renew_and_rebind(
                 }
                 // Best effort: were this refused too, the next renewal finds
                 // no listener on the previous port and reopens the sockets.
+                // A closed stream refuses it, and the sockets stay closed.
                 let cursor = target.listen.cursor();
-                if engine.apply_settings(&listen_on(previous_port)).is_ok() {
+                if listen_on(previous_port).is_ok() {
                     // The rebind stays in progress until the revert's own
                     // outcome arrives, bounded like the rebind's. libtorrent
                     // posts every outcome of the reopen onto the new port

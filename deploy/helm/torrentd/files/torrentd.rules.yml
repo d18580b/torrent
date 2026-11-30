@@ -256,7 +256,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Profile {{ $labels.profile_id }} holds no NAT-PMP lease; incoming connections are not forwarded"
+          summary: "Profile {{ $labels.profile_id }} has no working NAT-PMP forward: the lease was not renewed, or its session is not confirmed listening on the forwarded port; incoming connections may not reach it"
 
       - alert: TorrentdPortForwardRenewFailed
         # Provider side: the gateway did not answer or refused the lease. The
@@ -272,15 +272,18 @@ groups:
           summary: "The NAT-PMP gateway did not renew profile {{ $labels.profile_id }}'s lease; a provider-side problem, retried in seconds"
 
       - alert: TorrentdPortForwardRebindFailed
-        # Local side: the gateway named a new port and the session could not
-        # be rebound to it, so the session still listens on the old port.
+        # Local side: the session was not confirmed listening on the port the
+        # gateway forwards. It named a new port the session could not be
+        # rebound to, so the session was put back on the old one; or it
+        # renewed the same port and the session's lost listener could not be
+        # reopened, or its sockets could not be read. Retried in seconds.
         expr: >
           increase(torrentd_profile_port_forward_failures_total{stage="rebind"}[15m]) > 0
           or torrentd_boot_port_forward_failures{stage="rebind"} > 0
         labels:
           severity: warning
         annotations:
-          summary: "Profile {{ $labels.profile_id }}'s session could not be rebound to the port the gateway forwarded; it still listens on the old one"
+          summary: "Profile {{ $labels.profile_id }}'s session was not confirmed listening on the port the gateway forwarded; incoming connections may not reach it until a retry confirms it"
 
       - alert: TorrentdListenFailed
         expr: torrentd_listen_failure_active == 1
