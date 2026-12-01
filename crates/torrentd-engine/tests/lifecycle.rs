@@ -35,6 +35,9 @@
 //!   - disk-error recovery: an unreadable payload leaves the torrent paused
 //!     with a libtorrent error (not newly in upload mode), and `resume()`
 //!     clears both and seeds, with `UPLOAD_MODE` untouched.
+//!   - a failing disk: on a filesystem that answers EIO part-way through the
+//!     file, the disk-error retry's re-reads are bounded, and it recovers a
+//!     torrent whose disk does.
 
 mod support;
 
@@ -1282,6 +1285,214 @@ fn resume_clears_the_error_a_disk_failure_left_and_keeps_upload_mode() {
         flags.contains(TorrentFlags::UPLOAD_MODE),
         "resume() never clears upload_mode; flags={flags:?}",
     );
+}
+
+/// The real time, moved on by what the test skips.
+#[derive(Debug, Default)]
+struct SkippingClock(std::sync::Mutex<Duration>);
+
+impl torrentd_engine::Clock for SkippingClock {
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now() + *self.0.lock().unwrap()
+    }
+
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// A torrent of one file on a [`support::faultfs::FaultFs`], added unchecked
+/// to a real session whose alerts the real alert loop handles.
+struct OnFailingDisk {
+    fs: support::faultfs::FaultFs,
+    _dir: tempfile::TempDir,
+    clock: std::sync::Arc<SkippingClock>,
+    engine: std::sync::Arc<torrentd_engine::RealEngine>,
+    alerts: Option<torrentd_engine::AlertLoopHandle>,
+    h: libtorrent_safe::TorrentHandle,
+}
+
+impl OnFailingDisk {
+    const LEN: usize = 4 << 20;
+    /// The sector that fails, three quarters of the way through.
+    const BROKEN: usize = 3 << 20;
+
+    fn new(garbled: bool) -> Self {
+        use std::sync::Arc;
+
+        use torrentd_engine as te;
+        use torrentd_engine::TorrentEngine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = support::payload(7, Self::LEN);
+        let torrent = support::single_file_torrent("seed-F", &data, PIECE_LEN);
+        let fs = support::faultfs::FaultFs::mount(dir.path(), "seed-F", data);
+        fs.break_range(Self::BROKEN, Self::BROKEN + 4096);
+        if garbled {
+            fs.garble();
+        }
+
+        let engine = Arc::new(te::RealEngine::new(&support::local_seed_settings()).unwrap());
+        let source = te::ProfileSource::new(vec![(
+            te::ProfileId::new("p"),
+            Arc::clone(&engine) as Arc<dyn te::TorrentEngine>,
+        )]);
+        let clock = Arc::new(SkippingClock::default());
+        let alerts = te::AlertLoopBuilder::new(
+            Arc::new(source),
+            Arc::new(te::StateMap::new()),
+            Arc::new(te::MemoryResumeStore::new()),
+            Arc::new(te::MemoryTorrentStore::new()),
+            Arc::new(te::NoopSink),
+            Arc::clone(&clock) as Arc<dyn te::Clock>,
+        )
+        .spawn();
+        let h = engine
+            .add_torrent(AddParams::File {
+                bytes: torrent,
+                save_path: dir.path().to_str().unwrap().to_owned(),
+                flags: TorrentFlags::UPLOAD_MODE,
+                trackers: Vec::new(),
+            })
+            .unwrap();
+        Self {
+            fs,
+            _dir: dir,
+            clock,
+            engine,
+            alerts: Some(alerts),
+            h,
+        }
+    }
+
+    fn wait(
+        &self,
+        within: Duration,
+        done: impl Fn(&torrentd_engine::TorrentState) -> bool,
+    ) -> bool {
+        let state = self.alerts.as_ref().unwrap().state();
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            if state.get(&self.h.infohash).is_some_and(|st| done(&st)) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn await_failed_check(&self) {
+        assert!(
+            self.wait(Duration::from_secs(30), |st| st.has_error
+                && st.phase == torrentd_engine::TorrentPhase::Paused),
+            "the check did not fail on the broken sector"
+        );
+    }
+
+    /// Move the clock on past the longest delay between two checks, the page
+    /// cache having been reused meanwhile. Returns whether a check ran, once
+    /// it has failed again.
+    fn skip_a_day_and_see_a_check_fail(&self) -> bool {
+        self.fs.drop_cache();
+        let faults = self.fs.faults();
+        *self.clock.0.lock().unwrap() += Duration::from_secs(25 * 3600);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.fs.faults() == faults {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The status in hand may still be the last failure's.
+        std::thread::sleep(Duration::from_millis(1500));
+        self.await_failed_check();
+        true
+    }
+
+    fn assert_seeds(&self) {
+        assert!(
+            self.wait(Duration::from_secs(30), |st| st.is_seeding
+                && !st.has_error
+                && st.phase == torrentd_engine::TorrentPhase::Seeding),
+            "the repaired torrent did not seed"
+        );
+        assert_eq!(self.fs.changes(), 0, "the payload was written to");
+    }
+
+    fn stop(mut self) {
+        let alerts = self.alerts.take().unwrap();
+        assert!(alerts.signal_shutdown(torrentd_engine::ShutdownReason::Test));
+        alerts.join().expect("the alert loop");
+    }
+}
+
+/// A sector that stays unreadable part-way through the file, on a disk that
+/// returns garbage for the rest: each check reads everything before the
+/// sector, meets a real EIO, and the next, which skips only the pieces this
+/// one verified, starts over. Whatever time passes, the retry reads no more
+/// than its 12 checks' worth, and the operator can still bring the torrent
+/// back once the disk is repaired.
+#[test]
+#[ignore = "real libtorrent + a failing filesystem; run with --ignored"]
+fn a_failing_disk_is_reread_a_bounded_number_of_times() {
+    use torrentd_engine::TorrentEngine;
+
+    if !support::faultfs::in_mount_namespace("a_failing_disk_is_reread_a_bounded_number_of_times") {
+        return;
+    }
+    const CHECKS: u64 = 12;
+    let disk = OnFailingDisk::new(true);
+    disk.await_failed_check();
+
+    let mut checks = 0;
+    while disk.skip_a_day_and_see_a_check_fail() {
+        checks += 1;
+        assert!(
+            checks <= CHECKS,
+            "{checks} checks, {} bytes read of a file of {}",
+            disk.fs.served(),
+            OnFailingDisk::LEN
+        );
+    }
+    assert_eq!(checks, CHECKS, "the retry gave up early");
+    // The check of the add, and the retry's: each read up to the sector, at
+    // least, and none more than the file.
+    let served = disk.fs.served();
+    let most = (CHECKS + 1) * OnFailingDisk::LEN as u64;
+    assert!(
+        (CHECKS * OnFailingDisk::BROKEN as u64..=most).contains(&served),
+        "{served} bytes read in {} checks",
+        CHECKS + 1
+    );
+    for _ in 0..3 {
+        assert!(!disk.skip_a_day_and_see_a_check_fail());
+    }
+    assert_eq!(disk.fs.served(), served, "read on after the last check");
+
+    disk.fs.repair();
+    disk.engine.resume_torrent(disk.h).unwrap();
+    disk.assert_seeds();
+    disk.stop();
+}
+
+/// A disk that recovers while the retry still has checks to start: the next
+/// one brings the torrent back by itself.
+#[test]
+#[ignore = "real libtorrent + a failing filesystem; run with --ignored"]
+fn a_failing_disk_that_recovers_is_seeded_by_the_retry() {
+    if !support::faultfs::in_mount_namespace("a_failing_disk_that_recovers_is_seeded_by_the_retry")
+    {
+        return;
+    }
+    let disk = OnFailingDisk::new(false);
+    disk.await_failed_check();
+    assert!(disk.skip_a_day_and_see_a_check_fail());
+    disk.fs.repair();
+    *disk.clock.0.lock().unwrap() += Duration::from_secs(25 * 3600);
+    disk.assert_seeds();
+    disk.stop();
 }
 
 /// The HTTP API's per-torrent queries, through `RealEngine` against a real

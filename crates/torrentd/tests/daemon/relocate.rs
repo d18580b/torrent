@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 use sha1::Digest;
 
+use super::support::faultfs::in_mount_namespace;
+use super::support::faultfs::SmallFs;
 use super::*;
 
 /// Preloaded into a daemon. While the file `HOLD_GATE` names exists, the call
@@ -83,8 +85,8 @@ int remove(const char *path) {
 }
 "#;
 
-const BLOCK: usize = 16 * 1024;
-const PIECE_LEN: usize = 64 * 1024;
+pub(super) const BLOCK: usize = 16 * 1024;
+pub(super) const PIECE_LEN: usize = 64 * 1024;
 
 /// The torrent's files, in order, and their sizes: each copied in more than
 /// one write but the last, and none ending on a piece.
@@ -129,7 +131,7 @@ fn outline(tree: &Tree) -> Vec<(&str, usize, String)> {
 
 /// `len` bytes no two blocks of which are alike, so a block served from the
 /// wrong place is one that differs.
-fn noise(len: usize) -> Vec<u8> {
+pub(super) fn noise(len: usize) -> Vec<u8> {
     let mut x = 0x9e37_79b9_7f4a_7c15_u64;
     let mut out = Vec::with_capacity(len + 8);
     while out.len() < len {
@@ -438,7 +440,7 @@ impl Library {
 }
 
 /// A peer of the daemon, which downloads what it asks for and no more.
-struct Peer {
+pub(super) struct Peer {
     stream: TcpStream,
     unchoked: bool,
     len: usize,
@@ -446,7 +448,13 @@ struct Peer {
 
 impl Peer {
     fn connect(lib: &Library) -> Self {
-        let infohash = libtorrent_safe::InfoHash::from_hex(&lib.ih).unwrap();
+        Self::connect_to(&lib.ih, lib.port, lib.data.len())
+    }
+
+    /// A peer of the daemon on `port`, for the torrent `ih` of `len` bytes in
+    /// pieces of [`PIECE_LEN`].
+    pub(super) fn connect_to(ih: &str, port: u16, len: usize) -> Self {
+        let infohash = libtorrent_safe::InfoHash::from_hex(ih).unwrap();
         let mut hello = b"\x13BitTorrent protocol".to_vec();
         hello.extend_from_slice(&[0; 8]);
         hello.extend_from_slice(&infohash.0);
@@ -458,7 +466,7 @@ impl Peer {
         // One connection per address: the daemon turns this one away until it
         // has noticed that the last peer left.
         let mut stream = poll("the handshake", Duration::from_secs(30), || {
-            let mut stream = TcpStream::connect(("127.0.0.1", lib.port)).ok()?;
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
             stream
                 .set_read_timeout(Some(Duration::from_secs(60)))
                 .unwrap();
@@ -470,7 +478,7 @@ impl Peer {
         let mut peer = Self {
             stream,
             unchoked: false,
-            len: lib.data.len(),
+            len,
         };
         while !peer.unchoked {
             peer.message();
@@ -478,18 +486,31 @@ impl Peer {
         peer
     }
 
-    fn blocks(&self) -> usize {
+    pub(super) fn blocks(&self) -> usize {
         self.len.div_ceil(BLOCK)
     }
 
     /// One message, returning the block it carries where it carries one.
     fn message(&mut self) -> Option<(usize, Vec<u8>)> {
+        let message = self.try_message().expect("a message");
+        assert_ne!(
+            message.first(),
+            Some(&0),
+            "the daemon choked a peer it has slots for"
+        );
+        self.take(message)
+    }
+
+    fn try_message(&mut self) -> std::io::Result<Vec<u8>> {
         let mut len = [0; 4];
-        self.stream.read_exact(&mut len).expect("a message");
+        self.stream.read_exact(&mut len)?;
         let mut message = vec![0; u32::from_be_bytes(len) as usize];
-        self.stream.read_exact(&mut message).expect("its body");
+        self.stream.read_exact(&mut message)?;
+        Ok(message)
+    }
+
+    fn take(&mut self, message: Vec<u8>) -> Option<(usize, Vec<u8>)> {
         match message.first() {
-            Some(0) => panic!("the daemon choked a peer it has slots for"),
             Some(1) => self.unchoked = true,
             Some(7) => {
                 let field = |at: usize| {
@@ -504,13 +525,34 @@ impl Peer {
     }
 
     fn request(&mut self, n: usize) {
+        self.try_request(n).expect("request");
+    }
+
+    fn try_request(&mut self, n: usize) -> std::io::Result<()> {
         let at = n * BLOCK;
         let len = BLOCK.min(self.len - at);
         let mut request = vec![0, 0, 0, 13, 6];
         for field in [at / PIECE_LEN, at % PIECE_LEN, len] {
             request.extend_from_slice(&(field as u32).to_be_bytes());
         }
-        self.stream.write_all(&request).expect("request");
+        self.stream.write_all(&request)
+    }
+
+    /// Block `n`, or `None` where the daemon does not send it within
+    /// `within` of its last message, chokes this peer, or hangs up on it.
+    pub(super) fn try_block(&mut self, n: usize, within: Duration) -> Option<Vec<u8>> {
+        self.stream.set_read_timeout(Some(within)).unwrap();
+        self.try_request(n).ok()?;
+        loop {
+            let message = self.try_message().ok()?;
+            if message.first() == Some(&0) {
+                return None;
+            }
+            if let Some((got, block)) = self.take(message) {
+                assert_eq!(got, n, "a block this peer did not ask for");
+                return Some(block);
+            }
+        }
     }
 
     /// Whether anything can be read from the daemon within `within`.
@@ -533,13 +575,13 @@ impl Peer {
         }
     }
 
-    fn block(&mut self, n: usize) -> Vec<u8> {
+    pub(super) fn block(&mut self, n: usize) -> Vec<u8> {
         self.request(n);
         self.answer(n)
     }
 
     /// Every block of the torrent, in order.
-    fn all(&mut self) -> Vec<u8> {
+    pub(super) fn all(&mut self) -> Vec<u8> {
         (0..self.blocks()).flat_map(|n| self.block(n)).collect()
     }
 }
@@ -593,76 +635,6 @@ fn a_relocate_across_filesystems_copies_every_file() {
     let child = lib.start(&log);
     lib.assert_moved(To::OtherDevice);
     child.stop();
-}
-
-/// Set in the re-run that is inside the namespace.
-const IN_NAMESPACE: &str = "TORRENTD_TEST_RELOCATE_NAMESPACE";
-
-/// Re-run `test` in a user and mount namespace, so it can mount a filesystem
-/// nothing outside it sees, and fail with its output if it fails. Returns
-/// `true` in the re-run, where the test body runs.
-///
-/// Ubuntu's AppArmor can deny an unprivileged namespace its capabilities.
-/// Only where the kernel says it does is the test skipped, saying so.
-fn in_mount_namespace(test: &str) -> bool {
-    if std::env::var_os(IN_NAMESPACE).is_some() {
-        return true;
-    }
-    let restricted =
-        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns");
-    if restricted.is_ok_and(|v| v.trim() == "1") {
-        eprintln!("{test}: SKIPPED, AppArmor keeps this user from mounting in a namespace");
-        return false;
-    }
-    let out = Command::new("unshare")
-        .args([
-            "--user",
-            "--map-current-user",
-            "--mount",
-            "--keep-caps",
-            "--",
-        ])
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            test,
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(IN_NAMESPACE, "1")
-        .output()
-        .expect("run unshare");
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && said.contains("1 passed"),
-        "{test} failed in its namespace:\n{said}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    false
-}
-
-/// A tmpfs of a set size, unmounted when dropped.
-struct SmallFs(PathBuf);
-
-impl SmallFs {
-    fn mount(at: PathBuf, bytes: usize) -> Self {
-        let mounted = Command::new("mount")
-            .args(["-t", "tmpfs", "-o"])
-            .arg(format!("size={bytes},mode=700"))
-            .arg("torrentd-test")
-            .arg(&at)
-            .status()
-            .expect("run mount");
-        assert!(mounted.success(), "could not mount a tmpfs");
-        Self(at)
-    }
-}
-
-impl Drop for SmallFs {
-    fn drop(&mut self) {
-        let _ = Command::new("umount").arg("-l").arg(&self.0).status();
-    }
 }
 
 /// A target that fills part-way fails the move with the source whole and

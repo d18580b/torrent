@@ -1002,9 +1002,9 @@ const MAX_CHECKS: usize = crate::state::RetryState::MAX_CHECKS as usize;
 
 #[test]
 fn a_torrent_whose_every_check_fails_is_checked_a_bounded_number_of_times() {
-    // Each check restarts from the first piece and can read the whole
-    // payload before it meets the bad sector. The timer ran hourly with no
-    // end, so a disk that stayed broken was read in full, for ever.
+    // Each check reads again every piece the last one did not verify. The
+    // timer ran hourly with no end, so a disk that stayed broken was read
+    // for ever.
     let disk = FailingDisk::new();
     disk.file_error();
     for _ in 0..10_000 {

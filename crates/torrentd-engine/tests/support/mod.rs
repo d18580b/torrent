@@ -7,6 +7,8 @@
 
 #![allow(dead_code)] // each test binary uses a subset of these helpers
 
+pub mod faultfs;
+
 use std::time::Duration;
 use std::time::Instant;
 

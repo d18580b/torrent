@@ -121,10 +121,13 @@ impl RetryState {
     /// How many checks the retry starts for one run of disk errors before it
     /// leaves the torrent to the operator.
     ///
-    /// Each can read the whole payload before it fails: libtorrent restarts
-    /// a failed check from the first piece. This bounds what a torrent on a
-    /// disk that stays broken reads to this many times its size, over the
-    /// 58 hours the doubling delays span before the last of them.
+    /// Each can read the whole payload. A re-check forgets every piece. A
+    /// check resumed after it failed restarts from the first piece and skips
+    /// only those the failed one verified (vendor/libtorrent/src/torrent.cpp,
+    /// `start_checking`), so it reads again every piece that is missing or
+    /// does not match. This bounds what a torrent on a disk that stays broken
+    /// reads to this many times its size, over the 58 hours the doubling
+    /// delays span before the last of them.
     pub const MAX_CHECKS: u32 = 12;
 
     pub fn first(now: Instant) -> Self {

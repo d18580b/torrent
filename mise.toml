@@ -283,6 +283,11 @@ run = [
 # TORRENTD_REQUIRE_NETNS=1 turns listen_device's "cannot create a namespace
 # here, skipped" into a failure: this task exists to run it.
 #
+# It runs the tests on failing filesystems too, which test-lifecycle and
+# test-daemon also do: they mount in a user namespace, and of CI's jobs only
+# the one that runs this task may. TORRENTD_REQUIRE_MOUNT_NS=1 makes the skip
+# the others report a failure here.
+#
 # vpn_netns_e2e also drives the daemon against miniupnpd and compares it with
 # natpmpc. No distribution's packages are relied on for those: `netns-tools`
 # builds both from release tarballs pinned by digest, with the two netfilter
@@ -363,6 +368,12 @@ unshare --user --map-user=998 --map-group=998 --net --keep-caps -- \
   cargo test --offline -p torrentd --bin torrentd -- --ignored --test-threads=1 live_link
 TORRENTD_REQUIRE_NETNS=1 cargo test --offline -p torrentd --test listen_device
 cargo test --offline -p torrentd --test vpn_netns_e2e -- --ignored --test-threads=1
+cargo test -p torrentd-engine --test lifecycle --no-run
+cargo test -p torrentd --test daemon --no-run
+TORRENTD_REQUIRE_MOUNT_NS=1 cargo test --offline -p torrentd-engine --test lifecycle -- \
+  --ignored failing_disk
+TORRENTD_REQUIRE_MOUNT_NS=1 cargo test --offline -p torrentd --test daemon -- \
+  --ignored --test-threads=1 faults:: relocate::a_relocate_to_a_full_filesystem
 '''
 
 [tasks.test-alerts]
