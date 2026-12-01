@@ -9,11 +9,16 @@
 //! profile asks the gateway for a short mapping and lets it lapse, through
 //! [`RealHost::probe_forwarder`], which issues no delete on any branch.
 //! `--bring-up` raises tunnels, and lowers only what it raised, judged from
-//! the interface: one present before the call is left alone.
+//! the interface: one present before the call is left alone. SIGINT and
+//! SIGTERM then cut the checks short ([`interrupt`]), and what was raised is
+//! lowered all the same.
 //!
 //! Exit status: `0` clean, `1` any failure, `2` nothing failed but a check
 //! could not be performed — excluding one no invocation could settle
-//! ([`Check::needs_capability`]). See [`Report::exit_code`].
+//! ([`Check::needs_capability`]). See [`Report::exit_code`]. Cut short by a
+//! signal, 128 plus its number.
+
+mod interrupt;
 
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -22,7 +27,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::Serialize;
+use torrentd_engine::MapResult;
 use torrentd_engine::PortForwardMode;
 use torrentd_engine::PortForwarder;
 use torrentd_engine::ProfileConfig;
@@ -230,6 +237,13 @@ pub trait CheckHost {
     /// is still somebody else's outage.
     fn interface_exists(&self, iface: &str) -> bool;
 
+    /// [`CheckHost::interface_exists`], with `None` where it could not be
+    /// asked: after a teardown, neither answer may be assumed.
+    fn link_exists(&self, iface: &str) -> Option<bool>;
+
+    /// The signal that has cut this run short, if one has.
+    fn interrupted(&self) -> Option<interrupt::Signal>;
+
     /// The address the daemon would bind every socket in this profile to,
     /// and the one `killswitch::enable` pairs the profile's interface with.
     fn first_ipv4(&self, iface: &str) -> std::io::Result<Ipv4Addr>;
@@ -324,6 +338,14 @@ impl RealHost {
 impl CheckHost for RealHost {
     fn interface_exists(&self, iface: &str) -> bool {
         vpn::link_standing(iface)
+    }
+
+    fn link_exists(&self, iface: &str) -> Option<bool> {
+        vpn::link_exists(iface)
+    }
+
+    fn interrupted(&self) -> Option<interrupt::Signal> {
+        interrupt::received()
     }
 
     fn first_ipv4(&self, iface: &str) -> std::io::Result<Ipv4Addr> {
@@ -1070,6 +1092,22 @@ fn profile_checks(
     let vpn_type = profile
         .vpn_type()
         .expect("only vpn profiles reach profile_checks");
+    // The report once nothing more is checked, naming the signal where one
+    // cut it short.
+    let finished = |mut checks: Vec<Check>, host: &dyn CheckHost| {
+        checks.extend(host.interrupted().map(|signal| {
+            let name = signal.name();
+            Check::unknown(
+                "interrupted",
+                format!("{name} arrived before this profile's checks ended"),
+            )
+        }));
+        ProfileReport {
+            profile_id: profile.id.as_str().to_string(),
+            vpn_type: vpn_type_str(vpn_type),
+            checks,
+        }
+    };
 
     // 1. The tunnel config the daemon would raise the link from / hand to
     //    openvpn.
@@ -1123,8 +1161,14 @@ fn profile_checks(
                 ),
             ));
         } else {
+            if host.interrupted().is_some() {
+                return finished(checks, host);
+            }
             let outcome = manager.bring_up(&profile.vpn_tunnel().expect("vpn profile"));
-            raised_here = host.interface_exists(iface);
+            // A link the raise refused as another's, a daemon having made it
+            // since it was looked for above, is there and was not raised here.
+            let foreign = matches!(outcome, Err(VpnError::ForeignInterface { .. }));
+            raised_here = !foreign && host.interface_exists(iface);
             match outcome {
                 Ok(ip) => {
                     checks.push(Check::pass("bring_up", format!("tunnel came up on {ip}")));
@@ -1144,8 +1188,9 @@ fn profile_checks(
                             "; {iface} is there even so, so this command raised it and is \
                              lowering it again"
                         )
-                    } else if matches!(e, VpnError::RoutingFailed { .. }) {
-                        // The tunnel did appear; the bring-up lowered it
+                    } else if foreign || matches!(e, VpnError::RoutingFailed { .. }) {
+                        // Another's link stands and is left alone; or the
+                        // tunnel did appear and the bring-up lowered it
                         // itself. Nothing is missing, and nothing was
                         // left running for want of a pid.
                         String::new()
@@ -1167,15 +1212,44 @@ fn profile_checks(
                     if raised_here {
                         checks.push(teardown(host, manager.as_ref(), iface));
                     }
-                    return ProfileReport {
-                        profile_id: profile.id.as_str().to_string(),
-                        vpn_type: vpn_type_str(vpn_type),
-                        checks,
-                    };
+                    return finished(checks, host);
                 }
             }
         }
     }
+
+    checks.extend(tunnel_checks(cfg, profile, bring_up, egress, host));
+
+    // 8. Lower what step 3 was observed to have raised — absent before the
+    //    call, present after it. An interface that was already there is left
+    //    exactly as it was found, and produces no `bring_down` line at all.
+    if raised_here {
+        checks.push(teardown(host, manager.as_ref(), iface));
+    }
+
+    finished(checks, host)
+}
+
+/// Steps 3b to 7 of [`profile_checks`]: what is asked of the tunnel as it
+/// stands, up to where a signal cut it short. Nothing here changes the host.
+fn tunnel_checks(
+    cfg: &Config,
+    profile: &ProfileConfig,
+    bring_up: bool,
+    egress: Option<SocketAddr>,
+    host: &dyn CheckHost,
+) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let interrupted = || host.interrupted().is_some();
+    if interrupted() {
+        return checks;
+    }
+    let iface = profile
+        .vpn_interface()
+        .expect("only vpn profiles reach tunnel_checks");
+    let vpn_type = profile
+        .vpn_type()
+        .expect("only vpn profiles reach tunnel_checks");
 
     // 3b. rp_filter, for this profile's interface, after the bring-up step.
     //
@@ -1280,8 +1354,10 @@ fn profile_checks(
     //
     //    The mapping is left to expire, never deleted: NAT-PMP's delete is a
     //    wildcard that would remove the running daemon's forwards too, hence
-    //    `RealHost::probe_forwarder`. Whether the gateway coalesces this
-    //    request with the daemon's mapping is gateway behaviour, untested.
+    //    `RealHost::probe_forwarder`. It is the daemon's own request from the
+    //    daemon's address, so a gateway that keys a mapping by client, internal
+    //    port and protocol renews the daemon's (tests/vpn_netns_e2e's
+    //    `check_beside_daemon`). A gateway that does not is the provider's.
     match profile.port_forward() {
         PortForwardMode::Static => {
             checks.push(Check::skip(
@@ -1300,18 +1376,12 @@ fn profile_checks(
                 // the pre-flight out of step with the daemon the first time
                 // anyone changed it.
                 let req = profile.port_map_request(gateway, bind_ip, lease);
-                match host.forwarder().map(&req) {
-                    Ok(m) => {
-                        checks.push(Check::pass(
-                            "port_forward",
-                            format!(
-                                "gateway {gateway} offered port {}; its {lease}s lease is left \
-                                 to expire, not deleted",
-                                m.port,
-                            ),
-                        ));
-                    }
-                    Err(e) => checks.push(Check::fail(
+                let forwarder = host.forwarder();
+                let mapped = interrupt::unless(interrupted, move || forwarder.map(&req));
+                match mapped {
+                    None => return checks,
+                    Some(Ok(m)) => checks.extend(judge_mapping(gateway, lease, &m)),
+                    Some(Err(e)) => checks.push(Check::fail(
                         "port_forward",
                         format!("NAT-PMP against {gateway} failed: {e}"),
                     )),
@@ -1352,7 +1422,12 @@ fn profile_checks(
         let route_unknown = route_check.verdict == Verdict::Unknown;
         checks.push(route_check);
         checks.push(match tunnel_ip {
-            Some(src) if routed => egress_probe(src, dest),
+            Some(src) if routed => {
+                match interrupt::unless(interrupted, move || egress_probe(src, dest)) {
+                    Some(probed) => probed,
+                    None => return checks,
+                }
+            }
             Some(src) if mismatch.is_some() => Check::skip(
                 "egress",
                 format!(
@@ -1380,18 +1455,7 @@ fn profile_checks(
         });
     }
 
-    // 8. Lower what step 3 was observed to have raised — absent before the
-    //    call, present after it. An interface that was already there is left
-    //    exactly as it was found, and produces no `bring_down` line at all.
-    if raised_here {
-        checks.push(teardown(host, manager.as_ref(), iface));
-    }
-
-    ProfileReport {
-        profile_id: profile.id.as_str().to_string(),
-        vpn_type: vpn_type_str(vpn_type),
-        checks,
-    }
+    checks
 }
 
 /// The health monitor's route probe (`vpn_monitor::route_probe`), asked the
@@ -1485,23 +1549,60 @@ fn judge_route(
     }
 }
 
+/// What a granted mapping establishes, TCP's line then UDP's: the daemon runs
+/// without UDP, and uTP peers then cannot reach it.
+fn judge_mapping(gateway: IpAddr, asked: u32, m: &MapResult) -> [Check; 2] {
+    let (port, granted) = (m.port, m.lifetime_secs);
+    let tcp = format!(
+        "gateway {gateway} offered port {port} for {granted}s (asked for {asked}s); the lease is \
+         left to expire, not deleted"
+    );
+    let udp = if m.udp_mapped {
+        Check::pass("port_forward_udp", format!("UDP is mapped to {port} too"))
+    } else {
+        let why = if m.udp_unanswered {
+            "did not answer the UDP request"
+        } else {
+            "refused the UDP request, or put it on another port"
+        };
+        Check::fail(
+            "port_forward_udp",
+            format!(
+                "gateway {gateway} {why}, so only TCP is mapped: the daemon would seed over it, \
+                 and uTP peers could not reach it"
+            ),
+        )
+    };
+    [Check::pass("port_forward", tcp), udp]
+}
+
 /// Lower an interface this command raised, and report whether it went down.
 ///
-/// `VpnManager::bring_down` swallows its errors, so the address is looked at
-/// afterwards and a host left changed is said to be. A direct call: `vpn
+/// `VpnManager::bring_down` swallows its errors, so the link is looked for
+/// afterwards. A link with no address left is still a host left changed, and
+/// a look that failed establishes nothing either way. A direct call: `vpn
 /// check` runs before any tokio runtime exists.
 fn teardown(host: &dyn CheckHost, manager: &dyn VpnManager, iface: &str) -> Check {
     manager.bring_down(iface);
-    match host.first_ipv4(iface) {
-        Err(_) => Check::pass(
-            "bring_down",
-            format!("{iface} no longer has an address; the host is as it was found"),
-        ),
-        Ok(ip) => Check::fail(
+    match host.link_exists(iface) {
+        Some(false) => Check::pass("bring_down", format!("{iface} was lowered and is gone")),
+        Some(true) => {
+            let addr = host
+                .first_ipv4(iface)
+                .map_or_else(|_| String::new(), |ip| format!(" with {ip}"));
+            Check::fail(
+                "bring_down",
+                format!(
+                    "{iface} still stands{addr} after bring_down: this command raised the tunnel \
+                     and could not lower it again, so the host has been left changed"
+                ),
+            )
+        }
+        None => Check::unknown(
             "bring_down",
             format!(
-                "{iface} still has {ip} after bring_down: this command raised the tunnel and \
-                 could not lower it again, so the host has been left changed"
+                "whether {iface} still stands after bring_down could not be read: this command \
+                 raised the tunnel, and the host may have been left changed"
             ),
         ),
     }
@@ -1583,6 +1684,9 @@ pub fn check(
     as_uid: Option<u32>,
 ) -> anyhow::Result<i32> {
     let host = RealHost;
+    if bring_up {
+        interrupt::catch().context("catch SIGINT and SIGTERM, to lower what is raised")?;
+    }
     let report = Report {
         host: host_checks(cfg, as_uid, only, &host),
         profiles: profile_reports(cfg, only, bring_up, egress, &host)?,
@@ -1592,6 +1696,11 @@ pub fn check(
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_human(&report);
+    }
+
+    if let Some(signal) = host.interrupted() {
+        eprintln!("cut short by {}", signal.name());
+        return Ok(signal.exit_code());
     }
 
     let code = report.exit_code();

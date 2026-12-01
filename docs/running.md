@@ -1955,7 +1955,9 @@ torrentd --config /etc/torrentd/torrentd.toml vpn check --egress 1.1.1.1:53
 Exit status: `0` clean, `1` any check failed, `2` nothing failed but at least
 one check could not be performed — an unreadable sysctl, a `wg` probe that
 failed. A caller that treats only `0` as success gets the strict reading; one
-that accepts `0` and `2` gets "nothing is known to be broken".
+that accepts `0` and `2` gets "nothing is known to be broken". `--bring-up` cut
+short by a signal exits `130` (SIGINT) or `143` (SIGTERM), whatever the checks
+before it said.
 
 A check that *nothing this invocation could be given would settle* is reported
 `[?cap]` and does **not** raise the status to `2`. Counting it would make `2`
@@ -1985,13 +1987,22 @@ leaves that lease to expire. In Proton's form, NAT-PMP's delete removes
 includes the daemon's own, so the client this command negotiates with issues
 no delete on any branch, not even the one that tidies a UDP mapping the
 gateway put on an unexpected port. The request goes out from
-the same NAT-PMP client identity the daemon uses; whether a gateway coalesces
-it with the mapping the daemon already holds or hands out a second one is
-gateway behaviour, and nothing here tests it. `--bring-up` is the exception
+the same NAT-PMP client identity the daemon uses, with the same ports, so a
+gateway that keys a mapping by client, internal port and protocol, as RFC 6886
+has it, renews the daemon's mapping and makes no second one. The netns suite
+runs the check beside a live daemon against two that do, the fake in Proton's
+form and miniupnpd on the `listen_port`: nothing the daemon or a connected peer
+can see changes. A provider's gateway that keys them otherwise may hand out a
+second port; nothing here tests one. `--bring-up` is the exception
 that changes the host: it skips an interface that already exists and lowers
 again only what it was observed to have raised, because lowering a live
 profile's tunnel fences that profile ([Recovering a fenced
-profile](operations.md#recovering-a-fenced-profile)).
+profile](operations.md#recovering-a-fenced-profile)). SIGINT and SIGTERM end it
+early and lower what it raised all the same: at once while it waits for the
+gateway or for `--egress`, and otherwise once the command under way, or an
+OpenVPN tunnel's bring-up, ends. A SIGKILL leaves the tunnel standing. The
+`bring_down` line passes once the link is gone, fails while it stands, and is
+`unknown` where that could not be read.
 
 **`--bring-up` needs `CAP_NET_ADMIN`.** It raises a WireGuard link exactly as
 the daemon does, with `ip` and `wg`, and routes it by source address; run it
@@ -2039,7 +2050,7 @@ report was *not* established, and a `0` does not carry it.
 | the interface holds an IPv4 address | nothing |
 | a packet from that address would leave by the tunnel device | nothing — `ip route get` needs no privilege |
 | the effective `rp_filter` for that interface is not strict | nothing |
-| the gateway hands out a forwarded port when asked over the tunnel | a live tunnel and a live gateway; this is the strongest thing the command does |
+| the gateway hands out a forwarded port when asked over the tunnel | a live tunnel and a live gateway; this is the strongest thing the command does. `port_forward` is the TCP mapping and the lease it was granted; `port_forward_udp` fails where UDP was not mapped to the same port, though the daemon would run on TCP alone |
 | the latest handshake is inside `vpn_handshake_max_age_secs` | **`CAP_NET_ADMIN`.** Without it `wg show <iface> latest-handshakes` is refused, the check reports `[?cap]`, and a `0` says nothing about handshake liveness |
 | `nft --check` accepts the ruleset boot would install for the uid given | **`CAP_NET_ADMIN`.** Without it `nft` cannot initialise its netlink cache and the check reports `[?cap]`. A ruleset that does not *parse* is still reported as a failure without the capability, because nftables parses before it touches netlink |
 | the uid named is the one the daemon runs as | nothing establishes this. `--as-uid` names a uid the invoker is not, and no process here can observe the daemon's; the line reports `[?cap]` and does not colour the status |

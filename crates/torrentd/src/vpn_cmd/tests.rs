@@ -5,6 +5,8 @@ use torrentd_engine::MockVpn;
 
 use super::*;
 
+mod bring_down;
+
 /// The transport [`FakeHost`] reports for a link listening on `port`: one
 /// peer, at a documentation address.
 fn fake_transport(port: u16) -> vpn::killswitch::Transport {
@@ -64,6 +66,10 @@ struct FakeHost {
     /// What `preflight` answers. Empty by default, so the checks around it
     /// read as they did before it existed.
     preflight: Vec<vpn::preflight::Outcome>,
+    /// What `link_exists` answers: gone by default, as a teardown leaves it.
+    link: Option<bool>,
+    /// The event a SIGINT arrives with: from it on, the run is interrupted.
+    signal_at: Option<&'static str>,
 }
 
 impl FakeHost {
@@ -87,6 +93,8 @@ impl FakeHost {
             route: Ok(vpn::route::RouteProbe::ViaTunnel),
             route_from: Vec::new(),
             preflight: Vec::new(),
+            link: Some(false),
+            signal_at: None,
         }
     }
 
@@ -207,6 +215,16 @@ impl CheckHost for FakeHost {
         } else {
             g.remove(0)
         }
+    }
+
+    fn link_exists(&self, _: &str) -> Option<bool> {
+        self.link
+    }
+
+    fn interrupted(&self) -> Option<interrupt::Signal> {
+        let at = self.signal_at?;
+        let came = self.events().iter().any(|e| e.starts_with(at));
+        came.then_some(interrupt::Signal::Int)
     }
 
     fn read_sysctl(&self, path: &str) -> Option<String> {
@@ -645,10 +663,11 @@ fn a_bring_down_that_left_the_tunnel_up_is_reported_as_a_failure() {
     // The address is still there after the teardown: the host was left
     // changed, and the report must say so.
     let cfg = cfg_with_profile("");
-    let host = FakeHost::new().with_exists_seq([false, true]).with_addrs([
+    let mut host = FakeHost::new().with_exists_seq([false, true]).with_addrs([
         ("wg-acct-a", Some(Ipv4Addr::new(10, 2, 0, 2))),
         ("wg-acct-a", Some(Ipv4Addr::new(10, 2, 0, 2))),
     ]);
+    host.link = Some(true);
     host.vpn
         .set_ip("wg-acct-a", IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)));
 
@@ -666,7 +685,7 @@ fn a_bring_down_that_left_the_tunnel_up_is_reported_as_a_failure() {
 }
 
 #[test]
-fn a_bring_down_that_worked_is_reported_only_once_the_address_is_gone() {
+fn a_bring_down_that_worked_is_reported_only_once_the_link_is_gone() {
     let cfg = cfg_with_profile("");
     let host = FakeHost::new().with_exists_seq([false, true]).with_addrs([
         ("wg-acct-a", Some(Ipv4Addr::new(10, 2, 0, 2))),
