@@ -1,0 +1,84 @@
+name: Drills
+
+# The alert-delivery drill (deploy/drill/run.sh), nightly: it builds the
+# fault-injection image, injects faults into a real daemon, and checks that
+# each one's alert reaches a webhook through Prometheus and Alertmanager. It
+# takes too long, and pulls too much, to gate every push; the namespace drills
+# do gate them, in ci.yml's vpn-netns job.
+#
+# A drill that fails, runs out of time or cannot be set up fails the run:
+# nothing here is `continue-on-error`.
+#
+# These jobs provision the way ci.yml's do; its header comments apply here.
+
+on:
+  schedule:
+    - cron: '43 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drills-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  alerts:
+    name: alert delivery (compose)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # run.sh's scratch directory, made by the step that runs it: the
+      # containers run as other users, and cannot enter the 0700 one mktemp
+      # would make.
+      DRILL_DIR: ${{ github.workspace }}/target/drill-alerts
+      # Leaves the stack up when the drill ends, for the diagnostics below.
+      # The runner is discarded with it.
+      KEEP: '1'
+    steps:
+      # The image build needs the vendor submodules in its context.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      # The image builds its own toolchain; mise only runs the task.
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ''
+
+      # run.sh prefers podman, whose `compose` needs a socket and a provider
+      # this runner does not set up. Without podman it takes the runner's
+      # docker, which has both. This is the runner's own host setup, not a
+      # check, so it is not in a mise task.
+      - name: Leave docker as the only container engine
+        run: |
+          sudo apt-get remove -y podman
+          if command -v podman; then
+            echo "::error::podman is still on PATH"
+            exit 1
+          fi
+          docker compose version
+
+      # A step's own limit, short of the job's: a step that runs out of time
+      # fails, where a job that does is cancelled, and nothing after it runs.
+      - id: drill
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          mkdir -p "$DRILL_DIR"
+          chmod 0755 "$DRILL_DIR"
+          mise run drill-alerts
+
+      - name: Diagnostics
+        if: failure()
+        env:
+          OUTCOME: ${{ steps.drill.outcome }}
+        run: |
+          set -euo pipefail
+          echo "::error title=Alert drill failed::the drill step's outcome: ${OUTCOME:-not reached}"
+          echo "The alert-delivery drill did not pass (drill step: ${OUTCOME:-not reached})." >> "$GITHUB_STEP_SUMMARY"
+          docker compose -f deploy/drill/compose.yaml ps --all
+          docker compose -f deploy/drill/compose.yaml logs --no-color --tail 500

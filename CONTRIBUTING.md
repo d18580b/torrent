@@ -258,9 +258,10 @@ pre-push hook both run it.
 
 ## Logging conventions
 
-Logs are JSON lines on stdout (`tracing` + `tracing-subscriber`), with an
-RFC3339 `timestamp`, `level`, `target` and `message` on every event. Domain
-fields have **one** spelling each, because log queries depend on it:
+Logs are JSON lines (`tracing` + `tracing-subscriber`), the daemon's on stdout and
+an operator subcommand's on stderr (its stdout is its result), with an RFC3339
+`timestamp`, `level`, `target` and `message` on every event. Domain fields have
+**one** spelling each, because log queries depend on it:
 
 | Field | Notes |
 | --- | --- |

@@ -12,12 +12,14 @@
 # deletes the tunnel's `from <address>` rule and waits for the VPN monitor's
 # next poll to fence the profile (`route_mismatch`).
 #
-# The fence lands wherever the 30-second poll falls. When it falls inside a
-# renewal's exchange the drill reads what the renewal did once the gateway
-# answered: rebound the session and reannounced (a gap), or left it alone.
-# When it falls between two renewals there is nothing to judge, so the drill
-# restores the rule, sets the profile online again, and tries again, up to
-# ATTEMPTS times.
+# The fence lands inside a renewal's exchange, wherever the 30-second poll
+# falls: the daemon runs the host's `ip` through a wrapper that holds the
+# poll's route lookup until the gateway sees the next renewal begin, then
+# gives the kernel's own answer. The drill reads what the renewal did once the
+# gateway answered: rebound the session and reannounced (a gap), or left it
+# alone. Where the fence lands between two renewals all the same there is
+# nothing to judge, so the drill restores the rule, sets the profile online
+# again, and tries again, up to ATTEMPTS times.
 #
 #   deploy/drill/natpmp-fence.sh [path/to/torrentd]   # default target/debug/torrentd
 #
@@ -81,8 +83,29 @@ user_agent = "qBittorrent/5.0.3"
 allowed_tracker_domains = ["tracker.example.com"]
 EOF
 
+# The daemon's `ip`. While $armed exists, a route lookup waits for a renewal to
+# begin after it did: 9 s by the clock, as the daemon gives each `ip` 10 s, and
+# renewals come closer together than that. Every other call, and an unarmed
+# one, is the host's `ip` at once.
+armed=$work/armed
+mkdir "$work/bin"
+cat >"$work/bin/ip" <<EOF
+#!/usr/bin/env bash
+begun() { grep -c '^begin ' "$gateway_log"; }
+if [[ -e $armed && "\$1 \$2" == "route get" ]]; then
+  before=\$(begun)
+  # Microseconds, whatever the locale's decimal point.
+  end=\$((\${EPOCHREALTIME//[!0-9]/} + 9000000))
+  while ((\$(begun) <= before && \${EPOCHREALTIME//[!0-9]/} < end)); do
+    sleep 0.02
+  done
+fi
+exec $(command -v ip) "\$@"
+EOF
+chmod 0700 "$work/bin/ip"
+
 daemon_log=$work/daemon.log
-"$daemon" --config "$work/torrentd.toml" >"$daemon_log" 2>&1 &
+PATH="$work/bin:$PATH" "$daemon" --config "$work/torrentd.toml" >"$daemon_log" 2>&1 &
 daemon_pid=$!
 
 exchanges() { grep -c '^exchange ' "$gateway_log" || true; }
@@ -95,11 +118,15 @@ done
 (($(exchanges) >= 2)) || fail_setup "no renewal reached the gateway within 60s: $(tail -n 5 "$daemon_log")"
 say "renewals are moving the port every $(awk '/^exchange/ {n++; if (n == 2) {print int($2 - p)} p = $2}' "$gateway_log")s or so"
 
-table=$(ip -4 rule show | awk -v a="$WG_ADDR" '$2 == "from" && $3 == a { print $NF; exit }')
+table=$(ip -4 rule show | awk -v a="$WG_ADDR" '$2 == "from" && $3 == a && !n++ { print $NF }')
 [[ -n $table ]] || fail_setup "the daemon installed no 'from $WG_ADDR' rule"
 
 for attempt in $(seq "$attempts"); do
   skip=$(wc -l <"$daemon_log")
+  # Armed a second before the rule goes, so a lookup that was already past the
+  # wrapper has had its answer, and no fence is read off one that did not wait.
+  touch "$armed"
+  sleep 1
   ip -4 rule del from "$WG_ADDR" lookup "$table"
   verdict=nofence
   for _ in $(seq 450); do
@@ -107,6 +134,7 @@ for attempt in $(seq "$attempts"); do
     [[ $verdict != nofence ]] && break
     sleep 0.1
   done
+  rm "$armed"
   [[ $verdict != nofence ]] || fail_setup "no fence within 45s of deleting the rule"
   # Long enough for an exchange in flight to finish and its rebind to be
   # confirmed or refused: the retransmit budget twice, and the listen wait.

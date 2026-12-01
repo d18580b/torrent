@@ -678,7 +678,14 @@ fn main() -> anyhow::Result<()> {
             .log_filter
             .as_deref()
             .filter(|f| tracing_init::check_log_filter(f).is_ok());
-        tracing_init::init(cfg.log_level, log_filter, &telemetry::Telemetry::ids_only())?;
+        // Its stdout is its result, which a script reads (`vpn check --json`,
+        // `new-token`, `hash-password`), so its log lines go to stderr.
+        tracing_init::init(
+            cfg.log_level,
+            log_filter,
+            &telemetry::Telemetry::ids_only(),
+            std::io::stderr,
+        )?;
         log_prepared(prepared.as_ref());
         return match command {
             Command::Pool { cmd } => match cmd {
@@ -745,7 +752,12 @@ fn main() -> anyhow::Result<()> {
         let _entered = runtime.enter();
         telemetry::Telemetry::new(cfg.telemetry.as_ref()).and_then(|t| {
             Ok((
-                tracing_init::init(cfg.log_level, cfg.log_filter.as_deref(), &t)?,
+                tracing_init::init(
+                    cfg.log_level,
+                    cfg.log_filter.as_deref(),
+                    &t,
+                    std::io::stdout,
+                )?,
                 t,
             ))
         })

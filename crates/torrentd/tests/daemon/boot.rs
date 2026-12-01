@@ -213,6 +213,109 @@ fn a_config_that_fails_to_load_exits_ex_config() {
     );
 }
 
+/// `vpn check --json` writes one JSON document to stdout and nothing else, so
+/// a script can parse it at the default log level: its log lines go to
+/// stderr. `RUST_LOG` is removed so that the config's level is what applies,
+/// and the `capabilities` line is looked for so that a run which logged
+/// nothing proves nothing.
+#[test]
+#[ignore = "spawns the real daemon; run with --ignored"]
+fn vpn_check_json_writes_one_document_to_stdout_and_logs_to_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), free_port(), &free_http());
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let info = text.replace("log_level = \"warn\"", "log_level = \"info\"");
+    assert_ne!(info, text, "write_config sets log_level");
+    std::fs::write(&cfg, info).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_torrentd"))
+        .arg("--config")
+        .arg(&cfg)
+        .args(["vpn", "check", "--json"])
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("spawn torrentd vpn check");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {stdout}"));
+    for key in ["host", "profiles"] {
+        assert!(report[key].is_array(), "no `{key}`: {stdout}");
+    }
+    assert!(
+        stderr.contains("\"message\":\"capabilities\""),
+        "the log line is on stderr: {stderr}"
+    );
+}
+
+/// `pool scan`, `pool check` and `net-cleanup` log to stderr as well, and write
+/// no log line to stdout. Each is made to log a line of its own, looked for on
+/// stderr: the scan its totals, the check the file changed since the scan.
+///
+/// The test holds the state directory's instance lock over `net-cleanup`, so a
+/// run with CAP_NET_ADMIN refuses before it touches the host's network; what
+/// it logs either way is `capabilities`.
+#[test]
+#[ignore = "spawns the real daemon; run with --ignored"]
+fn the_pool_tools_and_net_cleanup_log_to_stderr_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let (root, library) = (p.join("pool"), p.join("library"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(root.join("payload"), [0u8; 1]).unwrap();
+    std::fs::write(
+        library.join("a.torrent"),
+        metainfo("payload", "http://tracker.example/announce"),
+    )
+    .unwrap();
+    let cfg = write_config(p, free_port(), &free_http());
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let mut info = text.replace("log_level = \"warn\"", "log_level = \"info\"");
+    assert_ne!(info, text, "write_config sets log_level");
+    info.push_str(&format!(
+        "\n[pool]\nroots = [\"{}\"]\nlibrary_dir = \"{}\"\n",
+        root.display(),
+        library.display()
+    ));
+    std::fs::write(&cfg, info).unwrap();
+
+    // `logged` on stderr, and no JSON line on stdout, which is returned.
+    let run = |args: &[&str], logged: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_torrentd"))
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .env_remove("RUST_LOG")
+            .output()
+            .expect("spawn torrentd");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.lines().any(|l| l.starts_with('{')),
+            "{args:?} logged to stdout: {stdout}"
+        );
+        assert!(
+            stderr.lines().any(|l| l.contains(logged)),
+            "{args:?} did not log {logged:?} to stderr: {stderr}; stdout: {stdout}"
+        );
+        stdout
+    };
+
+    let stdout = run(&["pool", "scan"], "\"target\":\"torrentd_pool::scan\"");
+    assert!(stdout.starts_with("index: "), "{stdout}");
+
+    std::fs::write(root.join("payload"), [0u8; 2]).unwrap();
+    let stdout = run(&["pool", "check"], "drift detected");
+    assert!(stdout.contains("1 torrent(s) drifted"), "{stdout}");
+
+    let lock = std::fs::File::create(p.join("torrentd.lock")).unwrap();
+    lock.lock().unwrap();
+    let stdout = run(&["net-cleanup"], "\"message\":\"capabilities\"");
+    assert_eq!(stdout, "", "net-cleanup's result is its exit status");
+}
+
 /// The JSON lines on `stdout`, each parsed, with the keys every one carries
 /// checked: the shape the daemon's subscriber writes, so a log pipeline reads
 /// a refusal raised before the subscriber existed like any later line.
