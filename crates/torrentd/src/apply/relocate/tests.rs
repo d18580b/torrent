@@ -1143,6 +1143,227 @@ fn a_file_left_at_the_source_after_a_move_is_an_unknown_outcome() {
     assert!(stray.exists());
 }
 
+/// Apply a relocate of loaded `T`, one file, whose move libtorrent reports
+/// failed once `meanwhile` has done to `old` and `new` what it did there.
+/// Returns the plan's status, its step's, and why.
+fn apply_a_failed_move(
+    dir: &Path,
+    meanwhile: impl FnOnce(&Path, &Path) + Send,
+) -> (String, String, String) {
+    let root = dir.join("pool");
+    write(&root, "old/T/a.bin", 100);
+    let pool = service(dir, true);
+    pool.scan().unwrap();
+    let ih = "ab".repeat(20);
+    let (plan_id, _mock, source, state) = loaded_session(&pool, &root, &ih, &root.join("old"));
+    let hash = libtorrent_safe::InfoHash::from_hex(&ih).unwrap();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !matches!(
+                state.get(&hash).and_then(|t| t.storage_move),
+                Some(StorageMove::Pending)
+            ) {
+                assert!(
+                    std::time::Instant::now() < give_up,
+                    "the move was never asked for"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::fs::create_dir_all(root.join("new/T")).unwrap();
+            meanwhile(&root.join("old/T/a.bin"), &root.join("new/T/a.bin"));
+            state.update(&hash, |t| {
+                t.storage_move = Some(StorageMove::Failed {
+                    message: "no space".into(),
+                })
+            });
+        });
+        apply(&pool, &source, &state, plan_id, &|| false).unwrap()
+    });
+    let step = pool.with_store(|st| st.plan_steps(plan_id)).unwrap()[0].clone();
+    (out.status, step.status, step.error.unwrap_or_default())
+}
+
+/// What a failed move copied, whole or in part, is removed, so a retry is not
+/// refused over it; the source is not touched.
+#[test]
+fn a_failed_move_s_copies_are_removed() {
+    let whole = vec![7; 100];
+    let cut = [vec![7; 40], vec![0; 60]].concat();
+    for left in [whole, cut, vec![0; 100], vec![]] {
+        let dir = tempfile::tempdir().unwrap();
+        let (plan, step, why) =
+            apply_a_failed_move(dir.path(), |_, new| std::fs::write(new, &left).unwrap());
+        assert_eq!((plan.as_str(), step.as_str()), ("failed", "failed"));
+        assert!(
+            why.contains("no space") && !why.contains("could not be removed"),
+            "{why}"
+        );
+        assert!(!dir.path().join("pool/new/T/a.bin").exists(), "{left:?}");
+        let kept = std::fs::read(dir.path().join("pool/old/T/a.bin")).unwrap();
+        assert_eq!(kept, vec![7; 100]);
+    }
+}
+
+/// A part file's copy goes with the payload's.
+#[test]
+fn a_failed_move_s_part_file_copy_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    write(&old, &part_name(), 48);
+    let copy = write(&new, &part_name(), 48);
+    let after = after_failed_move(&[], &[part_name()], &old, &new, "no".into(), &|| false);
+    assert!(
+        matches!(&after, StepFailure::Failed(e) if e == "no"),
+        "{after:?}"
+    );
+    assert!(!copy.exists() && old.join(part_name()).exists());
+}
+
+/// A file at the destination holding a byte the source does not, or that
+/// cannot be shown not to, is not a copy libtorrent left: it is kept and named.
+#[test]
+fn a_failed_move_keeps_what_is_not_a_copy_of_the_source() {
+    let other = [vec![7; 99], vec![8]].concat();
+    let past_the_cut = [vec![7; 10], vec![0; 10], vec![7; 80]].concat();
+    for found in [other, past_the_cut, vec![7; 101], vec![0; 101]] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, step, why) =
+            apply_a_failed_move(dir.path(), |_, new| std::fs::write(new, &found).unwrap());
+        assert_eq!(step, "failed");
+        assert!(why.contains("new: T/a.bin ("), "{why}");
+        let kept = std::fs::read(dir.path().join("pool/new/T/a.bin")).unwrap();
+        assert_eq!(kept, found);
+    }
+    let links: [fn(&Path, &Path); 2] = [
+        |old, new| std::fs::hard_link(old, new).unwrap(),
+        |old, new| std::os::unix::fs::symlink(old, new).unwrap(),
+    ];
+    for link in links {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, why) = apply_a_failed_move(dir.path(), link);
+        assert!(why.contains("new: T/a.bin ("), "{why}");
+        let new = dir.path().join("pool/new/T/a.bin");
+        assert!(new.symlink_metadata().is_ok(), "the link was removed");
+        assert!(dir.path().join("pool/old/T/a.bin").exists());
+    }
+}
+
+/// Every file kept is in the error, the part file too: an operator who
+/// removes what it names is not refused again over another. What was removed
+/// is not in it.
+#[test]
+fn a_failed_move_names_every_file_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let names = ["T/a", "T/b", "T/c"].map(String::from);
+    for rel in names.iter().chain([&part_name()]) {
+        write(&old, rel, 100);
+    }
+    for rel in ["T/a", "T/c", &part_name()] {
+        write(&new, rel, 101);
+    }
+    write(&new, "T/b", 100);
+    let after = after_failed_move(&names, &[part_name()], &old, &new, "no".into(), &|| false);
+    let StepFailure::Failed(why) = after else {
+        panic!("{after:?}")
+    };
+    let at_new = format!("3 of its files could not be removed from {}", new.display());
+    assert!(why.contains(&at_new), "{why}");
+    for rel in ["T/a", "T/c", &part_name()] {
+        let named = format!("{rel} (it is longer than the source's)");
+        assert!(why.contains(&named), "{rel}: {why}");
+        assert!(new.join(rel).exists());
+    }
+    assert!(!why.contains("T/b") && !new.join("T/b").exists(), "{why}");
+    assert!(!why.contains("more, each"), "{why}");
+}
+
+/// A stop keeps every file not yet compared. Past [`KEPT_NAMED`] of them the
+/// error counts the rest, so it is bounded and still accounts for them all.
+#[test]
+fn a_failed_move_cut_short_accounts_for_every_file_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let names: Vec<String> = (0..KEPT_NAMED + 3).map(|n| format!("T/{n:03}")).collect();
+    for rel in &names {
+        write(&old, rel, 10);
+        write(&new, rel, 10);
+    }
+    for (len, more) in [
+        (KEPT_NAMED, None),
+        (KEPT_NAMED + 1, Some(", and 1 more")),
+        (KEPT_NAMED + 3, Some(", and 3 more")),
+    ] {
+        let after = after_failed_move(&names[..len], &[], &old, &new, "no".into(), &|| true);
+        let StepFailure::Failed(why) = after else {
+            panic!("{after:?}")
+        };
+        assert!(why.contains(&format!("{len} of its files")), "{why}");
+        for (n, rel) in names.iter().enumerate() {
+            assert_eq!(why.contains(rel.as_str()), n < KEPT_NAMED, "{rel}: {why}");
+        }
+        match more {
+            Some(more) => assert!(why.contains(more), "{why}"),
+            None => assert!(!why.contains("more, each"), "{why}"),
+        }
+    }
+    assert!(names.iter().all(|rel| new.join(rel).exists()));
+}
+
+/// A copy is told from another file wherever in it the two differ: past the
+/// first read, at its edge, and in the zeros after the cut.
+#[test]
+fn a_cut_short_copy_is_compared_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (of, copy) = (dir.path().join("of"), dir.path().join("copy"));
+    let len = (2 << 20) + 5;
+    let source: Vec<u8> = (0..len).map(|i| (i % 251 + 1) as u8).collect();
+    std::fs::write(&of, &source).unwrap();
+    for cut in [0, 1, 1 << 20, (1 << 20) + 1, len - 1, len] {
+        let mut left = source.clone();
+        left[cut..].fill(0);
+        std::fs::write(&copy, &left).unwrap();
+        remove_copy(&of, &copy, &|| false).unwrap();
+        assert!(!copy.exists(), "kept a copy cut at {cut}");
+        for at in [cut, len - 1] {
+            if at == len {
+                continue;
+            }
+            let mut other = left.clone();
+            other[at] = 255;
+            std::fs::write(&copy, &other).unwrap();
+            remove_copy(&of, &copy, &|| false).unwrap_err();
+            assert!(copy.exists(), "removed what differs at {at}, cut at {cut}");
+        }
+    }
+}
+
+/// A shutdown ends the comparison, and what was not compared is kept.
+#[test]
+fn a_shutdown_keeps_what_a_failed_move_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let of = write(dir.path(), "of", 100);
+    let copy = write(dir.path(), "copy", 100);
+    remove_copy(&of, &copy, &|| true).unwrap_err();
+    assert!(copy.exists() && of.exists());
+}
+
+/// libtorrent ignores a rename it cannot undo: a file that is no longer at
+/// the source is an unknown outcome, never `failed`, and what is at the
+/// destination may be all there is of it.
+#[test]
+fn a_failed_move_that_lost_a_source_file_is_an_unknown_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, step, why) =
+        apply_a_failed_move(dir.path(), |old, new| std::fs::rename(old, new).unwrap());
+    assert_eq!((plan.as_str(), step.as_str()), ("failed", "in_progress"));
+    assert!(why.contains("no space"), "{why}");
+    assert_names_the_unknown_outcome_remedy(&why);
+    let kept = std::fs::read(dir.path().join("pool/new/T/a.bin")).unwrap();
+    assert_eq!(kept, vec![7; 100]);
+}
+
 /// The move has already happened when `left_behind` looks, so a file list
 /// it cannot read is an unknown outcome too, never `failed`: a retry would
 /// move a payload that already moved.

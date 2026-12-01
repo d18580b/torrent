@@ -1470,7 +1470,9 @@ fn a_cross_device_relocate_into_an_unreadable_directory_keeps_the_source() {
     let (_, body) = lib.apply_with_unreadable(plan_id, &own);
     lib.assert_kept(&body);
     assert_eq!(std::fs::read(lib.src()).unwrap(), lib.data);
-    assert_eq!(std::fs::read(lib.dst()).unwrap(), lib.data, "never copied");
+    let copied = format!("fsync {}", lib.dst().display());
+    assert!(lib.trace_lines().contains(&copied), "never copied: {body}");
+    assert!(!lib.dst().exists(), "the copy was left for a retry to meet");
     child.stop();
 }
 
