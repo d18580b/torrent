@@ -170,18 +170,28 @@ pub enum PortForwardError {
 }
 
 /// A gateway's epoch, the seconds since it last lost its mapping state (RFC
-/// 6886 §3.6), and when the response that carried it was received.
+/// 6886 §3.6), and the two ends of when it can have been read off its clock:
+/// the request first sent, and the response received. A slow response, or one
+/// to an early attempt taken after a later one was sent, was read any time
+/// between.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GatewayEpoch {
     pub secs: u32,
+    pub asked: Instant,
     pub at: Instant,
 }
 
 impl GatewayEpoch {
-    /// `secs`, in a response received now.
+    /// `secs`, in a response received now to a request sent now.
     pub fn now(secs: u32) -> Self {
+        Self::answering(Instant::now(), secs)
+    }
+
+    /// `secs`, in a response received now to a request first sent at `asked`.
+    pub fn answering(asked: Instant, secs: u32) -> Self {
         Self {
             secs,
+            asked,
             at: Instant::now(),
         }
     }
@@ -244,13 +254,17 @@ pub trait PortForwarder: Send + Sync + std::fmt::Debug {
 /// epoch that went backwards is only the plainest case; a gateway that restarted
 /// and has since counted past the last epoch seen is behind it too.
 ///
+/// The time measured is the least there can have been between the two clock
+/// readings, from the first response's arrival to the second's request. Taken
+/// from arrival to arrival, a response seconds late read as a restart.
+///
 /// `None` is no baseline yet, which is not a reboot.
 pub fn gateway_rebooted(previous: Option<GatewayEpoch>, seen: GatewayEpoch) -> bool {
     const SLACK_MS: u128 = 2_000;
     let Some(previous) = previous else {
         return false;
     };
-    let elapsed = seen.at.saturating_duration_since(previous.at);
+    let elapsed = seen.asked.saturating_duration_since(previous.at);
     let expected_ms = u128::from(previous.secs) * 1_000 + elapsed.as_millis() * 7 / 8;
     u128::from(seen.secs) * 1_000 + SLACK_MS < expected_ms
 }

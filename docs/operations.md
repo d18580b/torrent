@@ -871,8 +871,11 @@ stops new inbound peers, and a later renewal may be given another port.
 
 A gateway that restarts has lost every mapping. The daemon tells by the
 gateway's epoch, as RFC 6886 §3.6 says: one more than two seconds behind what
-7/8 of the time since the last answer allows. The renewal that sees it has
-already asked for the mapping again, and counts one
+7/8 of the time since the last answer allows. That time runs from when the
+last answer arrived to when the current request was first sent, so that an
+answer seconds late is not read as a restart; a restart that such an answer
+hides goes uncounted. The renewal that sees one has already asked for the
+mapping again, as every renewal does, and counts one
 `torrentd_profile_vpn_gateway_reboots_total`.
 
 ### Restoring from backup

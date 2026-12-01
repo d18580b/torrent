@@ -817,10 +817,32 @@ fn renew_failure_keeps_previous_and_never_pauses() {
 
 /// An epoch `secs` received `ago` seconds ago.
 fn seen_ago(secs: u32, ago: u64) -> Option<GatewayEpoch> {
+    let at = Instant::now() - Duration::from_secs(ago);
     Some(GatewayEpoch {
         secs,
-        at: Instant::now() - Duration::from_secs(ago),
+        asked: at,
+        at,
     })
+}
+
+/// A response is as old as its request at most. One asked for 10 s after the
+/// baseline arrived and 20 s on the way may carry the epoch of either end; a
+/// baseline's own delay is counted the other way.
+#[test]
+fn gateway_rebooted_allows_for_a_late_response() {
+    let start = Instant::now();
+    let epoch = |secs, asked, at| GatewayEpoch {
+        secs,
+        asked: start + Duration::from_secs(asked),
+        at: start + Duration::from_secs(at),
+    };
+    let baseline = Some(epoch(1000, 0, 0));
+    assert!(!gateway_rebooted(baseline, epoch(1010, 10, 30)));
+    assert!(!gateway_rebooted(baseline, epoch(1030, 10, 30)));
+    assert!(gateway_rebooted(baseline, epoch(1006, 10, 30)), "behind it");
+    let late = Some(epoch(1000, 0, 20));
+    assert!(!gateway_rebooted(late, epoch(1010, 30, 30)));
+    assert!(gateway_rebooted(late, epoch(1006, 30, 30)));
 }
 
 /// RFC 6886 §3.6 at its edges, for a baseline of 1000: after 80 seconds the
@@ -832,6 +854,7 @@ fn gateway_rebooted_follows_the_seven_eighths_rule() {
     let at = Instant::now();
     let seen = |secs, after| GatewayEpoch {
         secs,
+        asked: at + Duration::from_secs(after),
         at: at + Duration::from_secs(after),
     };
     let rebooted = |before, now, after| gateway_rebooted(Some(seen(before, 0)), seen(now, after));

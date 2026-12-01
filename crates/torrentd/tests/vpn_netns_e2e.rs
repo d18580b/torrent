@@ -70,6 +70,8 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+#[path = "vpn_netns_e2e/gateway_faults.rs"]
+mod gateway_faults;
 #[path = "vpn_netns_e2e/lost_listener.rs"]
 mod lost_listener;
 
@@ -315,13 +317,10 @@ impl Peer {
         let (tx, rx) = std::sync::mpsc::channel();
         self.spawn(move || {
             let listener = TcpListener::bind(bind);
-            let ok = listener.is_ok();
             tx.send(listener.as_ref().map(|_| ()).map_err(|e| e.to_string()))
                 .unwrap();
-            if !ok {
-                return;
-            }
-            for conn in listener.unwrap().incoming().flatten() {
+            let Ok(listener) = listener else { return };
+            for conn in listener.incoming().flatten() {
                 serve(conn);
             }
         });
