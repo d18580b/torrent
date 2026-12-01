@@ -409,7 +409,7 @@ pub const CATALOGUE: &[Series] = catalogue! {
     // port forwarding
     "profile_port_forward_up" Gauge NatpmpProfile Owner("live natpmp profiles") =>
         "1 while the NAT-PMP lease is held and the session listens on the forwarded port, as the \
-         last renewal found; 1 at boot until the first.";
+         last renewal, or the boot, found; 0 from shortly before the TCP lease ends unrenewed.";
     "profile_forwarded_port" Gauge NatpmpProfile Owner("live natpmp profiles") => "The forwarded port.";
     "profile_port_forward_renewals_total" Counter NatpmpProfile Owner("live natpmp profiles") =>
         "NAT-PMP lease renewals.";
