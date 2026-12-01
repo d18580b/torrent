@@ -1,5 +1,5 @@
 //! Native NAT-PMP client (RFC 6886) for VPN gateways that hand out an
-//! ephemeral forwarded port (ProtonVPN, PIA, …).
+//! ephemeral forwarded port (ProtonVPN).
 //!
 //! Unlike the VPN bring-up paths, this does **not** shell out — NAT-PMP is a
 //! tiny fixed-layout UDP protocol, so an in-process client avoids a runtime
@@ -16,8 +16,8 @@
 //! Response (16 bytes): `ver=0, opcode|0x80, result_code, epoch,
 //! internal_port, mapped_external_port, lifetime_secs`.
 //!
-//! For BitTorrent we request both a UDP (uTP/DHT) and a TCP (peer) mapping and
-//! bind libtorrent to the returned public port.
+//! For BitTorrent we request a TCP (peer) and then a UDP (uTP) mapping, and
+//! bind libtorrent to the returned public port. A `vpn` profile runs no DHT.
 
 use std::io;
 use std::net::UdpSocket;
