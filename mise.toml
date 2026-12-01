@@ -517,6 +517,10 @@ run = [
   "mise run verify",
   "mise run test-shim-asan",
   "mise run test-netns",
+  "mise run drill-udp-transport",
+  "mise run drill-listener-replies",
+  "mise run drill-ipv6-egress",
+  "mise run drill-natpmp-fence",
   "mise run test-alerts",
   "mise run bench -- alert-throughput",
   "mise run bench -- memory-scaling --count 10000",
@@ -1016,11 +1020,12 @@ cargo run --quiet -p torrentd -- --config "$usage_config" vpn check "$@"
 
 # The drills in deploy/drill, one task per script; each script's header says
 # what it needs, does and exits with. None is part of `test-all`: the alert
-# drill takes minutes and a container engine, and route-fence changes the
-# host's routing. The namespace drills render the kill switch with, or run,
-# target/debug/torrentd, so they build it first; `cargo build` is a no-op when
-# it is current, and the drill then runs this checkout's daemon, not an older
-# build's.
+# drill takes minutes and a container engine (drills.yml runs it nightly), and
+# route-fence changes the host's routing, so it stays manual. The namespace
+# drills gate CI's vpn-netns job and `verify-all`. They render the kill switch
+# with, or run, target/debug/torrentd, so they build it first; `cargo build` is
+# a no-op when it is current, and the drill then runs this checkout's daemon,
+# not an older build's.
 [tasks.drill-alerts]
 description = "Alert-delivery drill: faults in a real daemon, each alert checked at a webhook (needs podman or docker)"
 run = "deploy/drill/run.sh"
@@ -1039,7 +1044,9 @@ run = ["cargo build -p torrentd", "deploy/drill/ipv6-egress.sh"]
 
 [tasks.drill-natpmp-fence]
 description = "Namespace drill: a fence landing mid NAT-PMP renewal is not followed by a rebind"
-run = ["cargo build -p torrentd", "deploy/drill/natpmp-fence.sh target/debug/torrentd"]
+# One attempt: the drill times the fence, so one that lands between two
+# renewals is a broken drill and fails here rather than being tried again.
+run = ["cargo build -p torrentd", "ATTEMPTS=1 deploy/drill/natpmp-fence.sh target/debug/torrentd"]
 
 # On a scratch host with a running daemon, as root: it deletes a tunnel's
 # `from <address>` rules and does not put them back (docs/running.md §11).

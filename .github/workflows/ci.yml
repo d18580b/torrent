@@ -404,6 +404,18 @@ jobs:
       # asserting nothing leaks outside it.
       - run: mise run test-netns
 
+      # The namespace drills of deploy/drill, which need no more of the host
+      # than the tests above: each in a private namespace of its own. Every
+      # one runs whatever the ones before it said, so a failure hides none.
+      - if: ${{ !cancelled() }}
+        run: mise run drill-udp-transport
+      - if: ${{ !cancelled() }}
+        run: mise run drill-listener-replies
+      - if: ${{ !cancelled() }}
+        run: mise run drill-ipv6-egress
+      - if: ${{ !cancelled() }}
+        run: mise run drill-natpmp-fence
+
   container:
     name: container image builds
     runs-on: ubuntu-24.04
