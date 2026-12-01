@@ -18,7 +18,7 @@
 #   mise run native|native-fetch|native-clean|netns-tools
 #   mise run vpn-check <config> [-- <flags>]
 #   mise run drill-alerts|drill-udp-transport|drill-listener-replies
-#   mise run drill-ipv6-egress|drill-natpmp-fence
+#   mise run drill-ipv6-egress|drill-natpmp-fence|drill-cleanup-test
 #   mise run drill-route-fence <iface> [profile_id]
 #   mise run bench -- <subcommand>
 #   mise run mutants <crate> [--file <glob>]... [-- <cargo-mutants flags>]
@@ -495,6 +495,7 @@ run = [
   "mise run size-check",
   "mise run release-features",
   "mise run mutants-verdict-test",
+  "mise run drill-cleanup-test",
   "mise run deny",
   "mise run helm-lint",
   "mise run helm-test",
@@ -1041,6 +1042,10 @@ run = ["cargo build -p torrentd", "deploy/drill/listener-replies.sh"]
 [tasks.drill-ipv6-egress]
 description = "Namespace drill: none of the daemon's IPv6 leaves by the physical link under the kill switch"
 run = ["cargo build -p torrentd", "deploy/drill/ipv6-egress.sh"]
+
+[tasks.drill-cleanup-test]
+description = "Check that a namespace drill's cleanup keeps the drill's verdict and leaves no process running"
+run = "deploy/drill/netns-cleanup-test.sh"
 
 [tasks.drill-natpmp-fence]
 description = "Namespace drill: a fence landing mid NAT-PMP renewal is not followed by a rebind"

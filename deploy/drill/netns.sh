@@ -84,13 +84,25 @@ in_peer() { nsenter -t "$peer_pid" -n -- "$@"; }
 # cleanup can kill it.
 in_peer_bg() { nsenter -t "$peer_pid" -n -- "$@" & }
 
+# The drill's EXIT trap: end every process it left running, the peer's among
+# them, and keep the drill's own status. `set -e` holds in a trap, so a kill
+# that fails because a process has already gone must not decide it
+# (netns-cleanup-test.sh). Only running jobs are killed: a pid the shell has
+# reaped may be another process's. One that SIGTERM has not ended within
+# $cleanup_grace seconds is sent SIGKILL: waited on instead, the peer would
+# hold the drill for the hour it sleeps.
+cleanup_grace=10
 drill_cleanup() {
   local pids
-  pids=$(jobs -p)
-  [[ -n $pids ]] && kill $pids 2>/dev/null
-  [[ -n $peer_pid ]] && kill "$peer_pid" 2>/dev/null
-  wait 2>/dev/null
-  return 0
+  pids=$(jobs -pr)
+  [[ -z $pids ]] || kill $pids 2>/dev/null || true
+  for _ in $(seq $((cleanup_grace * 20))); do
+    pids=$(jobs -pr)
+    [[ -n $pids ]] || break
+    sleep 0.05
+  done
+  [[ -z $pids ]] || kill -KILL $pids 2>/dev/null || true
+  wait 2>/dev/null || true
 }
 
 drill_topology() {
