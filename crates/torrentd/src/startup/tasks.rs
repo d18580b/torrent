@@ -244,6 +244,12 @@ mod tests {
             "a bulk resume's paced run, which the request awaits",
         ),
         (
+            "vpn_cmd/interrupt.rs",
+            1,
+            "a probe of `vpn check`, never the daemon's: waited for, or left to end with the \
+             process where a signal cuts the check short",
+        ),
+        (
             "vpn/tracker_dns.rs",
             2,
             "a tunnel-DNS profile's tracker proxy, aborted when its owner drops it, \
