@@ -29,8 +29,9 @@ pub enum TorrentPhase {
     Seeding,
     /// Paused, by an operator or by the VPN fence.
     Paused,
-    /// libtorrent's last word was a file error; the disk-error retry is
-    /// working on it.
+    /// libtorrent's last word was a file error. The disk-error retry works
+    /// on it until it has started 12 checks, and may have given up: the
+    /// torrent then needs a recheck once its storage is repaired.
     DiskError,
     /// libtorrent set an error on the torrent.
     Errored,

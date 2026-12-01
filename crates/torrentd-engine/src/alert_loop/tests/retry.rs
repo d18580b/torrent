@@ -506,9 +506,10 @@ fn the_disk_error_retry_retires_once_no_error_is_left() {
 fn the_disk_error_retry_waits_out_the_check_its_resume_started() {
     // `resume()` clears the error before the re-check it triggers, so a
     // check still running when the timer comes due shows no error. If
-    // that retired the timer, the check's own failure would re-arm it
-    // from the first 60 s step, and a large torrent on broken storage
-    // would re-check every minute instead of backing off to hourly.
+    // that retired the timer, the check's own failure would re-arm it from
+    // the checks spent, losing the attempts that started none, and a large
+    // torrent on broken storage would be looked at sooner than its backoff
+    // says.
     let before = std::time::Instant::now();
     let (engine, state, metrics) = run_due_retry_in(false, TorrentPhase::Checking, 5);
     assert!(!resumed(&engine), "a checking torrent was resumed");

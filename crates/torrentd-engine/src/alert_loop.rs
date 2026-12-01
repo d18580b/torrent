@@ -20,7 +20,10 @@
 //!     pauses nor errors — is re-checked instead, on the same backoff. A
 //!     torrent with neither has its timer retired. Either action first takes
 //!     a slot in the daemon's check limit ([`CheckSlots`]), and waits for one
-//!     as for a fenced profile.
+//!     as for a fenced profile. The delay doubles up to a day
+//!     (`RetryState::MAX_DELAY`), and after `RetryState::MAX_CHECKS` checks
+//!     the retry gives up: the next `file_error_alert` is logged as such and
+//!     arms nothing, and the torrent is left to the operator.
 //!   - Shutdown: on signal, queue a resume save (`ONLY_IF_MODIFIED`) for
 //!     every torrent, then loop dispatching and draining until
 //!     `pending_resume_count == 0` or the drain deadline (default

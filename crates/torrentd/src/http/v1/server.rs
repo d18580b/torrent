@@ -118,8 +118,10 @@ pub struct Status {
     /// Torrents libtorrent is hashing — the reason a freshly adopted pool is
     /// not seeding yet.
     pub checking: u32,
-    /// Torrents whose last word from libtorrent was a file error; the
-    /// disk-error retry is working on them.
+    /// Torrents whose last word from libtorrent was a file error. The
+    /// disk-error retry works on each until it has started 12 checks of it;
+    /// it may have given up on one, which then needs a recheck once its
+    /// storage is repaired.
     pub disk_error: u32,
     /// Torrents libtorrent set an error on.
     pub errored: u32,

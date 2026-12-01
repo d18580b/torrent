@@ -57,7 +57,8 @@ pub enum TorrentPhase {
     /// failure while checking, also sets an error and pauses the torrent, so
     /// the next state update usually shows `Paused` (and the accompanying
     /// `torrent_error_alert` `Errored`) instead. The disk-error retry timer
-    /// resumes the torrent, which clears that error, while one is held.
+    /// resumes the torrent, which clears that error, while one is held, until
+    /// it gives up ([`RetryState::MAX_CHECKS`]).
     DiskError,
     /// libtorrent set an error on the torrent (`torrent_error_alert`). Not
     /// terminal when a disk error caused it: that one follows a

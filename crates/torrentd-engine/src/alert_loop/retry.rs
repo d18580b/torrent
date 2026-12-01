@@ -77,16 +77,16 @@ pub(super) fn execute_due_retries(
         //
         // A torrent in neither state has nothing for the retry to do — it
         // recovered, or an operator paused or resumed it — and acting on it
-        // anyway would undo an operator's pause every hour, forever, because
-        // nothing else ever clears the timer. Retire it.
+        // anyway would undo an operator's pause at every attempt the timer
+        // has left. Retire it.
         //
         // Except while the torrent is checking. `clear_error` empties the
         // error before the re-check it starts, so a check still running when
         // the timer comes due shows no error although it has not recovered
         // yet. Retiring then would let the check's own `file_error` re-arm
-        // the timer from `RetryState::first`, and a torrent whose check
-        // outlasts the delay would be looked at every minute instead of on
-        // the backoff. Hold the timer, attempt count unchanged, for another
+        // the timer from the checks spent, losing the attempts that started
+        // none, and a torrent whose check outlasts the delay would be looked
+        // at sooner than its backoff says. Hold the timer, attempt count unchanged, for another
         // delay at the current backoff, and decide once the check has ended.
         if !st.has_error && st.phase == TorrentPhase::Checking {
             debug!(
