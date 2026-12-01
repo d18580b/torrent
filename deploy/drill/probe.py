@@ -190,9 +190,9 @@ def natpmp_gateway(addr, log, first_port="40000", hold_attempts="4"):
     internal 0 is refused at once (result 2). The public address request,
     which natpmpc sends before any mapping, is answered at once.
 
-    `log` gets one line per renewal, in seconds since the epoch:
-    `exchange <begin> <end> <port>`, from the first sight of its TCP request
-    to the answer to its UDP one.
+    `log` gets two lines per renewal, in seconds since the epoch:
+    `begin <begin>` at the first sight of its TCP request, and
+    `exchange <begin> <end> <port>` at the answer to its UDP one.
     """
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind((addr, 5351))
@@ -229,6 +229,7 @@ def natpmp_gateway(addr, log, first_port="40000", hold_attempts="4"):
                 seen[key] = seen.get(key, 0) + 1
                 if op == 2 and seen[key] == 1 and exchanges > 0:
                     begin = time.time()
+                    out.write("begin %.3f\n" % begin)
                 if exchanges > 0 and seen[key] < hold:
                     continue
                 del seen[key]
