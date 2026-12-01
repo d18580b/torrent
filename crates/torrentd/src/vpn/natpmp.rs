@@ -1024,7 +1024,7 @@ mod tests {
         // socket it is sent from is bound to the tunnel address — the running
         // daemon's own NAT-PMP identity. `delete_one` is the RFC 6886 §3.4
         // wildcard form, so what it removes is every mapping that address
-        // holds, i.e. the daemon's live UDP (uTP/DHT) forward.
+        // holds, i.e. the daemon's live UDP (uTP) forward.
         //
         // Same gateway script as `loopback_divergent_udp_is_released_and_tcp_bound`,
         // which asserts the opposite for the daemon's own clients: TCP 40001,
