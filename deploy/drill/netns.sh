@@ -241,8 +241,8 @@ peer_fingerprint = "-qB5030-"
 user_agent = "qBittorrent/5.0.3"
 allowed_tracker_domains = ["tracker.example"]
 EOF
-  # Its stderr only summarises the failures that are expected here; kept
-  # aside, and shown when no ruleset came of the run.
+  # Its stderr holds its log lines and a summary of the failures that are
+  # expected here; kept aside, and shown when no report came of the run.
   report=$("$bin" --config "$work/ks.toml" vpn check --json --profile drill --as-uid "$(id -u)" \
     2>"$work/ks.err") || true
   [[ -n $report ]] || { cat "$work/ks.err" >&2; return 1; }

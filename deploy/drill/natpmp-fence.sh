@@ -84,7 +84,7 @@ allowed_tracker_domains = ["tracker.example.com"]
 EOF
 
 # The daemon's `ip`. While $armed exists, a route lookup waits for a renewal to
-# begin after it did: 9 s at most, as the daemon gives a probe 10 s, and
+# begin after it did: 9 s by the clock, as the daemon gives each `ip` 10 s, and
 # renewals come closer together than that. Every other call, and an unarmed
 # one, is the host's `ip` at once.
 armed=$work/armed
@@ -94,8 +94,9 @@ cat >"$work/bin/ip" <<EOF
 begun() { grep -c '^begin ' "$gateway_log"; }
 if [[ -e $armed && "\$1 \$2" == "route get" ]]; then
   before=\$(begun)
-  for _ in \$(seq 450); do
-    ((\$(begun) > before)) && break
+  # Microseconds, whatever the locale's decimal point.
+  end=\$((\${EPOCHREALTIME//[!0-9]/} + 9000000))
+  while ((\$(begun) <= before && \${EPOCHREALTIME//[!0-9]/} < end)); do
     sleep 0.02
   done
 fi
