@@ -85,8 +85,10 @@ pub struct ProfileHealth {
     /// The lease the gateway holds for this profile's mapping (natpmp only;
     /// `None` when unknown): what a renewal's retry timing is derived from.
     pub forwarded_lease: Option<ForwardedLease>,
-    /// Whether the last port-forward renewal succeeded. Always `true` for
-    /// static profiles (nothing to renew).
+    /// Whether the last port-forward renewal succeeded and the TCP lease it
+    /// was granted still stands: the monitor sets it `false` shortly before
+    /// that lease ends unrenewed. Always `true` for static profiles (nothing
+    /// to renew).
     pub port_forward_ok: bool,
 }
 

@@ -216,9 +216,11 @@ pub struct ProfileDetail {
     /// Torrents the fence paused when the tunnel went down. A torrent added
     /// while the profile is fenced is paused as well, but not counted here.
     pub paused_for_vpn: u64,
-    /// Whether the last NAT-PMP renewal succeeded. Always `true` for a
-    /// `static` profile, which has nothing to renew, and `false` for a
-    /// `failed` one.
+    /// Whether the last NAT-PMP renewal succeeded and the TCP lease it was
+    /// granted still stands: `false` from shortly before that lease ends
+    /// unrenewed, even if no renewal failed or the one that succeeded took
+    /// longer than the lease. Always `true` for a `static` profile, which has
+    /// nothing to renew, and `false` for a `failed` one.
     pub port_forward_ok: bool,
 }
 

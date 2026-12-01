@@ -388,7 +388,20 @@ impl NatpmpForwarder {
             let now = Instant::now();
             now + Self::tcp_share(d.saturating_duration_since(now))
         });
+        let asked = Instant::now();
         let (tcp, mut epoch) = self.map_one(&sock, OP_MAP_TCP, req, tcp_deadline)?;
+        // UDP is waited for up to half the TCP lease, when that is due to be
+        // renewed, or for one attempt where that is later. With an earlier
+        // lease lapsed the deadline allows the whole schedule, and a 4s TCP
+        // mapping lapsed while UDP went unanswered. A TCP lease that may be
+        // over already has nothing to keep time for.
+        let lease = Duration::from_secs(tcp.lifetime_secs.into());
+        let now = Instant::now();
+        let bound = (asked + lease > now).then(|| {
+            let attempt = self.timeouts.first().copied().unwrap_or_default();
+            (asked + lease / 2).max(now + attempt)
+        });
+        let udp_deadline = [deadline, bound].into_iter().flatten().min();
         let tcp_port = tcp.port;
         // A standard gateway forwards to the internal port, which the session
         // listens on and announces. Nothing is deleted here: the mapping
@@ -402,7 +415,7 @@ impl NatpmpForwarder {
             });
         }
         let mut lifetime_secs = tcp.lifetime_secs;
-        let udp = self.map_one(&sock, OP_MAP_UDP, req, deadline);
+        let udp = self.map_one(&sock, OP_MAP_UDP, req, udp_deadline);
         let udp_unanswered = matches!(
             udp,
             Err(PortForwardError::Timeout { .. } | PortForwardError::Io(_))
@@ -1285,6 +1298,65 @@ mod tests {
         );
         assert!(m.udp_mapped);
         assert_eq!(m.epoch.secs, 2);
+    }
+
+    /// UDP goes unanswered, on a schedule of 7.5s: it is waited for until half
+    /// the 2s TCP lease, and no longer, so that the mapping it was asked beside
+    /// is renewed in time. It was waited for past the end of that.
+    #[test]
+    fn an_unanswered_udp_mapping_is_not_waited_for_past_half_the_tcp_lease() {
+        let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let gw_port = gw.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut buf = [0u8; 12];
+            let (_, peer) = gw.recv_from(&mut buf).unwrap();
+            let mut resp = success_response(buf[1], 40001);
+            resp[12..16].copy_from_slice(&2u32.to_be_bytes());
+            gw.send_to(&resp, peer).unwrap();
+            gw
+        });
+        let began = Instant::now();
+        let m = NatpmpForwarder::for_gateway_port(gw_port)
+            .map(&loopback_req())
+            .unwrap();
+        let took = began.elapsed();
+        let _gw = server.join().unwrap();
+        assert!(m.udp_unanswered && !m.udp_mapped);
+        assert!(
+            (Duration::from_millis(900)..Duration::from_millis(1900)).contains(&took),
+            "took {took:?}"
+        );
+    }
+
+    /// A gateway that answers TCP late in the 1s lease it grants, or after it,
+    /// is still asked for UDP: once where some of the lease is left, and on
+    /// the whole schedule where none is.
+    #[test]
+    fn a_tcp_answer_late_in_its_lease_still_has_udp_asked_for() {
+        for (answered, udp_attempts) in [(3, 1), (4, 4)] {
+            let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let gw_port = gw.local_addr().unwrap().port();
+            let client = thread::spawn(move || {
+                NatpmpForwarder::for_gateway_port(gw_port).map(&loopback_req())
+            });
+            gw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let (mut tcp, mut udp) = (0, 0);
+            let mut buf = [0u8; 12];
+            while let Ok((_, peer)) = gw.recv_from(&mut buf) {
+                if buf[1] == OP_MAP_UDP {
+                    udp += 1;
+                    continue;
+                }
+                tcp += 1;
+                if tcp == answered {
+                    let mut resp = success_response(buf[1], 40001);
+                    resp[12..16].copy_from_slice(&1u32.to_be_bytes());
+                    gw.send_to(&resp, peer).unwrap();
+                }
+            }
+            assert!(!client.join().unwrap().unwrap().udp_mapped);
+            assert_eq!(udp, udp_attempts, "TCP answered at attempt {answered}");
+        }
     }
 
     /// One that restarts every time is taken as it is after the second pair.
