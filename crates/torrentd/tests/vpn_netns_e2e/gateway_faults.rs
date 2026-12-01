@@ -404,6 +404,38 @@ fn vpn_netns_e2e_gateway_starts_after_the_daemon() {
     rig.stop(daemon);
 }
 
+/// The way to the gateway goes during the boot's negotiation and comes back:
+/// each request sent meanwhile fails in the send, with no route to send it by.
+/// That too is an attempt lost and not the negotiation.
+#[test]
+#[ignore = "needs ip, wg, nft, unshare and nsenter, and user namespaces; run by mise run test-netns"]
+fn vpn_netns_e2e_no_route_to_the_gateway_during_boot() {
+    if !inside("vpn_netns_e2e_no_route_to_the_gateway_during_boot") {
+        return;
+    }
+    let rig = Rig::new();
+    let gw = Provider::start(&rig.peer, 4);
+    gw.set(|c| c.silent = true);
+    let unreachable = format!("pref 1 to {PEER_TUNNEL} ipproto udp dport 5351 unreachable");
+    let daemon = thread::scope(|s| {
+        s.spawn(|| {
+            // Sent at 0, 0.25, 0.75, 1.75, 3.75 and 7.75 s: the fourth and
+            // the fifth find no route, and the sixth is answered.
+            poll("the third request", Duration::from_secs(30), || {
+                (gw.asked() >= 3).then_some(())
+            });
+            sh(&format!("ip rule add {unreachable}"));
+            gw.set(|c| c.silent = false);
+            thread::sleep(Duration::from_millis(4500));
+            assert_eq!(gw.asked(), 3, "none reached it without a route");
+            sh(&format!("ip rule del {unreachable}"));
+        });
+        rig.daemon()
+    });
+    rig.no_leak("while there was no route to the gateway");
+    rig.stop(daemon);
+}
+
 /// The gateway refuses every mapping for lack of resources (result 4), past
 /// the lease; then only UDP's; then, after a stop, every one at boot.
 #[test]
@@ -461,8 +493,10 @@ fn vpn_netns_e2e_gateway_out_of_resources() {
 }
 
 /// Three in ten of the tunnel's datagrams are lost each way, and the gateway's
-/// answers are up to 400 ms late. Nothing is moved, rebound or called a reboot
-/// by it, and the daemon recovers once the link does.
+/// answers are up to 400 ms late; halfway through it stops granting UDP. The
+/// forward never reads up without the mappings it stands for, or down without
+/// a renewal that failed. Nothing is moved, rebound or called a reboot by it,
+/// and the daemon recovers once the link does.
 #[test]
 #[ignore = "needs ip, wg, nft, unshare and nsenter, and user namespaces; run by mise run test-netns"]
 fn vpn_netns_e2e_gateway_behind_loss_and_jitter() {
@@ -482,14 +516,47 @@ fn vpn_netns_e2e_gateway_behind_loss_and_jitter() {
     ));
     gw.set(|c| c.jitter = &[0, 400, 30, 150, 300, 0, 90]);
     let asked = gw.asked();
-    thread::sleep(Duration::from_secs(30));
+    let (mut read_up, mut read_down) = (0, 0);
+    let began = Instant::now();
+    let failed = failures(PROFILE, "renew");
+    while began.elapsed() < Duration::from_secs(30) {
+        // Loss alone seldom lets UDP lapse while TCP is held.
+        if began.elapsed() > Duration::from_secs(15) {
+            gw.set(|c| c.refuse = [4, 0]);
+        }
+        // What the gateway holds changes while the gauges are read, so a
+        // mapping counts as held if it was before them, or is after.
+        let (from, before) = (Instant::now(), *gw.held.lock().unwrap());
+        let (tcp, udp) = (up(PROFILE), udp_mapped());
+        let after = *gw.held.lock().unwrap();
+        let held = [0, 1].map(|slot: usize| {
+            let live = |m: Held| m[slot].is_some_and(|(_, until)| until > from);
+            live(before) || live(after)
+        });
+        if tcp == 1.0 {
+            read_up += 1;
+            assert!(held[1], "reads up with the TCP mapping lapsed");
+            // Read down, this gauge is the last renewal's (#820).
+            assert!(udp == 0.0 || held[0], "and UDP mapped with it lapsed");
+        } else {
+            // The gateway may hold a mapping whose answer was lost.
+            read_down += 1;
+            let failed_now = failures(PROFILE, "renew");
+            assert!(failed_now > failed, "reads down for a failed renewal");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        read_up > 0 && read_down > 0,
+        "the loss shows and is recovered from: up {read_up}, down {read_down}"
+    );
     assert!(gw.asked() > asked, "some requests get through");
     assert_unfenced();
     let lost = rig.peer.sh("nft list counter inet loss lost");
     assert!(!lost.contains("packets 0 "), "and some do not: {lost}");
     let since = rig.announces();
     rig.peer.sh("nft delete table inet loss");
-    gw.set(|c| c.jitter = &[0]);
+    gw.set(|c| (c.jitter, c.refuse) = (&[0], [0, 0]));
     rig.recovers_on(since, PORT_A, Duration::from_secs(30));
     assert_eq!(port_changes(), 0.0);
     assert_eq!(reboots(), 0.0, "a late answer is no reboot");

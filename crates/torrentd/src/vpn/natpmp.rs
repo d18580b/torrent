@@ -180,7 +180,8 @@ impl NatpmpForwarder {
     /// Release the mappings `req` made, UDP and TCP. Best-effort, bound to
     /// the tunnel IP like `map`, and used on graceful shutdown so a stale
     /// mapping doesn't linger for the ~60s lease. Uses a short retransmit
-    /// budget so it can't stall shutdown.
+    /// budget so it can't stall shutdown: a gateway that is silent, or
+    /// unreachable, costs it 0.75s per protocol.
     pub fn unmap(&self, req: &PortMapRequest) -> Result<(), PortForwardError> {
         let sock = UdpSocket::bind((req.bind_ip, 0))
             .map_err(|e| PortForwardError::Io(format!("bind {}: {e}", req.bind_ip)))?;
@@ -1161,13 +1162,12 @@ mod tests {
     /// with, after the whole schedule.
     #[test]
     fn a_port_unreachable_loses_an_attempt_and_not_the_exchange() {
-        let reserved = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let gw_port = reserved.local_addr().unwrap().port();
-        drop(reserved);
+        let (gw_addr, gw_port) = unbound_gateway(15351);
         let forwarder = NatpmpForwarder::for_gateway_port(gw_port);
+        let lasting = PortMapRequest::proton(gw_addr, LOOPBACK, 60);
         let req = PortMapRequest {
             answer_within: Some(Duration::from_millis(800)),
-            ..loopback_req()
+            ..lasting
         };
         let asked = Instant::now();
         let err = forwarder.map(&req).unwrap_err();
@@ -1176,7 +1176,7 @@ mod tests {
 
         let server = thread::spawn(move || {
             thread::sleep(Duration::from_millis(400));
-            let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, gw_port)).unwrap();
+            let gw = UdpSocket::bind((gw_addr, gw_port)).unwrap();
             gw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             for opcode in [OP_MAP_TCP, OP_MAP_UDP] {
                 let mut buf = [0u8; 12];
@@ -1185,9 +1185,62 @@ mod tests {
                 gw.send_to(&success_response(opcode, 40001), peer).unwrap();
             }
         });
-        let m = forwarder.map(&loopback_req()).unwrap();
+        let m = forwarder.map(&lasting).unwrap();
         server.join().unwrap();
         assert!(m.udp_mapped);
+    }
+
+    /// An address and port nothing is bound to until the test binds it. The
+    /// address is this process's own and the port, one for each test, is
+    /// below the ephemeral range, so no other test's socket takes it.
+    fn unbound_gateway(port: u16) -> (IpAddr, u16) {
+        let [.., hi, lo] = std::process::id().to_be_bytes();
+        (Ipv4Addr::new(127, 53, hi, lo).into(), port)
+    }
+
+    /// An unreachable that arrives after an exchange's last receive is the
+    /// next send's error, and nothing is sent: the request goes out again
+    /// within the attempt. Here the attempt is the only one, so a send lost
+    /// to the error would be the exchange lost.
+    #[test]
+    fn a_pending_unreachable_does_not_cost_the_attempt_its_request() {
+        let gateway = unbound_gateway(15352);
+        let sock = UdpSocket::bind((LOOPBACK, 0)).unwrap();
+        sock.connect(gateway).unwrap();
+        let msg = encode_request(OP_MAP_TCP, 0, 1, 60);
+        sock.send(&msg).unwrap();
+        let pending = sock.send(&msg).unwrap_err();
+        assert_eq!(pending.kind(), io::ErrorKind::ConnectionRefused);
+        // That cleared it; leave another behind.
+        sock.send(&msg).unwrap();
+
+        let gw = UdpSocket::bind(gateway).unwrap();
+        gw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let server = thread::spawn(move || {
+            let mut buf = [0u8; 12];
+            let (_n, peer) = gw.recv_from(&mut buf).unwrap();
+            gw.send_to(&success_response(buf[1], 40001), peer).unwrap();
+        });
+        let attempt = [Duration::from_secs(2)];
+        let answer = exchange(&sock, &msg, &attempt, None, |b| answers(b, OP_MAP_TCP));
+        assert_eq!(answer.unwrap(), Some(success_response(OP_MAP_TCP, 40001)));
+        server.join().unwrap();
+    }
+
+    /// What no route and no host report, with a refusal, is an unreachable;
+    /// a timeout and a refusal of the kill switch's are not.
+    #[test]
+    fn an_unreachable_is_each_kind_the_network_reports_one_as() {
+        for (errno, unreachable) in [
+            (libc::ECONNREFUSED, true),
+            (libc::EHOSTUNREACH, true),
+            (libc::ENETUNREACH, true),
+            (libc::EAGAIN, false),
+            (libc::EPERM, false),
+        ] {
+            let e = io::Error::from_raw_os_error(errno);
+            assert_eq!(is_unreachable(&e), unreachable, "{e}");
+        }
     }
 
     /// `success_response` with the gateway epoch `epoch`.
