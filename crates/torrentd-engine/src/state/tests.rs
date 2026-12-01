@@ -446,6 +446,9 @@ fn retry_backoff_doubles_to_cap() {
     assert_eq!(RetryState::delay_for_attempt(1), Duration::from_secs(60));
     assert_eq!(RetryState::delay_for_attempt(2), Duration::from_secs(120));
     assert_eq!(RetryState::delay_for_attempt(3), Duration::from_secs(240));
-    assert_eq!(RetryState::delay_for_attempt(7), RetryState::MAX_DELAY);
+    let minutes = |m: u64| Duration::from_secs(m * 60);
+    assert_eq!(RetryState::delay_for_attempt(7), minutes(64));
+    assert_eq!(RetryState::delay_for_attempt(11), minutes(1024));
+    assert_eq!(RetryState::delay_for_attempt(12), RetryState::MAX_DELAY);
     assert_eq!(RetryState::delay_for_attempt(20), RetryState::MAX_DELAY);
 }

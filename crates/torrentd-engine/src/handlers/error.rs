@@ -78,22 +78,21 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
             // before the next update down the resume path, where `resume()`
             // is a no-op on an unpaused torrent that still counts as an
             // attempt and backs off, so peers whose reads keep failing could
-            // push the re-check out towards hourly. Every re-check moves a
+            // push the re-check out towards a day. Every re-check moves a
             // torrent in `DiskError` to `Checking` first - the retry's own,
             // the operator's `POST /v1/torrents/{ih}/recheck` and the pool's
             // re-hash (`torrentd`'s `force_recheck_marking_checking`) - so a
             // `file_error` from a check that fails before any update is still
             // recorded as libtorrent's error-and-pause. A check started
             // without that mark would have its failure read as a peer read.
+            let mut gave_up = false;
             ctx.state.update(&ih, |st| {
                 let still_serving = st.phase == TorrentPhase::DiskError && !st.has_error;
                 st.phase = TorrentPhase::DiskError;
                 if !still_serving {
                     st.has_error = true;
                 }
-                if st.retry.is_none() {
-                    st.retry = Some(RetryState::first(now));
-                }
+                gave_up = st.note_disk_error(now);
             });
             warn!(
                 target: "torrentd_engine::handler::error",
@@ -103,8 +102,17 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
                 error.kind = "file_error",
                 error.code = *error_code,
                 error.cause = %message,
-                "file error; disk-error retry timer armed",
+                "file error",
             );
+            if gave_up {
+                error!(
+                    target: "torrentd_engine::handler::error",
+                    profile_id = %ctx.profile_id,
+                    infohash = %ih,
+                    checks = RetryState::MAX_CHECKS,
+                    "disk-error retry: the disk error outlasted every check the retry starts; resume or recheck the torrent once its storage is repaired",
+                );
+            }
             ctx.metrics.inc_counter(
                 "disk_errors_total",
                 &[

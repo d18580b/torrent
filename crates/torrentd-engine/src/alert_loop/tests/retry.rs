@@ -873,3 +873,225 @@ fn a_retry_disarmed_during_its_resume_pauses_the_torrent_again() {
         "an undone resume is not counted as a retry attempt",
     );
 }
+
+/// One torrent on a mock engine and clock, its `file_error` and
+/// `torrent_checked` alerts handled as the alert loop handles them.
+struct FailingDisk {
+    clock: Arc<MockClock>,
+    engine: Arc<MockEngine>,
+    state: Arc<StateMap>,
+    h: TorrentHandle,
+}
+
+impl FailingDisk {
+    fn new() -> Self {
+        let clock = Arc::new(MockClock::new());
+        let state = Arc::new(StateMap::new());
+        let h = TorrentHandle {
+            id: 9,
+            infohash: InfoHash([9u8; 20]),
+        };
+        let mut st = crate::state::TorrentState::newly_added(h, ProfileId::new("p"), clock.now());
+        st.phase = TorrentPhase::Seeding;
+        state.insert(h.infohash, st);
+        Self {
+            clock,
+            engine: Arc::new(MockEngine::new()),
+            state,
+            h,
+        }
+    }
+
+    fn hdr(&self, kind: AlertKind) -> AlertHeader {
+        AlertHeader {
+            kind,
+            infohash: Some(self.h.infohash),
+            handle: None,
+            timestamp_us: 0,
+        }
+    }
+
+    fn handle(&self, f: impl FnOnce(&mut crate::handlers::HandlerCtx<'_>)) {
+        let engine: Arc<dyn TorrentEngine> = Arc::clone(&self.engine) as Arc<dyn TorrentEngine>;
+        let (resume, torrents, metrics) = (
+            MemoryResumeStore::new(),
+            crate::torrent_store::MemoryTorrentStore::new(),
+            RecordingSink::new(),
+        );
+        f(&mut crate::handlers::HandlerCtx {
+            state: &self.state,
+            resume: &resume,
+            torrents: &torrents,
+            metrics: &metrics,
+            clock: self.clock.as_ref(),
+            engine: &engine,
+            profile_fenced: None,
+            fence_hold: None,
+            profile_id: ProfileId::new("p"),
+            span: tracing::info_span!("test"),
+        });
+    }
+
+    fn file_error(&self) {
+        let alert = Alert::FileError {
+            hdr: self.hdr(AlertKind::FileError),
+            error_code: 5,
+            filename: "data.bin".into(),
+            operation: "file_read".into(),
+            message: "Input/output error".into(),
+        };
+        self.handle(|ctx| crate::handlers::error::handle(&alert, ctx));
+    }
+
+    /// A status update that reports no libtorrent error, as follows a file
+    /// error that paused nothing.
+    fn still_serving(&self) {
+        self.state.update(&self.h.infohash, |s| s.has_error = false);
+    }
+
+    fn check_passes(&self) {
+        let alert = Alert::TorrentChecked {
+            hdr: self.hdr(AlertKind::TorrentChecked),
+        };
+        self.handle(|ctx| crate::handlers::storage::handle(&alert, ctx));
+        self.state.update(&self.h.infohash, |s| {
+            s.phase = TorrentPhase::Seeding;
+            s.has_error = false;
+        });
+    }
+
+    fn checks(&self) -> usize {
+        self.engine
+            .calls()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    crate::mock::RecordedCall::ResumeTorrent(_)
+                        | crate::mock::RecordedCall::ForceRecheck(_)
+                )
+            })
+            .count()
+    }
+
+    /// Run the retry timer `after` from now, and return whether it started a
+    /// check.
+    fn pass(&self, after: Duration) -> bool {
+        self.clock.advance(after);
+        let before = self.checks();
+        let source: Arc<dyn AlertSource> = Arc::new(single_profile_source(
+            Arc::clone(&self.engine) as Arc<dyn TorrentEngine>,
+        ));
+        let metrics: Arc<dyn MetricsSink> = Arc::new(NoopSink);
+        let clock: Arc<dyn Clock> = Arc::clone(&self.clock) as Arc<dyn Clock>;
+        execute_due_retries(
+            &source,
+            &self.state,
+            &metrics,
+            &clock,
+            None,
+            None,
+            self.clock.now(),
+        );
+        self.checks() > before
+    }
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+const MAX_CHECKS: usize = crate::state::RetryState::MAX_CHECKS as usize;
+
+#[test]
+fn a_torrent_whose_every_check_fails_is_checked_a_bounded_number_of_times() {
+    // Each check restarts from the first piece and can read the whole
+    // payload before it meets the bad sector. The timer ran hourly with no
+    // end, so a disk that stayed broken was read in full, for ever.
+    let disk = FailingDisk::new();
+    disk.file_error();
+    for _ in 0..10_000 {
+        if disk.pass(HOUR) {
+            disk.file_error();
+        }
+    }
+    assert_eq!(disk.checks(), MAX_CHECKS);
+    let st = disk.state.get(&disk.h.infohash).unwrap();
+    assert!(st.retry.is_none(), "nothing is left scheduled");
+    assert!(st.disk_errors.gave_up, "the operator was told");
+
+    // Another error, from an operator's own recheck say, arms nothing.
+    disk.file_error();
+    assert!(!disk.pass(HOUR * 24 * 30));
+    assert_eq!(disk.checks(), MAX_CHECKS);
+}
+
+#[test]
+fn a_torrent_serving_past_failed_peer_reads_is_checked_a_bounded_number_of_times() {
+    // The same for the error that pauses nothing, whose retry is a re-check:
+    // a peer asks for the bad block again every hour, for over a year.
+    let disk = FailingDisk::new();
+    for _ in 0..10_000 {
+        disk.file_error();
+        disk.still_serving();
+        if disk.pass(HOUR) {
+            disk.file_error();
+        }
+    }
+    assert_eq!(disk.checks(), MAX_CHECKS);
+}
+
+#[test]
+fn a_disk_that_fails_again_after_every_passing_check_is_not_checked_without_end() {
+    // A check that passes retires the timer, and the next error armed a
+    // fresh one, at the first step: a disk that fails only under load was
+    // re-read every minute.
+    let disk = FailingDisk::new();
+    for _ in 0..10_000 {
+        if disk.state.get(&disk.h.infohash).unwrap().phase == TorrentPhase::Seeding {
+            disk.file_error();
+            disk.still_serving();
+        }
+        if disk.pass(HOUR) {
+            disk.check_passes();
+        }
+    }
+    assert_eq!(disk.checks(), MAX_CHECKS);
+}
+
+#[test]
+fn a_torrent_sound_for_a_day_is_retried_afresh_and_one_merely_quiet_is_not() {
+    let spend = |disk: &FailingDisk| {
+        disk.file_error();
+        for _ in 0..100 {
+            if disk.pass(HOUR * 24) {
+                disk.file_error();
+            }
+        }
+        assert_eq!(disk.checks(), MAX_CHECKS);
+    };
+
+    // The storage was repaired and the operator's recheck passed.
+    let disk = FailingDisk::new();
+    spend(&disk);
+    disk.clock.advance(HOUR);
+    disk.check_passes();
+    assert!(!disk.pass(HOUR * 24));
+    disk.file_error();
+    let retry = disk.state.get(&disk.h.infohash).unwrap().retry;
+    assert_eq!(retry.expect("armed afresh").attempts, 1);
+    assert!(disk.pass(crate::state::RetryState::INITIAL_DELAY));
+
+    // No check has passed since: a month without an error proves nothing.
+    let disk = FailingDisk::new();
+    spend(&disk);
+    disk.pass(HOUR * 24 * 30);
+    disk.file_error();
+    assert!(disk.state.get(&disk.h.infohash).unwrap().retry.is_none());
+
+    // A check passed, and the disk failed again the same day.
+    let disk = FailingDisk::new();
+    spend(&disk);
+    disk.clock.advance(HOUR);
+    disk.check_passes();
+    disk.pass(HOUR * 22);
+    disk.file_error();
+    assert!(disk.state.get(&disk.h.infohash).unwrap().retry.is_none());
+}
