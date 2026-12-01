@@ -59,18 +59,24 @@ fn verdict(out: &std::process::Output, name: &str) -> String {
 }
 
 /// Run the check three times beside the daemon, and assert that it mapped both
-/// halves each time and that the daemon noticed nothing.
-fn check_thrice(dir: &std::path::Path) {
+/// halves each time, that an outside peer connected to `port` stayed connected
+/// and that the daemon noticed nothing.
+fn check_thrice(dir: &std::path::Path, outside: &Peer, port: u16) {
     let series = |name: &str| {
         let series = format!("torrentd_profile_{name}{{profile_id=\"{PROFILE}\"}}");
         metric(&series).unwrap_or_else(|| panic!("no series {series}"))
     };
     let before = series("port_forward_renewals_total");
+    let mut held = held_peer(outside, port);
     for _ in 0..3 {
         let out = check(dir, &["--json"]).output().unwrap();
         assert_eq!(verdict(&out, "port_forward"), "pass");
         assert_eq!(verdict(&out, "port_forward_udp"), "pass");
     }
+    // Looked at before the renewal is waited for: with no check run at all,
+    // the daemon drops a peer that says nothing after some 20 s.
+    assert!(still_connected(&mut held), "across the checks");
+    drop(held);
     poll(
         "a renewal after the checks",
         Duration::from_secs(60),
@@ -111,10 +117,9 @@ fn vpn_netns_e2e_check_renews_the_daemons_proton_mapping() {
         &format!("port_forward = \"natpmp\"\nport_forward_gateway = \"{PEER_TUNNEL}\""),
     );
     add_magnet_outside();
-    let mut held = held_peer(&outside, PORT);
     assert_reachable_on(&outside, &announced, 0, PORT);
 
-    check_thrice(dir.path());
+    check_thrice(dir.path(), &outside, PORT);
     let mut asked = gw.requests.lock().unwrap().clone();
     asked.sort_unstable();
     asked.dedup();
@@ -123,7 +128,6 @@ fn vpn_netns_e2e_check_renews_the_daemons_proton_mapping() {
         2,
         "the daemon's requests and no other: {asked:?}"
     );
-    assert!(still_connected(&mut held), "across the checks");
     let since = announced.lock().unwrap().len();
     prompt(IH);
     assert_reachable_on(&outside, &announced, since, PORT);
@@ -162,13 +166,11 @@ fn vpn_netns_e2e_check_renews_the_daemons_mapping_at_miniupnpd() {
         ),
     );
     add_magnet_outside();
-    let mut held = held_peer(&outside, PORT);
     assert_reachable_on(&outside, &announced, 0, PORT);
     assert_eq!(rules(), 2, "one rule for TCP and one for UDP");
 
-    check_thrice(dir.path());
+    check_thrice(dir.path(), &outside, PORT);
     assert_eq!(rules(), 2, "and no second mapping");
-    assert!(still_connected(&mut held), "across the checks");
     daemon.stop();
     assert_eq!(rules(), 0, "it was the daemon's, which released it");
 }
