@@ -70,6 +70,8 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+#[path = "vpn_netns_e2e/check_beside_daemon.rs"]
+mod check_beside_daemon;
 #[path = "vpn_netns_e2e/gateway_faults.rs"]
 mod gateway_faults;
 #[path = "vpn_netns_e2e/lost_listener.rs"]
