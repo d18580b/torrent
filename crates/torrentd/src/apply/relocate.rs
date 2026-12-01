@@ -222,7 +222,8 @@ impl From<&str> for MoveFailure {
 /// every retry as a destination that already contains them.
 ///
 /// Only a file shown to be such a copy is removed ([`remove_copy`]). One that
-/// is not is kept and named.
+/// is not is kept, and the error counts them all and names the first
+/// [`KEPT_NAMED`]; the log names every one.
 fn after_failed_move(
     present: &[String],
     parts: &[String],
@@ -242,7 +243,7 @@ fn after_failed_move(
             unknown_outcome_remedy(&src.display().to_string(), Some(&dst.display().to_string())),
         ));
     }
-    let mut kept = None;
+    let mut kept = Vec::new();
     for rel in present.iter().chain(parts) {
         if let Err(e) = remove_copy(&src.join(rel), &dst.join(rel), stop) {
             warn!(
@@ -251,19 +252,29 @@ fn after_failed_move(
                 error.cause = %e,
                 "could not remove what a failed move left at the destination",
             );
-            kept.get_or_insert((rel, e));
+            kept.push(format!("{rel} ({e})"));
         }
     }
-    StepFailure::Failed(match kept {
-        None => why,
-        Some((rel, e)) => format!(
-            "{why}. The payload is still at {}, but {rel} was left at {} ({e}); remove it \
-             there before trying again",
-            src.display(),
-            dst.display(),
-        ),
-    })
+    if kept.is_empty() {
+        return StepFailure::Failed(why);
+    }
+    StepFailure::Failed(format!(
+        "{why}. The payload is still at {}, but {} of its files could not be removed from {}: \
+         {}{}; remove them there before trying again",
+        src.display(),
+        kept.len(),
+        dst.display(),
+        kept[..kept.len().min(KEPT_NAMED)].join(", "),
+        match kept.len().saturating_sub(KEPT_NAMED) {
+            0 => String::new(),
+            more => format!(", and {more} more, each named in the log"),
+        },
+    ))
 }
+
+/// How many kept files a failed move's error names: a torrent can have more
+/// files than a stored error should hold.
+const KEPT_NAMED: usize = 20;
 
 /// Remove `copy` where it is a copy of `of`, whole or cut short: another file
 /// than `of`, no longer, whose bytes are those of `of` up to some point and

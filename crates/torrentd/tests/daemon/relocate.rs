@@ -1,7 +1,7 @@
 //! Relocates of a multi-file torrent by a real daemon over real filesystems:
 //! a rename, a copy, a full target, a kill part-way, and a peer downloading
-//! through it. Every case ends by counting the payload's bytes on disk, and
-//! by a peer taking every block of it.
+//! through it. Every case compares the payload's bytes on disk, and where the
+//! torrent seeds afterwards a peer takes every block of it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,8 +12,10 @@ use sha1::Digest;
 use super::*;
 
 /// Preloaded into a daemon. While the file `HOLD_GATE` names exists, the call
-/// that writes to, or removes, the path `HOLD_AT` names does so and then does
-/// not return; `HOLD_GATE` with `.held` appended appears once it is waiting.
+/// that writes to, removes, or renames a file to, the path `HOLD_AT` names
+/// does so and then does not return; `HOLD_GATE` with `.held` appended appears
+/// once it is waiting. A rename that fails, as one to another filesystem does,
+/// returns.
 const HOLD_C: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -58,6 +60,15 @@ ssize_t pwrite64(int fd, const void *buf, size_t n, off64_t at) {
     ssize_t r = real(fd, buf, n, at);
     int err = errno;
     hold_fd(fd);
+    errno = err;
+    return r;
+}
+
+int rename(const char *from, const char *to) {
+    int (*real)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
+    int r = real(from, to);
+    int err = errno;
+    if (r == 0) hold(to);
     errno = err;
     return r;
 }
@@ -803,35 +814,53 @@ fn a_relocate_killed_between_the_removals_keeps_the_copy() {
     child.stop();
 }
 
-/// A peer downloads all through a rename, over one connection, and every
-/// block it gets is the payload's.
+/// A peer stays connected through a rename held with two of the three files
+/// renamed. The block it asks for then, of the file renamed last, arrives
+/// when the move ends, whole and from the same connection, and so does every
+/// other.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
 fn a_peer_downloads_through_a_rename() {
     let lib = Library::new();
     let log = DaemonLog::new(lib.tmp.path());
-    let child = lib.start(&log);
+    let dst = lib.dst(To::SameRoot);
+    let child = lib.start_holding(&log, Some(&dst.join("T/sub/b")));
     lib.adopt();
     let plan_id = lib.plan(To::SameRoot);
     let mut peer = Peer::connect(&lib);
-    let applied = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let apply = s.spawn(|| {
-            let done = lib.apply(plan_id);
-            applied.store(true, std::sync::atomic::Ordering::SeqCst);
-            done
-        });
-        let mut n = 0;
-        while !applied.load(std::sync::atomic::Ordering::SeqCst) {
-            let block = peer.block(n);
-            assert!(block == lib.data[n * BLOCK..][..block.len()], "block {n}");
-            n = (n + 1) % peer.blocks();
-        }
-        let (status, body) = apply.join().unwrap();
-        assert_eq!(status, "applied", "{body}");
-    });
+    assert!(peer.block(0) == lib.data[..BLOCK]);
+    let apply = lib.apply_meanwhile(plan_id);
+    lib.await_held();
+
+    let names = |dir: &Path| tree(dir).into_keys().collect::<Vec<_>>();
+    assert_eq!(
+        (names(&dst), names(&lib.src())),
+        (
+            vec!["T/a".to_owned(), "T/sub/b".to_owned()],
+            vec!["T/c".to_owned()]
+        ),
+        "not held part-way through the rename"
+    );
+    let last = peer.blocks() - 1;
+    peer.request(last);
+    assert!(
+        !peer.heard_within(Duration::from_secs(3)),
+        "libtorrent serves a torrent while its files are renamed: say so where the docs say \
+         it does not"
+    );
+    lib.release();
+
+    assert!(
+        peer.answer(last) == lib.data[last * BLOCK..],
+        "block {last}"
+    );
     assert!(peer.all() == lib.data, "the peer got other bytes");
     drop(peer);
+    let (code, body) = apply.join().unwrap();
+    assert!(
+        code == 200 && body.contains("\"status\":\"applied\""),
+        "{code} {body}"
+    );
     lib.assert_moved(To::SameRoot);
     child.stop();
 }

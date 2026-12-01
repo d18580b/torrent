@@ -1196,7 +1196,7 @@ fn a_failed_move_s_copies_are_removed() {
             apply_a_failed_move(dir.path(), |_, new| std::fs::write(new, &left).unwrap());
         assert_eq!((plan.as_str(), step.as_str()), ("failed", "failed"));
         assert!(
-            why.contains("no space") && !why.contains("was left at"),
+            why.contains("no space") && !why.contains("could not be removed"),
             "{why}"
         );
         assert!(!dir.path().join("pool/new/T/a.bin").exists(), "{left:?}");
@@ -1231,7 +1231,7 @@ fn a_failed_move_keeps_what_is_not_a_copy_of_the_source() {
         let (_, step, why) =
             apply_a_failed_move(dir.path(), |_, new| std::fs::write(new, &found).unwrap());
         assert_eq!(step, "failed");
-        assert!(why.contains("T/a.bin was left at"), "{why}");
+        assert!(why.contains("new: T/a.bin ("), "{why}");
         let kept = std::fs::read(dir.path().join("pool/new/T/a.bin")).unwrap();
         assert_eq!(kept, found);
     }
@@ -1242,11 +1242,73 @@ fn a_failed_move_keeps_what_is_not_a_copy_of_the_source() {
     for link in links {
         let dir = tempfile::tempdir().unwrap();
         let (_, _, why) = apply_a_failed_move(dir.path(), link);
-        assert!(why.contains("T/a.bin was left at"), "{why}");
+        assert!(why.contains("new: T/a.bin ("), "{why}");
         let new = dir.path().join("pool/new/T/a.bin");
         assert!(new.symlink_metadata().is_ok(), "the link was removed");
         assert!(dir.path().join("pool/old/T/a.bin").exists());
     }
+}
+
+/// Every file kept is in the error, the part file too: an operator who
+/// removes what it names is not refused again over another. What was removed
+/// is not in it.
+#[test]
+fn a_failed_move_names_every_file_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let names = ["T/a", "T/b", "T/c"].map(String::from);
+    for rel in names.iter().chain([&part_name()]) {
+        write(&old, rel, 100);
+    }
+    for rel in ["T/a", "T/c", &part_name()] {
+        write(&new, rel, 101);
+    }
+    write(&new, "T/b", 100);
+    let after = after_failed_move(&names, &[part_name()], &old, &new, "no".into(), &|| false);
+    let StepFailure::Failed(why) = after else {
+        panic!("{after:?}")
+    };
+    let at_new = format!("3 of its files could not be removed from {}", new.display());
+    assert!(why.contains(&at_new), "{why}");
+    for rel in ["T/a", "T/c", &part_name()] {
+        let named = format!("{rel} (it is longer than the source's)");
+        assert!(why.contains(&named), "{rel}: {why}");
+        assert!(new.join(rel).exists());
+    }
+    assert!(!why.contains("T/b") && !new.join("T/b").exists(), "{why}");
+    assert!(!why.contains("more, each"), "{why}");
+}
+
+/// A stop keeps every file not yet compared. Past [`KEPT_NAMED`] of them the
+/// error counts the rest, so it is bounded and still accounts for them all.
+#[test]
+fn a_failed_move_cut_short_accounts_for_every_file_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let names: Vec<String> = (0..KEPT_NAMED + 3).map(|n| format!("T/{n:03}")).collect();
+    for rel in &names {
+        write(&old, rel, 10);
+        write(&new, rel, 10);
+    }
+    for (len, more) in [
+        (KEPT_NAMED, None),
+        (KEPT_NAMED + 1, Some(", and 1 more")),
+        (KEPT_NAMED + 3, Some(", and 3 more")),
+    ] {
+        let after = after_failed_move(&names[..len], &[], &old, &new, "no".into(), &|| true);
+        let StepFailure::Failed(why) = after else {
+            panic!("{after:?}")
+        };
+        assert!(why.contains(&format!("{len} of its files")), "{why}");
+        for (n, rel) in names.iter().enumerate() {
+            assert_eq!(why.contains(rel.as_str()), n < KEPT_NAMED, "{rel}: {why}");
+        }
+        match more {
+            Some(more) => assert!(why.contains(more), "{why}"),
+            None => assert!(!why.contains("more, each"), "{why}"),
+        }
+    }
+    assert!(names.iter().all(|rel| new.join(rel).exists()));
 }
 
 /// A copy is told from another file wherever in it the two differ: past the
