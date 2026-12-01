@@ -29,6 +29,8 @@
 //! independently by [`crate::vpn_monitor`] (which pauses the profile); profiles
 //! already marked `VpnDown` are skipped here.
 
+mod lapse;
+
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -306,7 +308,7 @@ async fn run_with(
             continue;
         }
         let labels = [("profile_id", e.id().as_str())];
-        metrics.set_gauge("profile_port_forward_up", 1.0, &labels);
+        lapse::seed_up(e, &*metrics);
         if let Some(p) = e.health().forwarded_port {
             metrics.set_gauge("profile_forwarded_port", p as f64, &labels);
         }
@@ -454,14 +456,11 @@ async fn renew_profile(
     // renewal is a root span linked to it rather than a child of it: a child
     // would make the daemon's whole uptime one trace that never ends.
     let monitor = tracing::info_span!(parent: None, "port_forward_monitor", profile_id = %id);
-    loop {
+    while let Some(e) = profiles.resolve(&id).active() {
         tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
+            _ = lapse::watched(e, &*metrics, tokio::time::sleep(delay)) => {}
             _ = stop.changed() => break,
         }
-        let Some(e) = profiles.resolve(&id).active() else {
-            break;
-        };
         let renewal = tracing::info_span!(
             parent: None,
             "port_forward_monitor.renew",
@@ -479,7 +478,8 @@ async fn renew_profile(
             let (fenced, stop) = (fenced_now(profiles.clone(), id.clone()), stop.clone());
             move || *stop.borrow() || fenced()
         };
-        let next = renew_once(e, &*metrics, &forwarder, &listen, taken, fenced)
+        let renewing = renew_once(e, &*metrics, &forwarder, &listen, taken, fenced);
+        let next = lapse::watched(e, &*metrics, renewing)
             .instrument(renewal.clone())
             .await;
         renewal.record("rebound", next.rebound_at.is_some());
@@ -838,24 +838,18 @@ pub(crate) fn record_outcome(
             port, udp_mapped, ..
         } => {
             metrics.inc_counter("profile_port_forward_renewals_total", &labels);
-            metrics.set_gauge("profile_port_forward_up", 1.0, &labels);
             metrics.set_gauge("profile_forwarded_port", port as f64, &labels);
             record_udp(metrics, &labels, udp_mapped);
-            e.update_health(|h| {
-                h.port_forward_ok = true;
-            });
+            lapse::record_renewed(e, metrics);
             true
         }
         RenewOutcome::Relistened {
             port, udp_mapped, ..
         } => {
             metrics.inc_counter("profile_port_forward_renewals_total", &labels);
-            metrics.set_gauge("profile_port_forward_up", 1.0, &labels);
             metrics.set_gauge("profile_forwarded_port", port as f64, &labels);
             record_udp(metrics, &labels, udp_mapped);
-            e.update_health(|h| {
-                h.port_forward_ok = true;
-            });
+            lapse::record_renewed(e, metrics);
             warn!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %profile_id, forwarded_port = port,
@@ -874,13 +868,10 @@ pub(crate) fn record_outcome(
         } => {
             metrics.inc_counter("profile_port_forward_renewals_total", &labels);
             metrics.inc_counter("profile_forwarded_port_changes_total", &labels);
-            metrics.set_gauge("profile_port_forward_up", 1.0, &labels);
             metrics.set_gauge("profile_forwarded_port", new as f64, &labels);
             record_udp(metrics, &labels, udp_mapped);
-            e.update_health(|h| {
-                h.forwarded_port = Some(new);
-                h.port_forward_ok = true;
-            });
+            e.update_health(|h| h.forwarded_port = Some(new));
+            lapse::record_renewed(e, metrics);
             info!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %profile_id, previous_port = previous, forwarded_port = new,
@@ -1086,7 +1077,7 @@ mod tests {
 
     /// A natpmp profile listening on `port`, with the engine handed back so
     /// a test can read what was asked of it.
-    fn natpmp_entry(id: &str, port: u16) -> (ProfileEntry, Arc<MockEngine>) {
+    pub(super) fn natpmp_entry(id: &str, port: u16) -> (ProfileEntry, Arc<MockEngine>) {
         let mut config = test_vpn_entry(id, ProfileStatus::Active).config;
         if let ProfileNetwork::Vpn {
             listen_port,
@@ -1113,17 +1104,17 @@ mod tests {
     }
 
     /// No other profile holds any port.
-    fn free(_: u16) -> bool {
+    pub(super) fn free(_: u16) -> bool {
         false
     }
 
     /// The profile stays unfenced throughout.
-    fn unfenced() -> bool {
+    pub(super) fn unfenced() -> bool {
         false
     }
 
     /// A listen stream with a publisher attached, as the alert loop leaves it.
-    fn attached() -> Arc<ListenEvents> {
+    pub(super) fn attached() -> Arc<ListenEvents> {
         listening(true)
     }
 
