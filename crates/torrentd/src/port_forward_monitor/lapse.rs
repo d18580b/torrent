@@ -79,7 +79,7 @@ fn record_lapse(e: &ProfileEntry, metrics: &dyn MetricsSink) {
         target: "torrentd::port_forward_monitor",
         profile_id = %e.id(),
         "the NAT-PMP lease ended before a renewal held it; the port is not forwarded until one \
-         does, still seeding",
+         does, and nothing is paused for it",
     );
 }
 
@@ -264,11 +264,44 @@ mod tests {
     /// failed, or whose lease ended meanwhile, does not read up until renewed.
     #[tokio::test]
     async fn the_monitor_starts_a_lapsed_forward_down() {
-        let (entry, _) = leased(Duration::ZERO);
-        let sink = RecordingSink::new();
-        seed_up(&entry, &sink);
-        let (entry, _) = leased(Duration::from_secs(60));
-        seed_up(&entry, &sink);
-        assert_eq!(ups(&sink), [0.0, 1.0]);
+        let (refused, _) = leased(Duration::from_secs(60));
+        refused.update_health(|h| h.port_forward_ok = false);
+        let (lapsed, _) = leased(Duration::ZERO);
+        let (held, _) = leased(Duration::from_secs(60));
+        for (entry, up) in [(refused, 0), (lapsed, 0), (held, 1)] {
+            let sink = Arc::new(PromSink::new());
+            let (_shutdown_tx, shutdown) = broadcast::channel(1);
+            let monitor = run_with(
+                Arc::new(ProfileRegistry::new(vec![entry])),
+                Arc::new(StateMap::new()),
+                sink.clone(),
+                attached(),
+                shutdown,
+                NatpmpForwarder::new(),
+            );
+            // Polled once, on a runtime of one thread: it has seeded the
+            // gauge, and no renewal it spawned has run.
+            tokio::select! {
+                biased;
+                () = monitor => panic!("it runs until shutdown"),
+                () = std::future::ready(()) => {}
+            }
+            let rendered = String::from_utf8(sink.render()).unwrap();
+            let line = format!("torrentd_profile_port_forward_up{{profile_id=\"acct_a\"}} {up}");
+            assert!(rendered.lines().any(|l| l == line), "want {line}");
+        }
+    }
+
+    /// A fenced profile is not renewed, and its mapping goes as its lease ends
+    /// all the same: it reads down then, having been asked for nothing.
+    #[tokio::test]
+    async fn a_fenced_profiles_lease_reads_down_when_it_ends() {
+        let sink = Arc::new(RecordingSink::new());
+        let (entry, _) = leased(Duration::from_millis(500));
+        entry.update_health(|h| h.status = ProfileStatus::VpnDown);
+        let fwd = MockForwarder::new();
+        let ups = loop_until(entry, Arc::new(fwd.clone()), &sink, 1).await;
+        assert_eq!(ups, [0.0]);
+        assert!(fwd.calls().is_empty(), "a fenced profile was renewed");
     }
 }

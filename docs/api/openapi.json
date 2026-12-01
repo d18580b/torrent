@@ -13431,7 +13431,7 @@
           },
           "port_forward_ok": {
             "type": "boolean",
-            "description": "Whether the last NAT-PMP renewal succeeded. Always `true` for a\n`static` profile, which has nothing to renew, and `false` for a\n`failed` one."
+            "description": "Whether the last NAT-PMP renewal succeeded and the TCP lease it was\ngranted still stands: `false` from shortly before that lease ends\nunrenewed, even if no renewal failed or the one that succeeded took\nlonger than the lease. Always `true` for a `static` profile, which has\nnothing to renew, and `false` for a `failed` one."
           }
         },
         "type": "object",

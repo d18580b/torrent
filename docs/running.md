@@ -2676,8 +2676,12 @@ On a scratch pool, not your real one.
       port.
    4. Across a slow boot — several profiles, a large resume directory —
       `torrentd_profile_port_forward_failures_total` should stay at `0`, and
-      `torrentd_profile_port_forward_up` should not drop to `0`, with two
-      exceptions: the gateway hands out a new port, or a renewal answers the
+      `torrentd_profile_port_forward_up` should not drop to `0`, with three
+      exceptions. The first is a boot that outlasts a lease ("The boot" in
+      [the margin](operations.md#the-nat-pmp-lease-margin)): the monitor
+      starts that profile's gauge at `0`, counts no failure for it, and
+      renews at once, which reads `1` again when it succeeds. In the other
+      two the gateway hands out a new port, or a renewal answers the
       same port and finds the session not listening on it, before the alert
       loop has cleared its boot backlog (the alerts the resume and `.torrent`
       scans queue). The monitor cannot yet confirm a rebind promptly, so it

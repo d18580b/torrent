@@ -517,9 +517,11 @@ fn vpn_netns_e2e_gateway_out_of_resources() {
     rig.stop(daemon);
 }
 
-/// Three in ten of the requests to the gateway and of its answers are lost in
-/// the tunnel, the same three of each ten in every run, and the answers are up
-/// to 400 ms late; halfway through the gateway stops granting UDP. The
+/// Of each forty requests to the gateway thirteen are lost in the tunnel, in
+/// two bursts: seven of the first ten, six of the second and none of the last
+/// twenty. So are the last three of each ten of its answers, both alike in
+/// every run. The answers are up to 400 ms late; halfway through the gateway
+/// stops granting UDP. The
 /// forward never reads up without the mappings it stands for, or down without
 /// a renewal that failed. Nothing is moved, rebound or called a reboot by it,
 /// and the daemon recovers once the link does.
