@@ -654,6 +654,40 @@ tests:
             exp_annotations:
               summary: "Profile acct_a has no working NAT-PMP forward: the lease was not renewed, or its session is not confirmed listening on the forwarded port; incoming connections may not reach it"
 
+  # Only a forward up over TCP alone is a partial mapping, and only once it has
+  # stayed one: a mapped pair, a forward that is down and a UDP request one
+  # renewal lost are quiet.
+  - interval: 1m
+    input_series:
+      - series: 'torrentd_profile_port_forward_up{profile_id="partial"}'
+        values: '1x10'
+      - series: 'torrentd_profile_port_forward_udp_mapped{profile_id="partial"}'
+        values: '0x10'
+      - series: 'torrentd_profile_port_forward_up{profile_id="mapped"}'
+        values: '1x10'
+      - series: 'torrentd_profile_port_forward_udp_mapped{profile_id="mapped"}'
+        values: '1x10'
+      - series: 'torrentd_profile_port_forward_up{profile_id="down"}'
+        values: '0x10'
+      - series: 'torrentd_profile_port_forward_udp_mapped{profile_id="down"}'
+        values: '0x10'
+      - series: 'torrentd_profile_port_forward_up{profile_id="blip"}'
+        values: '1x10'
+      - series: 'torrentd_profile_port_forward_udp_mapped{profile_id="blip"}'
+        values: '1 1 0 0 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: TorrentdPortForwardUdpUnmapped
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: TorrentdPortForwardUdpUnmapped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              profile_id: partial
+            exp_annotations:
+              summary: "Profile partial's NAT-PMP gateway forwards TCP and not UDP; uTP peers cannot reach it"
+
   # Each stage fires its own alert and leaves the other quiet.
   - interval: 1m
     input_series:

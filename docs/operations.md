@@ -877,7 +877,9 @@ stops new inbound peers, and a later renewal may be given another port.
 `torrentd_profile_port_forward_up` reads 0 from a failed renewal, and at the
 latest from 250 ms before the TCP lease ends, even while a renewal is waiting
 for its answer. A profile whose tunnel is fenced is not renewed, and so reads
-0 once its lease ends.
+0 once its lease ends. `torrentd_profile_port_forward_udp_mapped` reads 0
+whenever it does, so a UDP mapping missing on its own is the two reading 0 and
+1, which `TorrentdPortForwardUdpUnmapped` fires on after 5 minutes.
 
 A gateway that restarts has lost every mapping. The daemon tells by the
 gateway's epoch, as RFC 6886 §3.6 says: one more than two seconds behind what

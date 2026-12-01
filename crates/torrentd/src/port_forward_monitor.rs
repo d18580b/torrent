@@ -885,10 +885,7 @@ pub(crate) fn record_outcome(
                 FAILURES,
                 &[("profile_id", profile_id.as_str()), ("stage", "port_taken")],
             );
-            metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
-            e.update_health(|h| {
-                h.port_forward_ok = false;
-            });
+            lapse::record_down(e, metrics);
             if previous == new {
                 warn!(
                     target: "torrentd::port_forward_monitor",
@@ -918,8 +915,7 @@ pub(crate) fn record_outcome(
             reason: RebindFailure::Unobserved,
             ..
         } => {
-            metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
-            e.update_health(|h| h.port_forward_ok = false);
+            lapse::record_down(e, metrics);
             info!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %profile_id, previous_port = previous, new_port = new,
@@ -940,8 +936,7 @@ pub(crate) fn record_outcome(
             reason: RebindFailure::Fenced,
             ..
         } => {
-            metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
-            e.update_health(|h| h.port_forward_ok = false);
+            lapse::record_down(e, metrics);
             info!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %profile_id, previous_port = previous, new_port = new,
@@ -962,8 +957,7 @@ pub(crate) fn record_outcome(
                 &[("profile_id", profile_id.as_str()), ("stage", "rebind")],
             );
             metrics.inc_counter("profile_port_forward_rebind_failures_total", &labels);
-            metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
-            e.update_health(|h| h.port_forward_ok = false);
+            lapse::record_down(e, metrics);
             if let RebindFailure::Unchecked(_) = reason {
                 warn!(
                     target: "torrentd::port_forward_monitor",
@@ -996,8 +990,7 @@ pub(crate) fn record_outcome(
                 FAILURES,
                 &[("profile_id", profile_id.as_str()), ("stage", "renew")],
             );
-            metrics.set_gauge("profile_port_forward_up", 0.0, &labels);
-            e.update_health(|h| h.port_forward_ok = false);
+            lapse::record_down(e, metrics);
             warn!(
                 target: "torrentd::port_forward_monitor",
                 profile_id = %profile_id, error.cause = %err,
@@ -1009,7 +1002,7 @@ pub(crate) fn record_outcome(
 }
 
 /// `1` while the UDP (uTP) mapping sits on the forwarded port, `0` while the
-/// session is reachable over TCP only.
+/// session is reachable over TCP only or, the forward reading down, not at all.
 fn record_udp(metrics: &dyn MetricsSink, labels: &[(&str, &str)], udp_mapped: bool) {
     metrics.set_gauge(
         "profile_port_forward_udp_mapped",

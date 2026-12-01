@@ -426,8 +426,9 @@ pub const CATALOGUE: &[Series] = catalogue! {
         "Times the gateway handed out a different port.";
     "profile_vpn_gateway_reboots_total" Counter NatpmpProfile Owner("live natpmp profiles") =>
         "Gateway epoch resets observed by NAT-PMP.";
-    "profile_port_forward_udp_mapped" Gauge NatpmpProfile OnFirstEvent =>
-        "1 while the UDP (uTP) mapping sits on the forwarded port; 0 while the gateway mapped TCP only.";
+    "profile_port_forward_udp_mapped" Gauge NatpmpProfile Owner("live natpmp profiles") =>
+        "1 while the UDP (uTP) mapping sits on the forwarded port; 0 while the gateway mapped TCP \
+         only, or while profile_port_forward_up is 0.";
     "profile_port_change_reannounce_seconds" Histogram NatpmpProfile OnFirstEvent =>
         "Seconds from the gateway naming a new port to the last reannounce being handed to the session.";
     // daemon liveness
