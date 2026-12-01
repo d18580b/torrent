@@ -85,8 +85,8 @@ pub(super) fn execute_due_retries(
         // the timer comes due shows no error although it has not recovered
         // yet. Retiring then would let the check's own `file_error` re-arm
         // the timer from `RetryState::first`, and a torrent whose check
-        // outlasts the delay would re-check every minute instead of backing
-        // off to hourly. Hold the timer, attempt count unchanged, for another
+        // outlasts the delay would be looked at every minute instead of on
+        // the backoff. Hold the timer, attempt count unchanged, for another
         // delay at the current backoff, and decide once the check has ended.
         if !st.has_error && st.phase == TorrentPhase::Checking {
             debug!(
@@ -211,7 +211,7 @@ pub(super) fn execute_due_retries(
             // it gone and pauses again whichever came first. The resume was
             // undone and the retry stays disarmed, so it is neither an attempt
             // nor rescheduled.
-            Ok(()) if !back_off_if_armed(state, clock, &handle.infohash) => {
+            Ok(()) if !note_check_if_armed(state, clock, &handle.infohash) => {
                 match engine.pause_torrent(handle) {
                     Ok(()) => warn!(
                         target: "torrentd_engine::alert_loop",
@@ -306,11 +306,11 @@ fn recheck_unpaused_disk_error(
         ),
     }
     state.update(&handle.infohash, |s| {
+        // A retry disarmed while the re-check was starting stays disarmed.
         if outcome.is_ok() {
             s.phase = TorrentPhase::Checking;
-        }
-        // A retry disarmed while the re-check was starting stays disarmed.
-        if let Some(r) = s.retry.as_ref() {
+            s.note_retry_check(clock.now());
+        } else if let Some(r) = s.retry.as_ref() {
             s.retry = Some(crate::state::RetryState::next(clock.now(), r.attempts));
         }
     });
@@ -320,6 +320,18 @@ fn recheck_unpaused_disk_error(
 fn retry_armed(state: &StateMap, ih: &libtorrent_safe::InfoHash) -> bool {
     let mut armed = false;
     state.update(ih, |s| armed = s.retry.is_some());
+    armed
+}
+
+/// Record that the retry's resume started a check, which backs it off one
+/// attempt or ends it, in one update; return whether it was still armed.
+fn note_check_if_armed(
+    state: &StateMap,
+    clock: &Arc<dyn Clock>,
+    ih: &libtorrent_safe::InfoHash,
+) -> bool {
+    let mut armed = false;
+    state.update(ih, |s| armed = s.note_retry_check(clock.now()));
     armed
 }
 

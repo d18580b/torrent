@@ -525,7 +525,14 @@ and `.torrent` adds in turn:
   digits: a boot skips any other name with a warning and loads nothing from
   it ([operations.md](operations.md#what-is-in-the-state-directory)).
 - The disk-error retry takes a slot before it resumes or re-checks a torrent,
-  and where none is free looks again a minute later.
+  and where none is free looks again a minute later. It starts at most 12
+  checks of a torrent that goes on failing, the first a minute after the error
+  and each wait twice the last, up to a day. A check can read the whole payload
+  before it fails, so a broken disk is read at most 12 times over. Then it logs
+  an error (`disk-error retry: the disk error outlasted every check …`) and
+  leaves the torrent to you: resume it, or recheck it if it is not paused, once
+  its storage is repaired. It starts afresh after a restart, or for an error
+  that comes a day or more after a check that completed.
 
 The daemon runs the queue without `[pool]` too, at the default of `4`.
 Raise the limit only before the first adopt (§2: changing it needs a
