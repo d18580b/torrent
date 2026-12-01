@@ -213,6 +213,42 @@ fn a_config_that_fails_to_load_exits_ex_config() {
     );
 }
 
+/// `vpn check --json` writes one JSON document to stdout and nothing else, so
+/// a script can parse it at the default log level: its log lines go to
+/// stderr. `RUST_LOG` is removed so that the config's level is what applies,
+/// and the `capabilities` line is looked for so that a run which logged
+/// nothing proves nothing.
+#[test]
+#[ignore = "spawns the real daemon; run with --ignored"]
+fn vpn_check_json_writes_one_document_to_stdout_and_logs_to_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), free_port(), &free_http());
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let info = text.replace("log_level = \"warn\"", "log_level = \"info\"");
+    assert_ne!(info, text, "write_config sets log_level");
+    std::fs::write(&cfg, info).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_torrentd"))
+        .arg("--config")
+        .arg(&cfg)
+        .args(["vpn", "check", "--json"])
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("spawn torrentd vpn check");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {stdout}"));
+    for key in ["host", "profiles"] {
+        assert!(report[key].is_array(), "no `{key}`: {stdout}");
+    }
+    assert!(
+        stderr.contains("\"message\":\"capabilities\""),
+        "the log line is on stderr: {stderr}"
+    );
+}
+
 /// The JSON lines on `stdout`, each parsed, with the keys every one carries
 /// checked: the shape the daemon's subscriber writes, so a log pipeline reads
 /// a refusal raised before the subscriber existed like any later line.

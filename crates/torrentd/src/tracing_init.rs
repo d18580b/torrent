@@ -1,6 +1,7 @@
 //! Structured-logging bring-up.
 //!
-//! JSON lines on stdout, one object per event, keys in this order:
+//! JSON lines, the daemon's on stdout and an operator subcommand's on stderr
+//! (its stdout is its result), one object per event, keys in this order:
 //! `timestamp` (RFC3339), `level`, the event's own fields (including
 //! `message`) flat at the top (`flatten_event`), `target`, then `span`.
 //! An error-typed field (`error = &e as &dyn Error`) is written as its own
@@ -618,24 +619,24 @@ fn rust_log_from_env() -> Option<String> {
         .filter(|s| !s.trim().is_empty() && EnvFilter::builder().parse(s).is_ok())
 }
 
-/// Install the global subscriber, its spans traced by `telemetry`'s tracer.
-/// An install that fails (a global subscriber or `log` logger already set)
-/// is an error rather than ignored: ignoring it lost every later log line
-/// without a word. So is a `log_filter` that does not parse.
-pub fn init(
+/// Install the global subscriber, writing to `writer`, its spans traced by
+/// `telemetry`'s tracer. An install that fails (a global subscriber or `log`
+/// logger already set) is an error rather than ignored: ignoring it lost
+/// every later log line without a word. So is a `log_filter` that does not
+/// parse.
+pub fn init<W>(
     level: LogLevel,
     log_filter: Option<&str>,
     telemetry: &Telemetry,
-) -> anyhow::Result<LogReloadHandle> {
+    writer: W,
+) -> anyhow::Result<LogReloadHandle>
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
     let rust_log = rust_log_from_env();
     let filter = build_filter(level, log_filter, rust_log.as_deref())?;
-    let (handle, subscriber) = subscriber(
-        filter,
-        rust_log,
-        std::io::stdout,
-        &LOG_EVENTS,
-        telemetry.tracer(),
-    );
+    let (handle, subscriber) =
+        subscriber(filter, rust_log, writer, &LOG_EVENTS, telemetry.tracer());
     subscriber
         .try_init()
         .map_err(|e| anyhow::anyhow!("install the tracing subscriber: {e}"))?;
