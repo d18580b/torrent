@@ -323,13 +323,17 @@ dht               = true
 # the key to inherit it.
 # upload_rate_limit        = 0
 
-# Dynamic port forwarding (ProtonVPN / PIA-style ephemeral ports). Providers
-# like these don't give you a static forwarded port: it is negotiated at
-# runtime over NAT-PMP against the tunnel gateway, and its ~60s lease is
-# renewed continuously. Set `port_forward = "natpmp"`; `listen_port` is then
-# omitted, and the negotiated port is surfaced via `GET /v1/profiles/<id>`
-# (`forwarded_port`) plus the `torrentd_profile_forwarded_port` and
-# `torrentd_profile_port_forward_up` metrics.
+# Dynamic port forwarding (ProtonVPN's ephemeral ports). Proton does not give
+# you a static forwarded port: it is negotiated at runtime over NAT-PMP against
+# the tunnel gateway, and its ~60s lease is renewed continuously. Set
+# `port_forward = "natpmp"`; `listen_port` is then omitted, and the negotiated
+# port is surfaced via `GET /v1/profiles/<id>` (`forwarded_port`) plus the
+# `torrentd_profile_forwarded_port` and `torrentd_profile_port_forward_up`
+# metrics.
+#
+# PIA forwards a port too: its clients ask an HTTPS API on the gateway, which
+# torrentd does not speak (https://github.com/pia-foss/manual-connections,
+# port_forwarding.sh). That PIA offers no NAT-PMP is inferred from that.
 #
 # The request is Proton's, external port 1 and internal port 0, on renewal
 # too. A standard RFC 6886 gateway forwards to the internal port it is asked
@@ -365,7 +369,13 @@ dht               = true
 #     provider. Run OpenVPN profiles in a daemon without the switch.
 #   * With `port_forward = "natpmp"`, `port_forward_gateway` must be set to
 #     this tunnel's own gateway (`ip route show dev <vpn_interface>` once it
-#     is up); 10.2.0.1 is only Proton's WireGuard default.
+#     is up); 10.2.0.1 is only Proton's WireGuard default. Proton's
+#     client code can add flags to the username of a username/password login,
+#     `+pmp` among them when port forwarding is on
+#     (https://github.com/ProtonVPN/python-proton-vpn-api-core,
+#     proton/vpn/connection/vpnconnection.py). That code does not name OpenVPN:
+#     whether the login in the credentials file the `.ovpn`'s `auth-user-pass`
+#     names needs `+pmp` is unconfirmed.
 #
 # The shipped container image has no `openvpn`; run this profile on a host.
 #

@@ -428,8 +428,8 @@ allowed_tracker_domains = ["tracker.example.com"]  # required on vpn
 A `vpn` profile pins every socket to its tunnel address and disables DHT, PEX
 and LSD unconditionally — there is no key that turns them back on. Its
 listening port is either static or negotiated over NAT-PMP against the tunnel
-gateway (ProtonVPN/PIA-style ephemeral ports, renewed continuously, with the
-live socket rebinding when it changes).
+gateway (ProtonVPN's ephemeral ports, renewed continuously, with the live
+socket rebinding when it changes).
 
 Verify a tunnel before trusting it, with no torrents, no session and no
 tracker involved
