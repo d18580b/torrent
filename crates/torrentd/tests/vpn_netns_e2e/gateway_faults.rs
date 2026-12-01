@@ -29,6 +29,8 @@ struct Conduct {
     refuse: [u8; 2],
     /// Added to the seconds the gateway has run, to make its epoch.
     epoch: u32,
+    /// Answers no UDP request, and maps none.
+    udp_silent: bool,
     /// How late an answer to a UDP request is, after the first.
     udp_late: Duration,
     /// How many milliseconds late each answer is, in turn.
@@ -65,6 +67,7 @@ impl Provider {
                 silent: false,
                 refuse: [0, 0],
                 epoch: 1000,
+                udp_silent: false,
                 udp_late: Duration::ZERO,
                 jitter: &[0],
             })),
@@ -102,7 +105,8 @@ impl Provider {
                 if let Ok((12, from)) = got {
                     let c = conduct.lock().unwrap().clone();
                     asked.lock().unwrap().push(buf[1]);
-                    if !c.silent && buf[0] == 0 && matches!(buf[1], 1 | 2) {
+                    let deaf = c.silent || (c.udp_silent && buf[1] == 1);
+                    if !deaf && buf[0] == 0 && matches!(buf[1], 1 | 2) {
                         let slot = usize::from(buf[1] - 1);
                         let delete = buf[8..12] == [0; 4];
                         let proton = buf[4..8] == [0, 0, 0, 1];
@@ -163,6 +167,27 @@ impl Provider {
         poll("the mappings to lapse", Duration::from_secs(20), || {
             (*self.held.lock().unwrap() == [None, None]).then_some(())
         });
+    }
+
+    /// The forward's gauges, TCP's then UDP's, having asserted that neither
+    /// reads up without the mapping it stands for.
+    ///
+    /// What is held changes while they are read, so a mapping counts as held
+    /// if it was before them, or is after, and had not lapsed before them.
+    fn read_truly(&self) -> (f64, f64) {
+        let (from, before) = (Instant::now(), *self.held.lock().unwrap());
+        let (tcp, udp) = (up(PROFILE), udp_mapped());
+        let after = *self.held.lock().unwrap();
+        let held = [0, 1].map(|slot: usize| {
+            let live = |m: Held| m[slot].is_some_and(|(_, until)| until > from);
+            live(before) || live(after)
+        });
+        if tcp == 1.0 {
+            assert!(held[1], "reads up with the TCP mapping lapsed");
+            // Read down, this gauge is the last renewal's (#820).
+            assert!(udp == 0.0 || held[0], "and UDP mapped with it lapsed");
+        }
+        (tcp, udp)
     }
 
     /// How many requests it was sent.
@@ -492,8 +517,11 @@ fn vpn_netns_e2e_gateway_out_of_resources() {
     rig.stop(daemon);
 }
 
-/// Three in ten of the tunnel's datagrams are lost each way, and the gateway's
-/// answers are up to 400 ms late; halfway through it stops granting UDP. The
+/// Of each forty requests to the gateway thirteen are lost in the tunnel, in
+/// two bursts: seven of the first ten, six of the second and none of the last
+/// twenty. So are the last three of each ten of its answers, both alike in
+/// every run. The answers are up to 400 ms late; halfway through the gateway
+/// stops granting UDP. The
 /// forward never reads up without the mappings it stands for, or down without
 /// a renewal that failed. Nothing is moved, rebound or called a reboot by it,
 /// and the daemon recovers once the link does.
@@ -506,13 +534,16 @@ fn vpn_netns_e2e_gateway_behind_loss_and_jitter() {
     let rig = Rig::new();
     let gw = Provider::start(&rig.peer, 4);
     let daemon = rig.daemon();
-    let lossy = "numgen random mod 10 < 3 counter name lost drop";
+    // Of each forty requests, a burst that outlasts the lease, one let
+    // through, and a burst that outlasts the lease that one was granted.
+    let asked_lost = "numgen inc mod 40 { 3-9, 11-16 } counter name lost drop";
+    let answers_lost = "numgen inc mod 10 { 7, 8, 9 } counter name lost drop";
     rig.peer.sh(&format!(
         "nft 'add table inet loss; add counter inet loss lost; \
               add chain inet loss in {{ type filter hook input priority 0; }}; \
               add chain inet loss out {{ type filter hook output priority 0; }}; \
-              add rule inet loss in iifname veth-peer udp dport {WG_PEER_PORT} {lossy}; \
-              add rule inet loss out oifname veth-peer udp sport {WG_PEER_PORT} {lossy}'"
+              add rule inet loss in iifname wg-peer udp dport 5351 {asked_lost}; \
+              add rule inet loss out oifname wg-peer udp sport 5351 {answers_lost}'"
     ));
     gw.set(|c| c.jitter = &[0, 400, 30, 150, 300, 0, 90]);
     let asked = gw.asked();
@@ -524,20 +555,9 @@ fn vpn_netns_e2e_gateway_behind_loss_and_jitter() {
         if began.elapsed() > Duration::from_secs(15) {
             gw.set(|c| c.refuse = [4, 0]);
         }
-        // What the gateway holds changes while the gauges are read, so a
-        // mapping counts as held if it was before them, or is after.
-        let (from, before) = (Instant::now(), *gw.held.lock().unwrap());
-        let (tcp, udp) = (up(PROFILE), udp_mapped());
-        let after = *gw.held.lock().unwrap();
-        let held = [0, 1].map(|slot: usize| {
-            let live = |m: Held| m[slot].is_some_and(|(_, until)| until > from);
-            live(before) || live(after)
-        });
+        let (tcp, _) = gw.read_truly();
         if tcp == 1.0 {
             read_up += 1;
-            assert!(held[1], "reads up with the TCP mapping lapsed");
-            // Read down, this gauge is the last renewal's (#820).
-            assert!(udp == 0.0 || held[0], "and UDP mapped with it lapsed");
         } else {
             // The gateway may hold a mapping whose answer was lost.
             read_down += 1;
@@ -562,6 +582,37 @@ fn vpn_netns_e2e_gateway_behind_loss_and_jitter() {
     assert_eq!(reboots(), 0.0, "a late answer is no reboot");
     assert_eq!(failures(PROFILE, "rebind"), 0.0);
     rig.no_leak("across the loss and jitter");
+    rig.stop(daemon);
+}
+
+/// The mappings lapse, and the gateway then answers for TCP alone, in 150 ms.
+/// With nothing left to hurry for, the renewal's wait for UDP could outlast
+/// the TCP mapping it had just been granted, and the forward read up as that
+/// lapsed. It reads up only while the mapping stands, and does read up.
+#[test]
+#[ignore = "needs ip, wg, nft, unshare and nsenter, and user namespaces; run by mise run test-netns"]
+fn vpn_netns_e2e_gateway_silent_on_udp_after_a_lapse() {
+    if !inside("vpn_netns_e2e_gateway_silent_on_udp_after_a_lapse") {
+        return;
+    }
+    let rig = Rig::new();
+    let gw = Provider::start(&rig.peer, 4);
+    let daemon = rig.daemon();
+    gw.set(|c| c.silent = true);
+    gw.lapsed();
+    assert_eq!(up(PROFILE), 0.0, "reads down once the mappings lapsed");
+    gw.set(|c| (c.silent, c.udp_silent, c.jitter) = (false, true, &[150]));
+    let (mut read_up, began) = (0, Instant::now());
+    while began.elapsed() < Duration::from_secs(25) {
+        read_up += usize::from(gw.read_truly().0 == 1.0);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(read_up > 0, "TCP is mapped meanwhile");
+    assert_unfenced();
+    let since = rig.announces();
+    gw.set(|c| (c.udp_silent, c.jitter) = (false, &[0]));
+    rig.recovers_on(since, PORT_A, Duration::from_secs(20));
+    rig.no_leak("with UDP unanswered");
     rig.stop(daemon);
 }
 

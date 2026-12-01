@@ -866,8 +866,18 @@ them fit. What narrows the margin further:
 
 A lease of 1 s is not held between renewals: they are never less than a
 second apart. Once a lease has lapsed, the attempts are up to 7.5 s long and
-5 s apart until one is answered. A lost mapping never pauses anything: it
+5 s apart until one is answered. A renewal waits for UDP no longer than half
+the TCP lease it was granted, or 250 ms where less is left; one whose TCP answer
+took longer than that lease waits for UDP as if it had none. The boot's
+negotiation and `vpn check` end their own, longer wait (15.75 s) the same way: on
+a 4 s lease they wait about 2 s for UDP, and a gateway slower than that is taken
+to have mapped TCP alone. A lost mapping never pauses anything: it
 stops new inbound peers, and a later renewal may be given another port.
+
+`torrentd_profile_port_forward_up` reads 0 from a failed renewal, and at the
+latest from 250 ms before the TCP lease ends, even while a renewal is waiting
+for its answer. A profile whose tunnel is fenced is not renewed, and so reads
+0 once its lease ends.
 
 A gateway that restarts has lost every mapping. The daemon tells by the
 gateway's epoch, as RFC 6886 §3.6 says: one more than two seconds behind what
