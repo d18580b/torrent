@@ -318,6 +318,10 @@ fn a_drift_check_counts_only_what_it_could_not_list() {
         "{screen}"
     );
     assert!(!screen.contains("+0"), "{screen}");
+    assert!(
+        !screen.contains("unstatable"),
+        "every file was read: {screen}"
+    );
 }
 
 /// The toast a drift report raises.
