@@ -315,6 +315,251 @@ fn a_preview_with_nothing_to_adopt_cannot_be_applied() {
     );
 }
 
+/// The adopt dialog over the selected torrent, with `profiles` to choose
+/// from.
+fn picking(profiles: Vec<types::Profile>) -> State {
+    let mut state = with_library(1, None);
+    press(&mut state, KeyCode::Char('a'), true);
+    let serial = state.adopt.as_ref().unwrap().serial;
+    let msg = adopt::Msg::Profiles {
+        serial,
+        result: Ok(profiles),
+    };
+    send(&mut state, Msg::Adopt(msg), true);
+    state
+}
+
+/// The daemon's answer to the open dialog's request.
+fn answer(
+    state: &mut State,
+    dry_run: bool,
+    result: Result<types::AdoptionResult, Failure>,
+) -> usize {
+    let serial = state.adopt.as_ref().unwrap().serial;
+    let msg = adopt::Msg::Answered {
+        serial,
+        dry_run,
+        result,
+    };
+    send(state, Msg::Adopt(msg), true)
+}
+
+/// The dialog previewing `result` for `acct_a`.
+fn previewing(result: types::AdoptionResult) -> State {
+    let mut state = picking(profiles());
+    press(&mut state, KeyCode::Char('j'), true);
+    assert_eq!(press(&mut state, KeyCode::Enter, true), 1, "the dry run");
+    answer(&mut state, true, Ok(result));
+    state
+}
+
+fn stage(state: &State) -> &adopt::Stage {
+    &state.adopt.as_ref().expect("the dialog is open").stage
+}
+
+/// A dry run changes nothing, so however it failed there is nothing to
+/// warn about: the dialog stays, to be asked again.
+#[test]
+fn a_failed_dry_run_keeps_the_dialog_whatever_the_failure() {
+    let failures = [
+        Failure::local("Cannot reach the daemon", None),
+        problem(408, "about:blank", None),
+        problem(500, "internal", None),
+        problem(504, "gateway-timeout", None),
+    ];
+    for failure in failures {
+        let shown = failure.message();
+        let mut state = picking(profiles());
+        press(&mut state, KeyCode::Char('j'), true);
+        press(&mut state, KeyCode::Enter, true);
+        assert_eq!(answer(&mut state, true, Err(failure)), 1, "a toast");
+        assert!(matches!(stage(&state), adopt::Stage::Pick), "{shown}");
+        let dialog = state.adopt.as_ref().unwrap();
+        assert_eq!(dialog.error.as_deref(), Some(shown.as_str()));
+        assert_eq!(dialog.profile, Some(0), "{shown}: the choice is kept");
+    }
+}
+
+/// A refusal before anything changed goes back to the preview it refused,
+/// to be sent again.
+#[test]
+fn a_refused_adoption_returns_to_its_preview() {
+    let mut state = previewing(adoption(true));
+    press(&mut state, KeyCode::Enter, true);
+    let refusal = problem(409, "profile-unavailable", Some("acct_a is vpn_down"));
+    assert_eq!(answer(&mut state, false, Err(refusal)), 1, "a toast");
+    let adopt::Stage::Preview(preview) = stage(&state) else {
+        panic!("the preview: {:?}", stage(&state));
+    };
+    assert_eq!(preview.fast_path, [hash(1), hash(3)]);
+    let screen = shot(&state, 160, 48, true);
+    assert!(screen.contains("✖ Refused: acct_a is vpn_down"), "{screen}");
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, true),
+        1,
+        "it can be sent again"
+    );
+}
+
+#[test]
+fn choosing_a_profile_stays_within_the_ones_offered() {
+    let mut state = picking(Vec::new());
+    for code in [KeyCode::Char('j'), KeyCode::Char('k')] {
+        press(&mut state, code, true);
+        assert_eq!(
+            state.adopt.as_ref().unwrap().profile,
+            None,
+            "nothing to choose"
+        );
+    }
+
+    // Two take torrents: acct_a and acct_c.
+    let mut state = picking(profiles());
+    for expected in [0, 1, 1, 1] {
+        press(&mut state, KeyCode::Char('j'), true);
+        assert_eq!(state.adopt.as_ref().unwrap().profile, Some(expected));
+    }
+    for expected in [0, 0] {
+        press(&mut state, KeyCode::Char('k'), true);
+        assert_eq!(state.adopt.as_ref().unwrap().profile, Some(expected));
+    }
+}
+
+/// One torrent to hand over is enough, however it would be handed over.
+#[test]
+fn a_preview_with_anything_to_adopt_can_be_applied() {
+    for (fast_path, queued) in [(1, 0), (0, 1), (1, 1), (1, 2)] {
+        let mut result = adoption(true);
+        result.fast_path = (0..fast_path).map(|i| hash(i + 1)).collect();
+        result.queued_for_verification = (0..queued).map(|i| hash(i + 5)).collect();
+        let mut state = previewing(result);
+        let screen = shot(&state, 160, 48, true);
+        assert!(screen.contains("Enter adopt"), "{screen}");
+        assert!(!screen.contains("nothing to adopt"), "{screen}");
+        assert_eq!(
+            press(&mut state, KeyCode::Enter, true),
+            1,
+            "{fast_path} at once and {queued} hashed first"
+        );
+        assert!(matches!(stage(&state), adopt::Stage::Applying(_)));
+    }
+}
+
+#[test]
+fn a_preview_with_nothing_to_adopt_offers_no_adoption() {
+    let mut nothing = adoption(true);
+    nothing.fast_path.clear();
+    nothing.queued_for_verification.clear();
+    let screen = shot(&previewing(nothing), 160, 48, true);
+    assert!(!screen.contains("Enter adopt"), "{screen}");
+    assert!(screen.contains("Esc close"), "{screen}");
+    assert!(screen.contains("nothing to adopt"), "{screen}");
+}
+
+#[test]
+fn the_dialog_shows_the_profiles_that_can_take_torrents_and_the_one_chosen() {
+    let mut state = picking(profiles());
+    let screen = shot(&state, 100, 30, true);
+    assert!(!screen.contains("› acct"), "none is chosen yet: {screen}");
+    assert!(screen.contains("  acct_a") && screen.contains("  acct_c"));
+    assert!(!screen.contains("no active profile"), "{screen}");
+    assert!(
+        screen.contains("j/k choose a profile  Esc cancel"),
+        "nothing to preview without a profile: {screen}"
+    );
+
+    press(&mut state, KeyCode::Char('j'), true);
+    let screen = shot(&state, 100, 30, true);
+    assert!(screen.contains("› acct_a"), "{screen}");
+    assert!(screen.contains("  acct_c"), "{screen}");
+    assert!(
+        screen.contains("j/k profile  Enter preview  Esc cancel"),
+        "{screen}"
+    );
+
+    let screen = shot(&picking(Vec::new()), 100, 30, true);
+    assert!(
+        screen.contains("no active profile can take torrents"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_finished_adoption_says_so_rather_than_showing_a_dry_run() {
+    let mut state = previewing(adoption(true));
+    press(&mut state, KeyCode::Enter, true);
+    answer(&mut state, false, Ok(adoption(false)));
+    let screen = shot(&state, 160, 48, true);
+    assert!(screen.contains("Done:"), "{screen}");
+    assert!(!screen.contains("Preview"), "{screen}");
+    assert!(screen.contains("Enter close"), "{screen}");
+}
+
+#[test]
+fn one_torrent_is_named_and_several_are_counted() {
+    let state = picking(profiles());
+    let screen = shot(&state, 100, 30, true);
+    assert!(screen.contains("what  torrent 010101010101"), "{screen}");
+
+    let mut state = with_library(2, None);
+    press(&mut state, KeyCode::Char(' '), true);
+    press(&mut state, KeyCode::Char(' '), true);
+    press(&mut state, KeyCode::Char('a'), true);
+    let screen = shot(&state, 100, 30, true);
+    assert!(screen.contains("what  2 marked torrents"), "{screen}");
+}
+
+/// The hashes beside a count are the ones that fit the dialog, and an
+/// ellipsis stands for the rest.
+#[test]
+fn an_adoption_lists_the_hashes_that_fit_and_marks_the_rest() {
+    let listed = |width: u16, n: u8| {
+        let mut result = adoption(true);
+        result.fast_path = (1..=n).map(hash).collect();
+        result.queued_for_verification.clear();
+        let screen = shot(&previewing(result), width, 40, true);
+        let row = screen
+            .lines()
+            .find_map(|l| l.split_once("seed at once (fast path)"))
+            .unwrap_or_else(|| panic!("the fast path's row: {screen}"));
+        let row = row.1.trim_end_matches([' ', '│']).trim().to_owned();
+        row
+    };
+    // 86 columns leave the dialog 82 and the hashes 26: two of 13.
+    assert_eq!(listed(86, 1), "010101010101");
+    assert_eq!(listed(86, 2), "010101010101 020202020202");
+    assert_eq!(listed(86, 3), "010101010101 020202020202 …");
+    // One column fewer has room for one.
+    assert_eq!(listed(85, 3), "010101010101 …");
+}
+
+#[test]
+fn six_refusals_are_listed_and_the_rest_counted() {
+    for (refused, listed, more) in [
+        (5, 5, None),
+        (6, 6, None),
+        (7, 6, Some("… and 1 more")),
+        (9, 6, Some("… and 3 more")),
+    ] {
+        let mut result = adoption(true);
+        result.refused = testing::from_json(
+            (0..refused)
+                .map(|i| json!({"infohash": hash(i + 1), "reason": "already claimed"}))
+                .collect(),
+        );
+        let screen = shot(&previewing(result), 160, 48, true);
+        assert_eq!(
+            screen.matches("already claimed").count(),
+            listed,
+            "{refused}: {screen}"
+        );
+        match more {
+            Some(more) => assert!(screen.contains(more), "{refused}: {screen}"),
+            None => assert!(!screen.contains("… and"), "{refused}: {screen}"),
+        }
+    }
+}
+
 #[test]
 fn the_tree_adopts_the_directory_it_shows_whatever_mutations_allow() {
     let mut state = with_tree();

@@ -110,6 +110,7 @@ mod tests {
         assert_eq!(bytes(1_048_524), "1023.9 KiB");
         assert_eq!(bytes(1024), "1.0 KiB");
         assert_eq!(bytes(i64::MAX), "8.0 EiB");
+        assert_eq!(bytes(1_i128 << 70), "1024.0 EiB", "no larger unit to use");
         assert_eq!(percent(f64::NAN), "—");
         assert_eq!(percent(f64::INFINITY), "100.0%");
         assert_eq!(rate(0), "—");

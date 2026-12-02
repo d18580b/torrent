@@ -201,6 +201,108 @@ fn a_failed_library_refresh_does_not_snap_a_later_page_back() {
 }
 
 #[test]
+fn a_verification_in_flight_is_not_started_again() {
+    let mut state = with_library(1, None);
+    assert_eq!(press(&mut state, KeyCode::Char('v'), true), 1);
+    assert!(state.library.verifying);
+    assert_eq!(
+        press(&mut state, KeyCode::Char('v'), true),
+        0,
+        "no second request"
+    );
+}
+
+/// The daemon takes 1,000 infohashes in one request and refuses 1,001.
+#[test]
+fn a_verification_is_held_to_what_one_request_may_name() {
+    let mark = |n: usize| {
+        let mut state = with_library(0, None);
+        state.library.marks = (0..n).map(|i| format!("{i:040x}")).collect();
+        state
+    };
+    let mut state = mark(1000);
+    assert_eq!(press(&mut state, KeyCode::Char('v'), true), 0);
+    assert_eq!(
+        state
+            .library
+            .confirm_verify
+            .as_ref()
+            .map(|(_, hashes)| hashes.len()),
+        Some(1000),
+        "asks about all of them"
+    );
+
+    let mut state = mark(1001);
+    let msg = on_key(&state, testing::key(KeyCode::Char('v'))).expect("a message");
+    let server = testing::server(true, true);
+    let mut effects = testing::with_ctx(Some(&server), |ctx| update(&mut state, msg, ctx));
+    assert!(state.library.confirm_verify.is_none() && !state.library.verifying);
+    assert_eq!(effects.len(), 1);
+    match testing::deliver(effects.remove(0)) {
+        crate::app::Msg::Toast(toast) => {
+            assert_eq!(toast.text, "1001 marked: verify at most 1000 at a time");
+        }
+        other => panic!("says why: {other:?}"),
+    }
+}
+
+#[test]
+fn the_last_verification_takes_the_lines_it_needs_and_no_more() {
+    let verified = |skipped: u8| {
+        let mut state = with_library(1, None);
+        let skipped: Vec<_> = (0..skipped)
+            .map(|i| json!({"infohash": hash(i + 10), "reason": "not loaded in any session"}))
+            .collect();
+        let result = testing::from_json(json!({"requested": skipped.len() + 1,
+            "started": [hash(1)], "skipped": skipped}));
+        send(
+            &mut state,
+            Msg::Library(library::Msg::Verified(Ok(result))),
+            true,
+        );
+        shot(&state, 100, 40, true)
+    };
+    let screen = verified(0);
+    assert!(
+        screen.contains("1 requested · ● 1 started · ‖ 0 skipped"),
+        "{screen}"
+    );
+    // Eight lines at most: the counts, then seven of the skipped, and the
+    // list above keeps the rest of the screen.
+    let screen = verified(20);
+    assert_eq!(
+        screen.matches("not loaded in any session").count(),
+        7,
+        "{screen}"
+    );
+}
+
+#[test]
+fn the_library_shows_when_it_is_working() {
+    let heading = |state: &State| {
+        let screen = shot(state, 100, 20, true);
+        screen.lines().nth(1).expect("the list's title").to_owned()
+    };
+    let mut state = with_library(1, None);
+    assert!(!heading(&state).contains('⠋'), "{}", heading(&state));
+    state.library.verifying = true;
+    assert!(heading(&state).contains('⠋'), "verifying");
+    state.library.verifying = false;
+    state.library.items.loading = true;
+    assert!(heading(&state).contains('⠋'), "loading");
+}
+
+#[test]
+fn an_empty_library_says_so_once_it_has_loaded() {
+    let mut state = with_library(0, None);
+    let screen = shot(&state, 100, 20, true);
+    assert!(screen.contains("No torrents here."), "{screen}");
+    state.library.items.loading = true;
+    let screen = shot(&state, 100, 20, true);
+    assert!(!screen.contains("No torrents here."), "not known yet");
+}
+
+#[test]
 fn verifying_several_asks_first_and_shows_what_started() {
     let mut state = with_library(6, None);
     press(&mut state, KeyCode::Char(' '), true);

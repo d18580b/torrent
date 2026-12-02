@@ -278,19 +278,24 @@ pub fn check_session(api: &Api) -> Effect {
     })
 }
 
+/// Drop the toasts that have been up for longer than [`TOAST_TTL`], oldest
+/// first.
+fn expire_toasts(toasts: &mut VecDeque<(Toast, Instant)>, now: Instant) {
+    while toasts
+        .front()
+        .is_some_and(|(_, at)| now.duration_since(*at) > TOAST_TTL)
+    {
+        toasts.pop_front();
+    }
+}
+
 /// Apply `msg` to `model`, returning what should happen next.
 pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::Tick => {
             model.tick = model.tick.wrapping_add(1);
             let now = Instant::now();
-            while model
-                .toasts
-                .front()
-                .is_some_and(|(_, at)| now.duration_since(*at) > TOAST_TTL)
-            {
-                model.toasts.pop_front();
-            }
+            expire_toasts(&mut model.toasts, now);
             if let Session::Unreachable { since, refused, .. } = model.session {
                 if refused.is_none() && now.duration_since(since) >= RETRY_INTERVAL {
                     model.session = Session::Checking;
@@ -420,7 +425,8 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
         }
         Msg::Toast(toast) => {
             model.toasts.push_back((toast, Instant::now()));
-            while model.toasts.len() > 4 {
+            // The only place one is added, so at most one is over.
+            if model.toasts.len() > 4 {
                 model.toasts.pop_front();
             }
             Vec::new()

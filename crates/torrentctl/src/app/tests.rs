@@ -360,6 +360,138 @@ fn toasts_are_capped_and_expire() {
 }
 
 #[test]
+fn a_toast_stays_up_for_the_whole_of_its_time() {
+    let at = Instant::now();
+    let mut toasts = VecDeque::from([(Toast::info("t"), at)]);
+    expire_toasts(&mut toasts, at + TOAST_TTL);
+    assert_eq!(toasts.len(), 1, "its time is not over yet");
+    expire_toasts(&mut toasts, at + TOAST_TTL + Duration::from_nanos(1));
+    assert!(toasts.is_empty());
+}
+
+#[test]
+fn a_tab_this_daemon_does_not_have_falls_back_to_the_dashboard() {
+    let mut m = signed_in(true);
+    m.tab = Tab::Pool;
+    update(&mut m, Msg::SignedOut(unauthorized()));
+    update(
+        &mut m,
+        Msg::SessionChecked(Ok((testing::server(false, false), principal("token")))),
+    );
+    assert_eq!(m.tab, Tab::Dashboard, "the pool is gone");
+
+    m.tab = Tab::Profiles;
+    update(&mut m, Msg::SignedOut(unauthorized()));
+    update(
+        &mut m,
+        Msg::SessionChecked(Ok((testing::server(false, false), principal("token")))),
+    );
+    assert_eq!(m.tab, Tab::Profiles, "a tab it has stays shown");
+}
+
+/// With a dialog open, the keys that quit, switch screens or open the
+/// palette elsewhere belong to the dialog.
+#[test]
+fn global_keys_do_not_fire_over_an_open_dialog() {
+    let mut m = signed_in(true);
+    run_command(&mut m, "reload");
+    assert!(m.dashboard.confirm_reload.is_some());
+    for code in [
+        KeyCode::Char('q'),
+        KeyCode::Char('?'),
+        KeyCode::Char(':'),
+        KeyCode::Char('2'),
+        KeyCode::Tab,
+    ] {
+        update(&mut m, Msg::Key(testing::key(code)));
+        assert!(!m.quit && !m.quitting, "{code:?} does not quit");
+        assert!(!m.help && m.palette.is_none(), "{code:?} opens nothing");
+        assert_eq!(m.tab, Tab::Dashboard, "{code:?} does not leave the dialog");
+        assert!(m.dashboard.confirm_reload.is_some(), "{code:?}");
+    }
+
+    let mut m = signed_in(false);
+    run_command(&mut m, "add");
+    assert!(m.torrents.add.is_some());
+    update(&mut m, Msg::Key(testing::key(KeyCode::Char('q'))));
+    assert!(!m.quit && !m.quitting, "a `q` typed into the add dialog");
+    assert!(m.torrents.add.is_some());
+}
+
+#[test]
+fn only_ctrl_c_quits_from_anywhere() {
+    let key = |c, modifiers| Msg::Key(KeyEvent::new(KeyCode::Char(c), modifiers));
+    let mut m = signed_in(false);
+    update(&mut m, key('c', KeyModifiers::NONE));
+    assert!(!m.quit && !m.quitting, "a plain `c`");
+    update(&mut m, key('x', KeyModifiers::CONTROL));
+    assert!(!m.quit && !m.quitting, "another Ctrl chord");
+    update(&mut m, key('c', KeyModifiers::CONTROL));
+    assert!(m.quit);
+}
+
+#[test]
+fn an_unreachable_daemon_can_be_quit_from() {
+    for code in [KeyCode::Esc, KeyCode::Char('q')] {
+        let mut m = model();
+        update(
+            &mut m,
+            Msg::SessionChecked(Err(Failure::local("down", None))),
+        );
+        assert!(matches!(m.session, Session::Unreachable { .. }));
+        update(&mut m, Msg::Key(testing::key(code)));
+        assert!(m.quit, "{code:?}");
+    }
+}
+
+#[test]
+fn only_esc_quits_while_a_sign_in_is_in_flight() {
+    let mut m = model();
+    update(&mut m, Msg::SessionChecked(Err(unauthorized())));
+    m.login.busy = true;
+    for code in [KeyCode::Char('q'), KeyCode::Enter, KeyCode::Tab] {
+        assert!(update(&mut m, Msg::Key(testing::key(code))).is_empty());
+        assert!(!m.quit && !m.quitting, "{code:?}");
+    }
+    update(&mut m, Msg::Key(testing::key(KeyCode::Esc)));
+    assert!(m.quitting);
+}
+
+#[test]
+fn esc_closes_the_palette_and_runs_nothing() {
+    let mut m = signed_in(false);
+    update(&mut m, Msg::Key(testing::key(KeyCode::Char(':'))));
+    for c in "quit".chars() {
+        update(&mut m, Msg::Key(testing::key(KeyCode::Char(c))));
+    }
+    assert!(update(&mut m, Msg::Key(testing::key(KeyCode::Esc))).is_empty());
+    assert!(m.palette.is_none());
+    assert!(!m.quit && !m.quitting);
+}
+
+#[test]
+fn ctrl_r_refreshes_the_screen_and_a_plain_r_does_not() {
+    let daemon = testing::Recorder::start("500 Internal Server Error", "{}");
+    let mut m = signed_in_as(model_at(&daemon), false);
+    m.dashboard.loading = false;
+    testing::run(update(&mut m, Msg::Key(testing::key(KeyCode::Char('r')))));
+    assert!(daemon.lines().is_empty(), "{:?}", daemon.lines());
+    let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    testing::run(update(&mut m, Msg::Key(ctrl_r)));
+    assert_eq!(daemon.lines(), ["GET /v1/status", "GET /v1/profiles"]);
+}
+
+#[test]
+fn the_pool_command_shows_the_pool_where_there_is_one() {
+    let daemon = testing::Recorder::start("500 Internal Server Error", "{}");
+    let mut m = signed_in_as(model_at(&daemon), true);
+    let effects = run_command(&mut m, "pool");
+    assert_eq!(m.tab, Tab::Pool);
+    testing::run(effects);
+    assert_eq!(daemon.lines(), ["GET /v1/pool"], "the overview loads");
+}
+
+#[test]
 fn the_polling_fallback_refreshes_only_while_the_stream_is_down() {
     let mut m = signed_in(false);
     m.dashboard.loading = false;

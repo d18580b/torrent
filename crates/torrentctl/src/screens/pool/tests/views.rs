@@ -235,6 +235,91 @@ fn scanning_asks_first_and_drift_runs_once_at_a_time() {
     assert!(!state.overview.checking_drift);
 }
 
+/// The tone `text` has on the overview.
+fn overview_tone(state: &State, text: &str) -> crate::theme::Tone {
+    let server = testing::server(true, true);
+    testing::tone_of(text, 160, 48, Some(&server), |ctx, frame, area| {
+        view(state, ctx, frame, area)
+    })
+}
+
+#[test]
+fn the_verify_queue_stands_out_while_anything_is_queued_or_running() {
+    use crate::theme::Tone;
+
+    for (queued, running, tone) in [
+        (0, 0, Tone::Muted),
+        (4, 0, Tone::Warn),
+        (0, 2, Tone::Warn),
+        (4, 2, Tone::Warn),
+    ] {
+        let mut state = with_overview();
+        let pool = state.overview.pool.as_mut().unwrap();
+        pool.verify_queue_depth = queued;
+        pool.verify_in_flight = running;
+        let text = format!("{queued} queued · {running} running");
+        assert_eq!(overview_tone(&state, &text), tone, "{text}");
+    }
+}
+
+#[test]
+fn an_adoption_state_nothing_is_in_is_muted() {
+    use crate::theme::Tone;
+
+    let mut state = with_overview();
+    assert_eq!(overview_tone(&state, "✖ drifted"), Tone::Bad);
+    state.overview.pool.as_mut().unwrap().states.drifted = 0;
+    assert_eq!(overview_tone(&state, "✖ drifted"), Tone::Muted);
+}
+
+#[test]
+fn only_a_root_with_orphans_has_its_orphan_bytes_stand_out() {
+    use crate::theme::Tone;
+
+    let mut state = with_overview();
+    state.overview.pool.as_mut().unwrap().roots.truncate(2);
+    // Root 1 holds 200 GiB of orphans in 1,200 files; root 2 none.
+    assert_eq!(overview_tone(&state, "200.0 GiB"), Tone::Warn);
+    assert_eq!(overview_tone(&state, "1,200"), Tone::Warn);
+    let pool = state.overview.pool.as_mut().unwrap();
+    pool.roots.remove(0);
+    pool.roots[0].bytes_matched = 1;
+    assert_eq!(overview_tone(&state, "0 B"), Tone::Muted);
+}
+
+#[test]
+fn a_scan_that_met_errors_shows_them_as_bad() {
+    use crate::theme::Tone;
+
+    for (errors, tone) in [(0, Tone::Muted), (2, Tone::Bad)] {
+        let mut state = with_overview();
+        state.overview.scan = Some(testing::from_json(json!({"files": 1, "bytes": 1,
+            "torrents": 1, "matched": 1, "partial": 0, "missing": 0, "overlap": 0, "shared": 0,
+            "drifted": 0, "errors": errors})));
+        let text = format!("{errors} errors");
+        assert_eq!(overview_tone(&state, &text), tone, "{text}");
+    }
+}
+
+#[test]
+fn a_drift_check_counts_only_what_it_could_not_list() {
+    let mut state = with_overview();
+    state.overview.drift = Some(drift_report(json!({
+        "drifted": [hash(9), hash(10), hash(11), hash(12)],
+        "unreadable_roots": ["/srv/pool/b", "/srv/pool/c"],
+    })));
+    let screen = shot(&state, 160, 48, true);
+    assert!(
+        screen.contains("✖ 4 drifted: 090909090909 0a0a0a0a0a0a 0b0b0b0b0b0b 0c0c0c0c0c0c ·"),
+        "all four fit: no `+0`: {screen}"
+    );
+    assert!(
+        screen.contains("◐ unreadable: /srv/pool/b, /srv/pool/c"),
+        "{screen}"
+    );
+    assert!(!screen.contains("+0"), "{screen}");
+}
+
 /// The toast a drift report raises.
 fn drift_toast(report: types::DriftReport) -> crate::screens::contract::Toast {
     let mut state = with_overview();
