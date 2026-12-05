@@ -1,6 +1,6 @@
 //! Dynamic listening-port forwarding.
 //!
-//! Some VPN providers (ProtonVPN, PIA, …) don't hand out a static forwarded
+//! Some VPN providers (ProtonVPN) don't hand out a static forwarded
 //! port — the port is negotiated at runtime against the tunnel gateway (over
 //! NAT-PMP), is ephemeral, and its lease must be renewed continuously. This
 //! module declares the provider-agnostic `PortForwarder` trait, the renewal
