@@ -301,8 +301,9 @@ mod tests {
             let shared = token_file(dir.path(), mode, "tdp_secret");
             let err = read_token_file(&shared).unwrap_err();
             assert!(
-                matches!(err, ConfigError::TokenFileNotPrivate { .. }),
-                "{mode:o}: {err}"
+                matches!(&err, ConfigError::TokenFileNotPrivate { path, mode: reported }
+                    if *path == shared && *reported == mode),
+                "{mode:o}: names the permission bits alone, not the file type: {err}"
             );
             assert!(err.to_string().contains("chmod 600"));
         }
