@@ -1,5 +1,5 @@
 ---
-source: crates/torrentctl/src/screens/profiles.rs
+source: crates/torrentctl/src/screens/profiles/tests.rs
 expression: screen
 ---
 ╭ profiles (4) ────────────────────────────────────────────────────────────────╮
@@ -24,5 +24,5 @@ expression: screen
 │   port forward  static                                                       │
 │ forward health  ● ok                                                         │
 │ paused for vpn  334                                                          │
-│     user agent  default                                                      │
+│       identity  honest                                                       │
 ╰──────────────────────────────────────────────────────────────────────────────╯

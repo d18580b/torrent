@@ -379,15 +379,15 @@ mod tests {
             {"profile_id": "acct_a", "status": "active", "tunnel_ip": "10.2.0.2",
              "desired_state": "online", "effective_state": "online",
              "torrent_count": 900, "listen_port": 51413, "port_forward": "natpmp",
-             "forwarded_port": 51413, "user_agent": null, "failure_reason": null},
+             "forwarded_port": 51413, "identity": "honest", "user_agent": null, "failure_reason": null},
             {"profile_id": "acct_b", "status": "vpn_down", "tunnel_ip": "10.3.0.2",
              "desired_state": "online", "effective_state": "offline",
              "torrent_count": 334, "listen_port": 51414, "port_forward": "static",
-             "forwarded_port": null, "user_agent": null, "failure_reason": null},
+             "forwarded_port": null, "identity": "honest", "user_agent": null, "failure_reason": null},
             {"profile_id": "acct_c", "status": "failed", "tunnel_ip": null,
              "desired_state": "online", "effective_state": "offline",
              "torrent_count": 0, "listen_port": null, "port_forward": "static",
-             "forwarded_port": null, "user_agent": null,
+             "forwarded_port": null, "identity": "honest", "user_agent": null,
              "failure_reason": "wg-c did not come up within 30s"},
         ]));
         testing::with_ctx(None, |ctx| {

@@ -132,6 +132,28 @@ pub enum PortForwardMode {
     Natpmp,
 }
 
+/// What a profile's session calls itself to peers and trackers.
+#[derive(Clone, Copy, Debug, Schema, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientIdentity {
+    /// The libtorrent the daemon runs on: its own peer-id prefix and user
+    /// agent, unchanged.
+    Honest,
+    /// Another client's peer-id prefix and user agent, as configured. Only
+    /// those labels change; everything else on the wire stays libtorrent's,
+    /// and some trackers prohibit it.
+    Custom,
+}
+
+impl From<&torrentd_engine::ClientIdentity> for ClientIdentity {
+    fn from(i: &torrentd_engine::ClientIdentity) -> Self {
+        match i {
+            torrentd_engine::ClientIdentity::Honest => Self::Honest,
+            torrentd_engine::ClientIdentity::Custom { .. } => Self::Custom,
+        }
+    }
+}
+
 impl From<EnginePortForwardMode> for PortForwardMode {
     fn from(m: EnginePortForwardMode) -> Self {
         match m {
@@ -173,8 +195,11 @@ pub struct Profile {
     /// `natpmp` profile, else the configured static port. `null` while a
     /// `natpmp` profile has none, and for a `failed` profile.
     pub forwarded_port: Option<u16>,
-    /// The user agent the session announces with; `null` for a host profile
-    /// that did not override libtorrent's.
+    /// Whether the session announces the libtorrent it runs on or a
+    /// configured custom identity.
+    pub identity: ClientIdentity,
+    /// The user agent a `custom` identity announces with; `null` for an
+    /// `honest` one, which announces libtorrent's own.
     pub user_agent: Option<String>,
     /// Why the profile has no session. Set only when `status` is `failed`.
     pub failure_reason: Option<String>,
@@ -300,7 +325,8 @@ fn profile_of(s: &AppState, e: &ProfileEntry) -> Profile {
         // For a natpmp profile the effective port is the negotiated one; for
         // a static one it is the configured listen_port.
         forwarded_port: h.forwarded_port.or(listen_port),
-        user_agent: e.config.user_agent.clone(),
+        identity: (&e.config.identity).into(),
+        user_agent: e.config.identity.user_agent().map(str::to_owned),
         failure_reason: None,
         fence_reason: (h.status == ObservedStatus::VpnDown)
             .then_some(h.fence_reason)
@@ -331,7 +357,8 @@ fn profile_of_failed(s: &AppState, f: &FailedProfile) -> Profile {
         listen_port: f.config.listen_port(),
         port_forward: f.config.port_forward().into(),
         forwarded_port: None,
-        user_agent: f.config.user_agent.clone(),
+        identity: (&f.config.identity).into(),
+        user_agent: f.config.identity.user_agent().map(str::to_owned),
         failure_reason: Some(f.reason.clone()),
         fence_reason: None,
     }

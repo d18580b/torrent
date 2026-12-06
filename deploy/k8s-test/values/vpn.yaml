@@ -24,6 +24,7 @@ config:
         vpn_config: /etc/wireguard/wg-e2e.conf
         vpn_interface: wg-e2e
         listen_port: 6891
-        peer_fingerprint: "-qB5030-"
-        user_agent: qBittorrent/5.0.3
+        identity: custom
+        peer_fingerprint: "-qB5310-"
+        user_agent: qBittorrent/5.3.1
         allowed_tracker_domains: [wg-peer.torrentd-e2e.svc.cluster.local]

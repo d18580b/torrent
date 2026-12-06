@@ -393,8 +393,9 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg-acct-a.conf"
 vpn_interface        = "wg-acct-a"
 listen_port          = 6881
+identity = "custom"
 peer_fingerprint = "-AA1000-"
-user_agent           = "qBittorrent/5.0.3"
+user_agent           = "qBittorrent/5.3.1"
 resume_dir           = "/tmp/torrentd-test/state/resume/acct_a"
 torrent_dir          = "/tmp/torrentd-test/torrents/acct_a"
 {extra}
@@ -439,8 +440,9 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg-acct-a.conf"
 vpn_interface        = "wg-acct-a"
 listen_port          = 6881
+identity = "custom"
 peer_fingerprint = "-AA1000-"
-user_agent           = "qBittorrent/5.0.3"
+user_agent           = "qBittorrent/5.3.1"
 "#;
 
 /// The same profile with a gateway-assigned port.
@@ -459,8 +461,9 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg-acct-a.conf"
 vpn_interface        = "wg-acct-a"
 port_forward         = "natpmp"
+identity = "custom"
 peer_fingerprint = "-AA1000-"
-user_agent           = "qBittorrent/5.0.3"
+user_agent           = "qBittorrent/5.3.1"
 resume_dir           = "/tmp/torrentd-test/state/resume/acct_a"
 torrent_dir          = "/tmp/torrentd-test/torrents/acct_a"
 {extra}
@@ -483,6 +486,7 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg-acct-b.conf"
 vpn_interface        = "wg-acct-b"
 listen_port          = 6882
+identity = "custom"
 peer_fingerprint = "-BB1000-"
 user_agent           = "Transmission/4.0.5"
 resume_dir           = "/tmp/torrentd-test/state/resume/acct_b"
@@ -1529,8 +1533,9 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg}x.conf"
 vpn_interface        = "wg}x"
 listen_port          = 6881
+identity = "custom"
 peer_fingerprint = "-AA1000-"
-user_agent           = "qBittorrent/5.0.3"
+user_agent           = "qBittorrent/5.3.1"
 "#,
     );
     cfg.network_kill_switch = true;
@@ -1566,8 +1571,9 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg-acct-a.conf"
 vpn_interface        = "wg-acct-a"
 listen_port          = 6881
+identity = "custom"
 peer_fingerprint = "-AA1000-"
-user_agent           = "qBittorrent/5.0.3"
+user_agent           = "qBittorrent/5.3.1"
 
 [[profile]]
 id                   = "acct_b"
@@ -1576,6 +1582,7 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg}x.conf"
 vpn_interface        = "wg}x"
 listen_port          = 6882
+identity = "custom"
 peer_fingerprint = "-BB1000-"
 user_agent           = "Transmission/4.0.5"
 "#,

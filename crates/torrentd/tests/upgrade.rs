@@ -309,10 +309,11 @@ fn state_made_by_v0_2_0_survives_the_upgrade() {
     d.stop();
 }
 
-/// v0.2.0's shipped sample configs pass this build's `--check-config`. The
-/// multi-account sample's vpn profiles need `CAP_NET_ADMIN`, which this
-/// build checks for and v0.2.0 did not: where the test runs without it, the
-/// refusal must say how to grant it.
+/// v0.2.0's shipped sample configs pass this build's `--check-config`, or
+/// are refused naming their fix. The multi-account sample's vpn profiles
+/// write `peer_fingerprint` and `user_agent` without the `identity` that
+/// replaced them, and need `CAP_NET_ADMIN`, which this build checks for and
+/// v0.2.0 did not: each refusal must say what to write or grant.
 #[test]
 #[ignore = "runs the v0.2.0 release's sample configs; run with mise run test-upgrade"]
 fn v0_2_0_sample_configs_pass_or_name_their_fix() {
@@ -335,6 +336,12 @@ fn v0_2_0_sample_configs_pass_or_name_their_fix() {
         );
         match code {
             0 => assert!(out.contains("config OK"), "{sample}:\n{out}"),
+            // v0.2.0's vpn profiles set peer_fingerprint and user_agent on
+            // their own, which `identity` replaced: refused, naming it.
+            78 if out.contains("without identity") => assert!(
+                out.contains("identity = \"custom\"") && out.contains("identity = \"honest\""),
+                "{sample} is refused for its identity keys without naming the fix:\n{out}"
+            ),
             78 => assert!(
                 out.contains("refused for want of CAP_NET_ADMIN")
                     && out.contains("AmbientCapabilities=CAP_NET_ADMIN")

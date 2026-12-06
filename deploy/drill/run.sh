@@ -164,8 +164,9 @@ vpn_type = "wireguard"
 vpn_config = "/etc/wireguard/wg-drill.conf"
 vpn_interface = "wg-drill"
 listen_port = 6891
-peer_fingerprint = "-qB5030-"
-user_agent = "qBittorrent/5.0.3"
+identity = "custom"
+peer_fingerprint = "-qB5310-"
+user_agent = "qBittorrent/5.3.1"
 allowed_tracker_domains = ["tracker.example.com"]
 EOF
 # Refuse to start a stack whose daemon would exit on its config: a compose

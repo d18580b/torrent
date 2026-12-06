@@ -32,8 +32,8 @@ fn vpn_netns_e2e_natpmp_reopens_a_lost_listener() {
              id = \"local\"\n\
              network = \"host\"\n\
              listen_interfaces = \"127.0.0.1:6899\"\n\
-             peer_fingerprint = \"-qB5040-\"\n\
-             user_agent = \"qBittorrent/5.0.4\""
+             identity = \"custom\"\npeer_fingerprint = \"-qB5310-\"\n\
+             user_agent = \"qBittorrent/5.3.1\""
         ),
     );
     let text = std::fs::read_to_string(&cfg).unwrap();

@@ -399,8 +399,9 @@ config:
         vpn_config: /etc/wireguard/wg-acct-a.conf
         vpn_interface: wg-acct-a
         listen_port: 6891
-        peer_fingerprint: "-qB5030-"
-        user_agent: qBittorrent/5.0.3
+        identity: custom
+        peer_fingerprint: "-qB5310-"
+        user_agent: qBittorrent/5.3.1
         allowed_tracker_domains: [tracker-a.example.com]
       - id: acct_b
         network: vpn
@@ -409,8 +410,7 @@ config:
         vpn_interface: wg-acct-b
         port_forward: natpmp
         port_forward_gateway: 10.2.0.1
-        peer_fingerprint: "-DE211s-"
-        user_agent: Deluge/2.1.1 libtorrent/2.0.14.0
+        identity: honest
         allowed_tracker_domains: [tracker-b.example.com]
 vpn:
   wireguardSecret: torrentd-wireguard
@@ -433,8 +433,12 @@ metrics:
     enabled: true
 ```
 
-Each profile's identity, port and tracker domains must stay distinct from
-every other's ([running.md §5, *Account isolation*](running.md#account-isolation)).
+Each profile's port and tracker domains must stay distinct from every other's
+([running.md §5, *Account isolation*](running.md#account-isolation)). Its
+`identity` must be stated and may be shared: `honest` announces the
+libtorrent the daemon runs on, and `custom` changes the peer-id prefix and
+user agent and nothing else on the wire, which some trackers prohibit
+([running.md §5, *Client identity*](running.md#client-identity)).
 
 A `natpmp` profile renews its port while the pod runs, and a 60 s lease
 outlasts a gateway or tunnel silent for 29 s

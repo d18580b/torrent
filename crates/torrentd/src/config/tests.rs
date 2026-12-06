@@ -1,4 +1,5 @@
 use tempfile::tempdir;
+use torrentd_engine::ClientIdentity;
 
 use super::mounts::check_roots_do_not_alias;
 use super::mounts::locate_on_filesystem;
@@ -106,8 +107,7 @@ fn host_profile() -> ProfileConfig {
             listen_interfaces: "0.0.0.0:6881".into(),
             dht: false,
         },
-        peer_fingerprint: None,
-        user_agent: None,
+        identity: torrentd_engine::ClientIdentity::Honest,
         resume_dir: None,
         torrent_dir: None,
         allowed_tracker_domains: vec![],
@@ -128,8 +128,10 @@ fn vpn_profile() -> ProfileConfig {
             port_forward_gateway: None,
             tracker_dns: torrentd_engine::TrackerDns::Host,
         },
-        peer_fingerprint: Some("-AA1000-".into()),
-        user_agent: Some("qB/5.0".into()),
+        identity: ClientIdentity::Custom {
+            peer_fingerprint: "-AA1000-".into(),
+            user_agent: "qB/5.0".into(),
+        },
         resume_dir: None,
         torrent_dir: None,
         allowed_tracker_domains: vec![],
@@ -165,10 +167,11 @@ fn enable_lsd_never_reaches_a_private_profile() {
 }
 
 // -----------------------------------------------------------------
-// Effective identity — the uniqueness rule `validate_set` cannot decide.
+// Client identity: honest or custom, stated per profile, shared freely.
 // -----------------------------------------------------------------
 
-/// Top-level keys, then a vpn profile, then a host profile.
+/// Top-level keys, then a vpn profile on the documented custom identity,
+/// then a host profile.
 ///
 /// `top` lands in the daemon-wide block; `host_extra` inside the host
 /// profile's table. The ports are distinct so Safety Rule 8 does not fire
@@ -180,6 +183,7 @@ default_save_path = "/data/torrents"
 resume_dir = "/var/lib/torrentd/resume"
 torrent_dir = "/var/lib/torrentd/torrents"
 http_listen = "127.0.0.1:8080"
+allow_unauthenticated = true
 {top}
 
 [[profile]]
@@ -189,8 +193,9 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg0.conf"
 vpn_interface        = "wg0"
 listen_port          = 6881
-peer_fingerprint     = "-AA1000-"
-user_agent           = "qBittorrent/5.0.3"
+identity             = "custom"
+peer_fingerprint     = "-qB5310-"
+user_agent           = "qBittorrent/5.3.1"
 allowed_tracker_domains = ["t.example"]
 
 [[profile]]
@@ -209,28 +214,28 @@ fn refusal(body: &str) -> String {
     format!("{err:#}")
 }
 
-#[test]
-fn a_host_profile_may_not_wear_a_vpn_profiles_identity() {
-    // A copied table: one peer-id prefix from the tunnel and the host.
-    let msg = refusal(&vpn_plus_host("", r#"peer_fingerprint = "-AA1000-""#));
-    assert!(
-        msg.contains("peer_fingerprint") && !msg.contains("top-level") && msg.contains("-AA1000-"),
-        "got: {msg}",
-    );
-}
-
-#[test]
-fn a_host_profile_may_not_wear_a_vpn_profiles_user_agent() {
-    let msg = refusal(&vpn_plus_host("", r#"user_agent = "qBittorrent/5.0.3""#));
-    assert!(
-        msg.contains("user_agent") && msg.contains("qBittorrent/5.0.3"),
-        "got: {msg}",
-    );
-}
-
-#[test]
-fn two_profiles_may_not_share_a_fingerprint() {
+fn loads(body: &str) -> Config {
     let dir = tempdir().unwrap();
+    let p = write_cfg(dir.path(), body);
+    Config::load(&p).unwrap_or_else(|e| panic!("this configuration must load: {e:#}"))
+}
+
+#[test]
+fn a_host_profile_may_share_a_vpn_profiles_identity() {
+    // Once refused as one peer-id prefix from the tunnel and the host. An
+    // identity is not what keeps two accounts apart, and one unique to an
+    // account is what singles its client out, so sharing it is allowed.
+    let cfg = loads(&vpn_plus_host(
+        "",
+        r#"identity = "custom"
+peer_fingerprint = "-qB5310-"
+user_agent = "qBittorrent/5.3.1""#,
+    ));
+    assert_eq!(cfg.profile[0].identity, cfg.profile[1].identity);
+}
+
+#[test]
+fn two_vpn_profiles_may_share_one_identity() {
     let body = format!(
         r#"{TOP_LEVEL}
 [[profile]]
@@ -240,8 +245,9 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg0.conf"
 vpn_interface        = "wg0"
 listen_port          = 6881
-peer_fingerprint     = "-AA1000-"
-user_agent           = "ua-a"
+identity             = "custom"
+peer_fingerprint     = "-qB5310-"
+user_agent           = "qBittorrent/5.3.1"
 allowed_tracker_domains = ["t.example"]
 
 [[profile]]
@@ -251,130 +257,98 @@ vpn_type             = "wireguard"
 vpn_config           = "/etc/wireguard/wg1.conf"
 vpn_interface        = "wg1"
 listen_port          = 6882
-peer_fingerprint     = "-AA1000-"
-user_agent           = "ua-b"
+identity             = "custom"
+peer_fingerprint     = "-qB5310-"
+user_agent           = "qBittorrent/5.3.1"
 allowed_tracker_domains = ["u.example"]
+
+[[profile]]
+id                   = "acct_c"
+network              = "vpn"
+vpn_type             = "wireguard"
+vpn_config           = "/etc/wireguard/wg2.conf"
+vpn_interface        = "wg2"
+listen_port          = 6883
+identity             = "honest"
+allowed_tracker_domains = ["v.example"]
+
+[[profile]]
+id                   = "acct_d"
+network              = "vpn"
+vpn_type             = "wireguard"
+vpn_config           = "/etc/wireguard/wg3.conf"
+vpn_interface        = "wg3"
+listen_port          = 6884
+identity             = "honest"
+allowed_tracker_domains = ["w.example"]
 "#
     );
-    let p = write_cfg(dir.path(), &body);
-    let msg = format!("{:#}", Config::load(&p).unwrap_err());
-    assert!(
-        msg.contains("peer_fingerprint") && !msg.contains("top-level"),
-        "got: {msg}"
-    );
+    let cfg = loads(&body);
+    assert_eq!(cfg.profile[0].identity, cfg.profile[1].identity);
+    assert_eq!(cfg.profile[2].identity, ClientIdentity::Honest);
+    assert_eq!(cfg.profile[3].identity, ClientIdentity::Honest);
 }
 
 #[test]
-fn a_host_profile_inheriting_the_top_level_identity_collides_with_a_vpn_profile() {
-    // The host profile inherits the values the vpn profile declares.
-    let msg = refusal(&vpn_plus_host(
-        r#"peer_fingerprint = "-AA1000-"
-user_agent = "qBittorrent/5.0.3""#,
+fn a_vpn_profile_that_states_no_identity_is_refused_at_load() {
+    let msg = refusal(&vpn_plus_host("", "").replace(
+        "identity             = \"custom\"\npeer_fingerprint     = \"-qB5310-\"\n\
+             user_agent           = \"qBittorrent/5.3.1\"\n",
         "",
     ));
     assert!(
-        msg.contains("-AA1000-"),
-        "the colliding value is named, got: {msg}",
-    );
-    // The key named is the one the *inheriting* profile would have to
-    // change — the top-level `peer_fingerprint`, which is what this
-    // operator wrote.
-    assert!(msg.contains("top-level peer_fingerprint"), "got: {msg}");
-}
-
-#[test]
-fn a_top_level_user_agent_inherited_by_two_profiles_is_refused() {
-    // The user-agent half of the same mechanism, reached on its own: the
-    // vpn profile spells out its own fingerprint but takes the top-level
-    // user agent, and so does the host profile.
-    let msg = refusal(
-        r#"
-default_save_path = "/data/torrents"
-resume_dir = "/var/lib/torrentd/resume"
-torrent_dir = "/var/lib/torrentd/torrents"
-http_listen = "127.0.0.1:8080"
-user_agent = "qBittorrent/5.0.3"
-
-[[profile]]
-id                   = "acct_a"
-network              = "vpn"
-vpn_type             = "wireguard"
-vpn_config           = "/etc/wireguard/wg0.conf"
-vpn_interface        = "wg0"
-listen_port          = 6881
-peer_fingerprint     = "-AA1000-"
-user_agent           = "qBittorrent/5.0.3"
-allowed_tracker_domains = ["t.example"]
-
-[[profile]]
-id                = "public"
-network           = "host"
-listen_interfaces = "eth0:6882"
-"#,
-    );
-    assert!(msg.contains("user_agent"), "got: {msg}");
-}
-
-#[test]
-fn two_host_profiles_both_inheriting_the_top_level_identity_are_accepted() {
-    // Two host profiles are one host; sharing the default is its use.
-    let dir = tempdir().unwrap();
-    let body = format!(
-        r#"
-default_save_path = "/data/torrents"
-resume_dir = "/var/lib/torrentd/resume"
-torrent_dir = "/var/lib/torrentd/torrents"
-http_listen = "127.0.0.1:8080"
-peer_fingerprint = "-XX1234-"
-user_agent = "libtorrent/2.0"
-{}
-"#,
-        two_host_profiles("", "")
-            .split_once("http_listen = \"127.0.0.1:8080\"")
-            .unwrap()
-            .1
-    );
-    let p = write_cfg(dir.path(), &body);
-    Config::load(&p).expect(
-        "two host profiles that both write nothing are using the top-level default \
-             exactly as it is documented",
-    );
-}
-
-#[test]
-fn a_top_level_fingerprint_may_not_be_the_libtorrent_default_either() {
-    // An inherited fingerprint announces as a declared one does.
-    let msg = refusal(&two_host_profiles_with_top(
-        r#"peer_fingerprint = "-LT20C0-""#,
-    ));
-    assert!(
-        msg.contains("uses libtorrent's own client code"),
+        msg.contains("\"acct_a\"") && msg.contains("must set identity"),
         "got: {msg}"
     );
-    assert!(
-        msg.contains("top-level peer_fingerprint "),
-        "and named as the key the operator actually wrote, got: {msg}",
-    );
 }
 
 #[test]
-fn a_top_level_fingerprint_must_be_an_eight_character_prefix() {
-    // The top-level key and the per-profile one are the same field in the
-    // same encoding, so they are held to the same shape. The hex spelling
-    // of libtorrent's default is the case that matters most: it was once
-    // refused as the default, and it is now refused before that question
-    // is asked, because it is not eight bytes at all.
-    for bad in ["2d4c54323043302d", "a1b2c3d4e5f60718", "-XX123-"] {
-        let msg = refusal(&two_host_profiles_with_top(&format!(
-            "peer_fingerprint = {bad:?}"
-        )));
+fn the_retired_top_level_identity_keys_are_refused_naming_identity() {
+    // They were every profile's default. Applied, they would choose a
+    // custom identity for profiles that did not state one; ignored, they
+    // would change what a tracker sees without a word.
+    for top in [
+        r#"peer_fingerprint = "-XX1234-""#,
+        r#"user_agent = "qBittorrent/5.0.3""#,
+        "peer_fingerprint = \"-qB5030-\"\nuser_agent = \"qBittorrent/5.0.3\"",
+    ] {
+        let msg = refusal(&vpn_plus_host(top, ""));
         assert!(
-            msg.contains("top-level peer_fingerprint")
-                && msg.contains(bad)
-                && msg.contains("exactly 8 printable ASCII characters"),
-            "{bad:?} must be refused as a malformed prefix, got: {msg}",
+            msg.contains("top-level")
+                && msg.contains("no longer read")
+                && msg.contains("identity = \"honest\"")
+                && msg.contains("identity = \"custom\"")
+                && msg.contains("prohibit"),
+            "{top}: {msg}"
         );
     }
+}
+
+#[test]
+fn a_config_with_the_retired_keys_still_parses_for_net_cleanup() {
+    // `net-cleanup` reads a config it does not validate, and runs after a
+    // daemon an upgrade may have left with its old file.
+    let dir = tempdir().unwrap();
+    let p = write_cfg(
+        dir.path(),
+        &vpn_plus_host(
+            "peer_fingerprint = \"-qB5030-\"\nuser_agent = \"qBittorrent/5.0.3\"",
+            "",
+        ),
+    );
+    Config::load_for_net_cleanup(&p).expect("net-cleanup reads it");
+}
+
+#[test]
+fn a_profile_custom_identity_reaches_only_its_own_session() {
+    // The top-level settings carry no identity; each profile's session
+    // takes its own, so an honest profile announces libtorrent's.
+    let cfg = loads(&vpn_plus_host("", ""));
+    let s = cfg.libtorrent_settings();
+    assert_eq!(s.peer_fingerprint, None);
+    assert_eq!(s.user_agent, None);
+    assert_eq!(s.handshake_client_version, None);
+    assert_eq!(cfg.profile[1].identity, ClientIdentity::Honest);
 }
 
 #[test]
@@ -391,83 +365,10 @@ fn the_retired_hex_key_is_refused_with_its_replacement_named() {
         msg.contains("\"public\"")
             && msg.contains("peer_fingerprint_hex")
             && msg.contains("no longer read")
-            && msg.contains("as peer_fingerprint")
-            && msg.contains("-XX1234-"),
+            && msg.contains("identity = \"custom\"")
+            && msg.contains("-qB5310-"),
         "got: {msg}",
     );
-}
-
-#[test]
-fn a_top_level_fingerprint_that_is_not_the_default_is_still_accepted() {
-    // The other side: the key is a documented default for profiles that
-    // set none, so the refusal must reach the default prefix and nothing
-    // else. `"-XX1234-"` is the value the shipped sample carries.
-    let dir = tempdir().unwrap();
-    let p = write_cfg(
-        dir.path(),
-        &two_host_profiles_with_top(r#"peer_fingerprint = "-XX1234-""#),
-    );
-    Config::load(&p).expect("the sample's own top-level value must keep loading");
-}
-
-/// Two host profiles that declare no identity, under `top`.
-fn two_host_profiles_with_top(top: &str) -> String {
-    format!(
-        r#"
-default_save_path = "/data/torrents"
-resume_dir = "/var/lib/torrentd/resume"
-torrent_dir = "/var/lib/torrentd/torrents"
-http_listen = "127.0.0.1:8080"
-{top}
-{}
-"#,
-        two_host_profiles("", "")
-            .split_once("http_listen = \"127.0.0.1:8080\"")
-            .unwrap()
-            .1
-    )
-}
-
-#[test]
-fn the_exemption_does_not_reach_a_profile_that_declares_the_value() {
-    // The collision the rule guards is one profile inheriting while
-    // another declares — the shape where the file does not show that two
-    // sessions share an identity. The exemption must not swallow it.
-    let msg = refusal(&vpn_plus_host(
-        r#"peer_fingerprint = "-AA1000-"
-user_agent = "qBittorrent/5.0.3""#,
-        "",
-    ));
-    assert!(msg.contains("-AA1000-"), "got: {msg}");
-}
-
-#[test]
-fn an_inherited_collision_names_the_key_the_operator_wrote() {
-    // The per-profile and top-level keys share a name. An inherited value
-    // is named as the top-level one, so the operator is not sent to a
-    // `[[profile]]` table that does not contain the line.
-    let msg = refusal(&vpn_plus_host(
-        r#"peer_fingerprint = "-AA1000-"
-user_agent = "qBittorrent/5.0.3""#,
-        "",
-    ));
-    assert!(
-        msg.contains("top-level peer_fingerprint"),
-        "the key it names is the one they wrote, got: {msg}",
-    );
-}
-
-#[test]
-fn a_top_level_identity_with_exactly_one_profile_is_still_accepted() {
-    // The configuration the top-level default exists for. Refusing the
-    // keys outright would close F4 too, and break this.
-    let dir = tempdir().unwrap();
-    let body = with_top_level(
-        r#"peer_fingerprint = "-AA1000-"
-user_agent = "qBittorrent/5.0.3""#,
-    );
-    let p = write_cfg(dir.path(), &body);
-    Config::load(&p).expect("one profile inheriting the top-level identity is legal");
 }
 
 // -----------------------------------------------------------------
@@ -673,10 +574,16 @@ fn the_multi_account_sample_loads_and_validates() {
         2,
         "two accounts, each with its own tunnel",
     );
-    assert!(
-        cfg.peer_fingerprint.is_none() && cfg.user_agent.is_none(),
-        "no top-level identity for a profile to inherit",
-    );
+    for p in cfg.profile.iter().filter(|p| p.is_vpn()) {
+        assert!(
+            p.identity == ClientIdentity::Honest
+                || (p.identity.peer_fingerprint() == Some(DOCUMENTED_FINGERPRINT)
+                    && p.identity.user_agent() == Some(DOCUMENTED_USER_AGENT)),
+            "{}: {:?}",
+            p.id,
+            p.identity,
+        );
+    }
     // It ships the kill switch off because it carries a host profile, and
     // turning it on as written must be refused rather than cut `public`
     // off while it reports itself healthy.
@@ -722,16 +629,22 @@ fn sample_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..rest.find('"')?])
 }
 
+/// The one custom identity the documentation shows: qBittorrent 5.3.1, as
+/// its `release-5.3.1` tag builds it (`src/base/version.h.in`: 5, 3, 1,
+/// build 0; `sessionimpl.cpp`: `lt::generate_fingerprint("qB", ...)` and
+/// `"qBittorrent/" QBT_VERSION_2`). A client built on libtorrent 2.0, so
+/// that the labels at least name a client whose wire behaviour this
+/// daemon's resembles.
+const DOCUMENTED_FINGERPRINT: &str = "-qB5310-";
+const DOCUMENTED_USER_AGENT: &str = "qBittorrent/5.3.1";
+
 #[test]
-fn every_sample_identity_names_a_libtorrent_based_client() {
-    // Only the peer-id prefix and the user agent change; the rest of the
-    // peer id, the extension handshake and the announces stay
-    // libtorrent's. A Transmission identity on that wire is one a tracker
-    // can tell is spoofed, so the samples name only clients built on
-    // libtorrent, each prefix beside its own client's user agent. The
-    // scan covers commented lines too: an example the operator uncomments
-    // is never parsed before then.
-    const LIBTORRENT_CLIENTS: [(&str, &str); 2] = [("-qB", "qBittorrent/"), ("-DE", "Deluge/")];
+fn every_sample_custom_identity_is_the_documented_one() {
+    // One example, so that no sample suggests a second identity is needed
+    // per account, and each `peer_fingerprint` is written under
+    // `identity = "custom"` beside its user agent. The scan covers
+    // commented lines too: an example the operator uncomments is never
+    // parsed before then.
     for name in ["torrentd.sample.toml", "torrentd.multi-account.sample.toml"] {
         let text = fs::read_to_string(sample(name)).unwrap();
         let lines: Vec<&str> = text.lines().collect();
@@ -741,23 +654,62 @@ fn every_sample_identity_names_a_libtorrent_based_client() {
                 continue;
             };
             seen += 1;
-            let (_, agent_prefix) = LIBTORRENT_CLIENTS
-                .iter()
-                .find(|(prefix, _)| fp.starts_with(prefix))
-                .unwrap_or_else(|| {
-                    panic!("{name}:{}: {fp:?} is not a libtorrent-based client", i + 1)
-                });
+            assert_eq!(fp, DOCUMENTED_FINGERPRINT, "{name}:{}", i + 1);
+            assert!(
+                lines[..i]
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .any(|l| sample_value(l, "identity") == Some("custom")),
+                "{name}:{}: {fp:?} is not under identity = \"custom\"",
+                i + 1,
+            );
             let agent = lines[i + 1..]
                 .iter()
                 .find_map(|l| sample_value(l, "user_agent"))
                 .unwrap_or_else(|| panic!("{name}:{}: {fp:?} has no user_agent", i + 1));
+            assert_eq!(agent, DOCUMENTED_USER_AGENT, "{name}:{}", i + 1);
+        }
+        assert!(seen > 0, "{name} shows no custom identity at all");
+    }
+}
+
+#[test]
+fn the_docs_show_no_peer_id_prefix_but_the_documented_one() {
+    // The prose and the chart's values carry examples a test cannot parse
+    // as config; any qBittorrent or Deluge prefix in them is the one
+    // documented example, so a stale one cannot linger beside it.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for rel in [
+        "README.md",
+        "docs/running.md",
+        "docs/kubernetes.md",
+        "deploy/helm/torrentd/values.yaml",
+        "deploy/k8s-test/values/vpn.yaml",
+        "deploy/torrentd.sample.toml",
+        "deploy/torrentd.multi-account.sample.toml",
+    ] {
+        let text = fs::read_to_string(root.join(rel)).unwrap();
+        for client in ["-qB", "-DE"] {
+            for (at, _) in text.match_indices(client) {
+                let prefix = text.get(at..at + 8).unwrap_or(&text[at..]);
+                assert!(
+                    !prefix.ends_with('-') || prefix == DOCUMENTED_FINGERPRINT,
+                    "{rel}: {prefix:?} is not the documented {DOCUMENTED_FINGERPRINT:?}",
+                );
+            }
+        }
+        for (at, _) in text.match_indices("qBittorrent/") {
+            let rest = &text[at + "qBittorrent/".len()..];
+            let version: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
             assert!(
-                agent.starts_with(agent_prefix),
-                "{name}:{}: {fp:?} beside user agent {agent:?}",
-                i + 1,
+                version.is_empty() || version == "5.3.1",
+                "{rel}: qBittorrent/{version} is not the documented {DOCUMENTED_USER_AGENT:?}",
             );
         }
-        assert!(seen > 0, "{name} shows no peer_fingerprint at all");
     }
 }
 
@@ -1201,7 +1153,7 @@ fn dht_false_on_a_vpn_profile_is_refused_like_every_other_wrong_posture_key() {
             "{TOP_LEVEL}\n[[profile]]\nid = \"acct_a\"\nnetwork = \"vpn\"\n\
              vpn_type = \"wireguard\"\nvpn_config = \"/etc/wireguard/wg0.conf\"\n\
              vpn_interface = \"wg0\"\nlisten_port = 6891\n\
-             peer_fingerprint = \"-AA1000-\"\nuser_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n\
+             identity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\nuser_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n\
              dht = false\n"
         );
     let p = write_cfg(dir.path(), &body);
@@ -1220,7 +1172,7 @@ fn a_listen_port_under_natpmp_is_refused_rather_than_ignored() {
             "{TOP_LEVEL}\n[[profile]]\nid = \"acct_a\"\nnetwork = \"vpn\"\n\
              vpn_type = \"wireguard\"\nvpn_config = \"/etc/wireguard/wg0.conf\"\n\
              vpn_interface = \"wg0\"\nport_forward = \"natpmp\"\nlisten_port = 6891\n\
-             peer_fingerprint = \"-AA1000-\"\nuser_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n"
+             identity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\nuser_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n"
         );
     let p = write_cfg(dir.path(), &body);
     let msg = format!("{:#}", Config::load(&p).unwrap_err());
@@ -1238,7 +1190,7 @@ fn a_natpmp_profile_without_a_listen_port_is_accepted() {
             "{TOP_LEVEL}\n[[profile]]\nid = \"acct_a\"\nnetwork = \"vpn\"\n\
              vpn_type = \"wireguard\"\nvpn_config = \"/etc/wireguard/wg0.conf\"\n\
              vpn_interface = \"wg0\"\nport_forward = \"natpmp\"\n\
-             peer_fingerprint = \"-AA1000-\"\nuser_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n"
+             identity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\nuser_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n"
         );
     let p = write_cfg(dir.path(), &body);
     Config::load(&p).expect("a natpmp profile names no port; that is the point");
@@ -1253,7 +1205,7 @@ fn port_forward_mapping_is_explicit_and_read_with_listen_port() {
         let body = format!(
             "{TOP_LEVEL}\n[[profile]]\nid = \"acct_a\"\nnetwork = \"vpn\"\n\
              vpn_type = \"wireguard\"\nvpn_config = \"/etc/wireguard/wg0.conf\"\n\
-             vpn_interface = \"wg0\"\npeer_fingerprint = \"-AA1000-\"\nuser_agent = \"ua-a\"\n\
+             vpn_interface = \"wg0\"\nidentity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\nuser_agent = \"ua-a\"\n\
              allowed_tracker_domains = [\"t.example\"]\n{keys}"
         );
         Config::load(&write_cfg(dir.path(), &body)).map_err(|e| format!("{e:#}"))
@@ -1492,11 +1444,11 @@ fn the_kill_switch_is_refused_beside_an_openvpn_profile() {
     let dir = tempdir().unwrap();
     let wg = "[[profile]]\nid = \"acct_a\"\nnetwork = \"vpn\"\nvpn_type = \"wireguard\"\n\
                   vpn_config = \"/etc/wireguard/wg0.conf\"\nvpn_interface = \"wg0\"\n\
-                  listen_port = 6891\npeer_fingerprint = \"-AA1000-\"\n\
+                  listen_port = 6891\nidentity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\n\
                   user_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n";
     let ovpn = "[[profile]]\nid = \"acct_b\"\nnetwork = \"vpn\"\nvpn_type = \"openvpn\"\n\
                     vpn_config = \"/etc/openvpn/acct_b.conf\"\nvpn_interface = \"tun-b\"\n\
-                    listen_port = 6892\npeer_fingerprint = \"-BB1000-\"\n\
+                    listen_port = 6892\nidentity = \"custom\"\npeer_fingerprint = \"-BB1000-\"\n\
                     user_agent = \"ua-b\"\nallowed_tracker_domains = [\"u.example\"]\n";
 
     let body = format!("{TOP_LEVEL}\nnetwork_kill_switch = true\n\n{wg}\n{ovpn}");
@@ -1525,7 +1477,7 @@ fn two_accounts_on_one_tracker_are_refused_until_each_binds_its_passkey() {
         format!(
             "[[profile]]\nid = \"{id}\"\nnetwork = \"vpn\"\nvpn_type = \"wireguard\"\n\
                  vpn_config = \"/etc/wireguard/wg{n}.conf\"\nvpn_interface = \"wg{n}\"\n\
-                 listen_port = 689{n}\npeer_fingerprint = \"-AA100{n}-\"\n\
+                 listen_port = 689{n}\nidentity = \"custom\"\npeer_fingerprint = \"-AA100{n}-\"\n\
                  user_agent = \"ua-{n}\"\nallowed_tracker_domains = [\"tracker.example.com\"]\n\
                  {extra}\n"
         )
@@ -1570,7 +1522,7 @@ fn a_kill_switch_with_a_vpn_profile_passes_the_pre_flight() {
         "{TOP_LEVEL}\nnetwork_kill_switch = true\n\n[[profile]]\nid = \"acct_a\"\n\
              network = \"vpn\"\nvpn_type = \"wireguard\"\n\
              vpn_config = \"/etc/wireguard/wg0.conf\"\nvpn_interface = \"wg0\"\n\
-             listen_port = 6891\npeer_fingerprint = \"-AA1000-\"\n\
+             listen_port = 6891\nidentity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\n\
              user_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n"
     );
     let p = write_cfg(dir.path(), &body);
@@ -1593,8 +1545,8 @@ fn a_kill_switch_with_a_vpn_profile_passes_the_pre_flight() {
             tracker_dns: torrentd_engine::TrackerDns::Host,
         },
     );
-    assert_eq!(profile.peer_fingerprint.as_deref(), Some("-AA1000-"));
-    assert_eq!(profile.user_agent.as_deref(), Some("ua-a"));
+    assert_eq!(profile.identity.peer_fingerprint(), Some("-AA1000-"));
+    assert_eq!(profile.identity.user_agent(), Some("ua-a"));
     assert_eq!(profile.allowed_tracker_domains, vec!["t.example"]);
 }
 
@@ -1613,7 +1565,7 @@ fn a_kill_switch_beside_a_host_profile_is_refused() {
              [[profile]]\nid = \"acct_a\"\n\
              network = \"vpn\"\nvpn_type = \"wireguard\"\n\
              vpn_config = \"/etc/wireguard/wg0.conf\"\nvpn_interface = \"wg0\"\n\
-             listen_port = 6891\npeer_fingerprint = \"-AA1000-\"\n\
+             listen_port = 6891\nidentity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\n\
              user_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n"
     );
     let p = write_cfg(dir.path(), &body);
@@ -1947,8 +1899,10 @@ fn an_http_listen_port_a_profile_listens_on_is_refused() {
             port_forward_gateway: None,
             tracker_dns: torrentd_engine::TrackerDns::Host,
         },
-        peer_fingerprint: Some("-AA1000-".into()),
-        user_agent: Some("qB/5.0".into()),
+        identity: ClientIdentity::Custom {
+            peer_fingerprint: "-AA1000-".into(),
+            user_agent: "qB/5.0".into(),
+        },
         resume_dir: None,
         torrent_dir: None,
         allowed_tracker_domains: vec![],
@@ -2220,7 +2174,7 @@ mod props {
         None,
         EmptyListen,
         EmptyInterface,
-        NoFingerprint,
+        LibtorrentFingerprint,
         SameId,
         SamePort,
         OwnDirsUnderSave,
@@ -2248,12 +2202,21 @@ mod props {
             };
             t += &format!(
                     "network = \"vpn\"\nvpn_type = \"wireguard\"\nvpn_config = \"/etc/wireguard/wg{i}.conf\"\n\
-                     vpn_interface = \"{iface}\"\nlisten_port = {port}\nuser_agent = \"qBittorrent/5.0.{i}\"\n\
+                     vpn_interface = \"{iface}\"\nlisten_port = {port}\n\
                      allowed_tracker_domains = [\"t{i}.example\"]\n"
                 );
-            if !matches!(flaw, Flaw::NoFingerprint) {
-                t += &format!("peer_fingerprint = \"-AA100{i}-\"\n");
-            }
+            // One custom identity, shared, and the honest one.
+            t += match flaw {
+                Flaw::LibtorrentFingerprint => {
+                    "identity = \"custom\"\npeer_fingerprint = \"-LT20E0-\"\n\
+                     user_agent = \"libtorrent/2.0.14.0\"\n"
+                }
+                _ if i.is_multiple_of(2) => "identity = \"honest\"\n",
+                _ => {
+                    "identity = \"custom\"\npeer_fingerprint = \"-qB5310-\"\n\
+                     user_agent = \"qBittorrent/5.3.1\"\n"
+                }
+            };
         } else {
             let listen = if matches!(flaw, Flaw::EmptyListen) {
                 String::new()
@@ -2273,7 +2236,7 @@ mod props {
             12 => Just(Flaw::None),
             1 => Just(Flaw::EmptyListen),
             1 => Just(Flaw::EmptyInterface),
-            1 => Just(Flaw::NoFingerprint),
+            1 => Just(Flaw::LibtorrentFingerprint),
             1 => Just(Flaw::SameId),
             1 => Just(Flaw::SamePort),
             1 => Just(Flaw::OwnDirsUnderSave),

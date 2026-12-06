@@ -99,6 +99,71 @@ enum TrackerDnsMode {
     Tunnel,
 }
 
+/// What a profile's session calls itself to peers and trackers.
+///
+/// Exactly one of two things, and a vpn profile states which. A profile does
+/// not need an identity of its own to be kept apart from another: the tunnel,
+/// the listen port, the stores and the tracker binding do that. An identity
+/// that is unique to one account is, on the contrary, what lets a tracker tell
+/// that account's client from every other one running the same software, so
+/// nothing here asks two profiles to differ.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClientIdentity {
+    /// The labels of what actually runs: the peer-id prefix and user agent of
+    /// the libtorrent this daemon is built on, which a session that overrides
+    /// neither announces (`-LT20E0-` and `libtorrent/2.0.14.0` for 2.0.14).
+    Honest,
+    /// Another client's labels: `peer_fingerprint`, the eight-character
+    /// peer-id prefix, handed to libtorrent verbatim, and `user_agent`, sent
+    /// as the HTTP user agent and the extension handshake's client version.
+    ///
+    /// Only the labels change. Everything else a peer or tracker can observe —
+    /// the extensions offered, the request pipeline, the choker, the announce
+    /// parameters — stays libtorrent's, and some trackers prohibit a client
+    /// that reports itself as another.
+    Custom {
+        peer_fingerprint: String,
+        user_agent: String,
+    },
+}
+
+impl ClientIdentity {
+    /// The peer-id prefix a custom identity sets; `None` under the honest
+    /// one, which leaves libtorrent's in place.
+    pub fn peer_fingerprint(&self) -> Option<&str> {
+        match self {
+            ClientIdentity::Honest => None,
+            ClientIdentity::Custom {
+                peer_fingerprint, ..
+            } => Some(peer_fingerprint),
+        }
+    }
+
+    /// The user agent a custom identity sets; `None` under the honest one.
+    pub fn user_agent(&self) -> Option<&str> {
+        match self {
+            ClientIdentity::Honest => None,
+            ClientIdentity::Custom { user_agent, .. } => Some(user_agent),
+        }
+    }
+
+    /// `"honest"` or `"custom"`, as the `identity` key spells it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClientIdentity::Honest => "honest",
+            ClientIdentity::Custom { .. } => "custom",
+        }
+    }
+}
+
+/// `identity` as written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum IdentityKind {
+    Honest,
+    Custom,
+}
+
 /// Per-profile configuration, mirroring one `[[profile]]` table.
 ///
 /// Uniqueness and cross-field rules are enforced by
@@ -107,15 +172,10 @@ enum TrackerDnsMode {
 pub struct ProfileConfig {
     pub id: ProfileId,
     pub network: ProfileNetwork,
-    /// Peer identity. Required for a VPN profile, where two profiles sharing
-    /// one is precisely the cross-contamination the separation exists to
-    /// prevent; optional on the host, where there is one identity anyway.
-    ///
-    /// The eight-character peer-id prefix itself (`"-XX1234-"`), in the same
-    /// raw encoding as the top-level `peer_fingerprint` it overrides: both
-    /// reach `libtorrent_safe::Settings::peer_fingerprint` verbatim.
-    pub peer_fingerprint: Option<String>,
-    pub user_agent: Option<String>,
+    /// What the session calls itself. A vpn profile must write `identity`;
+    /// a host profile that does not is [`ClientIdentity::Honest`], which is
+    /// what an unconfigured libtorrent session announces anyway.
+    pub identity: ClientIdentity,
     /// Overrides the top-level directory, which is otherwise partitioned by
     /// profile id.
     pub resume_dir: Option<PathBuf>,
@@ -204,6 +264,9 @@ struct RawProfile {
 
     // either
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<IdentityKind>,
+    // identity = "custom"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_fingerprint: Option<String>,
     /// The key `peer_fingerprint` replaced, parsed only so that it can be
     /// refused by name.
@@ -216,8 +279,10 @@ struct RawProfile {
     /// operator changing anything.
     #[serde(default, skip_serializing)]
     peer_fingerprint_hex: Option<serde::de::IgnoredAny>,
+    // identity = "custom"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user_agent: Option<String>,
+    // either
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resume_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,9 +320,10 @@ impl TryFrom<RawProfile> for ProfileConfig {
         let id = r.id.clone();
         if r.peer_fingerprint_hex.is_some() {
             return Err(format!(
-                "profile {:?} sets peer_fingerprint_hex, which is no longer read. Write the \
-                 eight-character peer-id prefix itself as peer_fingerprint (for example \
-                 peer_fingerprint = \"-XX1234-\"), the same form the top-level key takes. \
+                "profile {:?} sets peer_fingerprint_hex, which is no longer read. Write \
+                 identity = \"honest\", or identity = \"custom\" with the eight-character \
+                 peer-id prefix itself as peer_fingerprint (for example \
+                 peer_fingerprint = \"-qB5310-\") beside a user_agent. \
                  The old key's sixteen hex characters were passed to libtorrent undecoded, so \
                  the prefix a tracker saw was never the eight bytes they spelled",
                 id.as_str(),
@@ -331,11 +397,11 @@ impl TryFrom<RawProfile> for ProfileConfig {
                 }
             }
         };
+        let identity = Self::read_identity(&id, &r)?;
         Ok(ProfileConfig {
             id,
             network,
-            peer_fingerprint: r.peer_fingerprint,
-            user_agent: r.user_agent,
+            identity,
             resume_dir: r.resume_dir,
             torrent_dir: r.torrent_dir,
             allowed_tracker_domains: r.allowed_tracker_domains,
@@ -346,6 +412,71 @@ impl TryFrom<RawProfile> for ProfileConfig {
 }
 
 impl ProfileConfig {
+    /// `identity`, `peer_fingerprint` and `user_agent`, read together.
+    ///
+    /// A vpn profile must write `identity`: which client a tracker account
+    /// reports is the operator's choice, and some trackers prohibit one of
+    /// the two. A host profile that writes none is honest. `peer_fingerprint`
+    /// and `user_agent` are read only under `identity = "custom"`, which needs
+    /// both, and are refused anywhere else rather than ignored; written with
+    /// no `identity`, they are the keys an earlier release read on their own,
+    /// and the refusal names what replaced them.
+    fn read_identity(id: &ProfileId, r: &RawProfile) -> Result<ClientIdentity, String> {
+        let id = id.as_str();
+        let labels = match (&r.peer_fingerprint, &r.user_agent) {
+            (Some(_), _) => Some("peer_fingerprint"),
+            (None, Some(_)) => Some("user_agent"),
+            (None, None) => None,
+        };
+        match r.identity {
+            None => {
+                if let Some(key) = labels {
+                    return Err(format!(
+                        "profile {id:?} sets {key} without identity. The two keys are read \
+                         only beside identity = \"custom\", which replaced setting them on \
+                         their own: write identity = \"custom\" with both peer_fingerprint and \
+                         user_agent, or identity = \"honest\" and delete them to announce the \
+                         libtorrent this daemon runs on"
+                    ));
+                }
+                match r.network {
+                    NetworkKind::Host => Ok(ClientIdentity::Honest),
+                    NetworkKind::Vpn => Err(format!(
+                        "profile {id:?} declares network = \"vpn\" and must set identity: \
+                         \"honest\" announces the libtorrent this daemon runs on, and \
+                         \"custom\" announces the peer_fingerprint and user_agent written \
+                         beside it, which changes those labels and nothing else a tracker \
+                         can observe. Some trackers prohibit a custom identity; check the \
+                         tracker's rules before choosing one"
+                    )),
+                }
+            }
+            Some(IdentityKind::Honest) => match labels {
+                Some(key) => Err(format!(
+                    "profile {id:?} sets identity = \"honest\" and {key}, which only applies \
+                     to identity = \"custom\""
+                )),
+                None => Ok(ClientIdentity::Honest),
+            },
+            Some(IdentityKind::Custom) => {
+                let missing = |key: &str| {
+                    format!(
+                        "profile {id:?} sets identity = \"custom\" and must set {key}: a custom \
+                         identity is a peer_fingerprint and a user_agent, such as \
+                         peer_fingerprint = \"-qB5310-\" with user_agent = \"qBittorrent/5.3.1\""
+                    )
+                };
+                Ok(ClientIdentity::Custom {
+                    peer_fingerprint: r
+                        .peer_fingerprint
+                        .clone()
+                        .ok_or_else(|| missing("peer_fingerprint"))?,
+                    user_agent: r.user_agent.clone().ok_or_else(|| missing("user_agent"))?,
+                })
+            }
+        }
+    }
+
     /// `port_forward_mapping` and `listen_port`, read together on a vpn
     /// profile.
     ///
@@ -436,9 +567,13 @@ impl ProfileConfig {
             port_forward_mapping: None,
             tracker_dns: None,
             tracker_dns_servers: None,
-            peer_fingerprint: c.peer_fingerprint.clone(),
+            identity: Some(match c.identity {
+                ClientIdentity::Honest => IdentityKind::Honest,
+                ClientIdentity::Custom { .. } => IdentityKind::Custom,
+            }),
+            peer_fingerprint: c.identity.peer_fingerprint().map(str::to_owned),
             peer_fingerprint_hex: None,
-            user_agent: c.user_agent.clone(),
+            user_agent: c.identity.user_agent().map(str::to_owned),
             resume_dir: c.resume_dir.clone(),
             torrent_dir: c.torrent_dir.clone(),
             allowed_tracker_domains: c.allowed_tracker_domains.clone(),

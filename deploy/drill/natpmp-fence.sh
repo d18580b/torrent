@@ -78,8 +78,9 @@ vpn_config = "/etc/wireguard/$WG_IF.conf"
 vpn_interface = "$WG_IF"
 port_forward = "natpmp"
 port_forward_gateway = "$WG_PEER_ADDR"
-peer_fingerprint = "-qB5030-"
-user_agent = "qBittorrent/5.0.3"
+identity = "custom"
+peer_fingerprint = "-qB5310-"
+user_agent = "qBittorrent/5.3.1"
 allowed_tracker_domains = ["tracker.example.com"]
 EOF
 

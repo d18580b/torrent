@@ -441,7 +441,7 @@ fn a_kill_switch_with_no_nft_exits_ex_config() {
              vpn_config = \"{d}/wg0.conf\"\n\
              vpn_interface = \"wg-nonft\"\n\
              listen_port = {listen_port}\n\
-             peer_fingerprint = \"-AA1000-\"\n\
+             identity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\n\
              user_agent = \"ua-a\"\n\
              allowed_tracker_domains = [\"t.example\"]\n",
             d = p.display(),

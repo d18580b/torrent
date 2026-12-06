@@ -13292,6 +13292,14 @@
         ],
         "description": "How a profile's listen port is chosen."
       },
+      "ClientIdentity": {
+        "type": "string",
+        "enum": [
+          "honest",
+          "custom"
+        ],
+        "description": "What a profile's session calls itself to peers and trackers."
+      },
       "Profile": {
         "properties": {
           "profile_id": {
@@ -13348,12 +13356,16 @@
             "format": "uint16",
             "description": "The effective listen port now: the NAT-PMP-negotiated port for a\n`natpmp` profile, else the configured static port. `null` while a\n`natpmp` profile has none, and for a `failed` profile."
           },
+          "identity": {
+            "$ref": "#/components/schemas/ClientIdentity",
+            "description": "Whether the session announces the libtorrent it runs on or a\nconfigured custom identity."
+          },
           "user_agent": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The user agent the session announces with; `null` for a host profile\nthat did not override libtorrent's."
+            "description": "The user agent a `custom` identity announces with; `null` for an\n`honest` one, which announces libtorrent's own."
           },
           "failure_reason": {
             "type": [
@@ -13377,7 +13389,8 @@
           "desired_state",
           "effective_state",
           "torrent_count",
-          "port_forward"
+          "port_forward",
+          "identity"
         ],
         "description": "One profile: one libtorrent session, usually one tracker account behind\none VPN tunnel."
       },
