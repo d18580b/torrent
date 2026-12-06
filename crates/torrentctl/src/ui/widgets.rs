@@ -693,4 +693,101 @@ mod tests {
         let offset = Cell::new(5);
         assert_eq!(scroll(&offset, 10, 20, 100), 5, "steady, not re-centred");
     }
+
+    #[test]
+    fn the_window_follows_the_selection_past_either_edge() {
+        let offset = Cell::new(5);
+        assert_eq!(
+            scroll(&offset, 2, 4, 20),
+            2,
+            "above: the selection is first"
+        );
+        assert_eq!(offset.get(), 2);
+        assert_eq!(scroll(&offset, 5, 4, 20), 2, "the last row in view");
+        assert_eq!(
+            scroll(&offset, 10, 4, 20),
+            7,
+            "below: the selection is last"
+        );
+        assert_eq!(offset.get(), 7);
+        // A window with no rows shows nothing, so nothing moves it.
+        assert_eq!(scroll(&offset, 12, 0, 20), 7);
+    }
+
+    #[test]
+    fn the_spinner_turns_with_the_tick_and_comes_round_again() {
+        let frames: Vec<_> = (0..10).map(spinner).collect();
+        assert_eq!(frames.concat(), "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏");
+        assert_eq!(spinner(10), spinner(0));
+        assert_eq!(spinner(23), spinner(3));
+    }
+
+    #[test]
+    fn every_movement_key_moves_the_selection() {
+        for (codes, motion) in [
+            ([KeyCode::Char('j'), KeyCode::Down], Motion::Down),
+            ([KeyCode::Char('k'), KeyCode::Up], Motion::Up),
+            ([KeyCode::Char('g'), KeyCode::Home], Motion::Top),
+            ([KeyCode::Char('G'), KeyCode::End], Motion::Bottom),
+            ([KeyCode::PageUp, KeyCode::PageUp], Motion::PageUp),
+            ([KeyCode::PageDown, KeyCode::PageDown], Motion::PageDown),
+        ] {
+            for code in codes {
+                assert_eq!(Motion::from_key(key(code)), Some(motion), "{code:?}");
+            }
+        }
+        assert_eq!(Motion::from_key(key(KeyCode::Char('x'))), None);
+    }
+
+    #[test]
+    fn a_first_page_with_no_reload_to_gather_for_replaces_what_is_shown() {
+        let mut p = loaded(3);
+        assert_eq!(
+            p.receive(p.generation, true, rows(7, 2), None),
+            Received::Settled
+        );
+        assert_eq!(p.items, rows(7, 2), "not appended to the rows it re-reads");
+    }
+
+    #[test]
+    fn a_confirmation_is_tall_enough_for_a_body_that_wraps() {
+        // 66 characters, over the 62 a line holds, and the long word takes a
+        // line of its own: three lines, one more than the count says.
+        let body = format!("a {} b", "w".repeat(62));
+        let confirm = Confirm::new("Remove", body);
+        let screen = crate::testing::render(80, 24, None, |ctx, frame, area| {
+            confirm.view(frame, area, ctx.theme)
+        });
+        assert!(
+            screen.contains("y yes  n/Esc no"),
+            "the keys that answer it are on screen:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn a_share_bar_never_outgrows_its_width() {
+        let theme = crate::testing::theme();
+        let bar = |parts: &[(u64, char)], total| {
+            let parts: Vec<_> = parts.iter().map(|&(n, c)| (n, c, Tone::Good)).collect();
+            share_bar(&theme, &parts, total, 10).to_string()
+        };
+        assert_eq!(bar(&[(5, 'a'), (3, 'b')], 10), "aaaaabbb··");
+        assert_eq!(
+            bar(&[(1, 'a')], 1000),
+            "a·········",
+            "anything present shows"
+        );
+        // Counts read at different moments can add up to more than the total.
+        assert_eq!(
+            bar(&[(8, 'a'), (8, 'b')], 10),
+            "aaaaaaaabb",
+            "what is left of the width"
+        );
+        assert_eq!(
+            bar(&[(10, 'a'), (1, 'b')], 10),
+            "aaaaaaaaaa",
+            "no room for even one cell"
+        );
+        assert_eq!(bar(&[(0, 'a')], 0), "··········");
+    }
 }

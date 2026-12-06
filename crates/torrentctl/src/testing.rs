@@ -1,6 +1,7 @@
 //! Rendering and driving screens in tests, with no terminal and no daemon.
 
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::Frame;
 use ratatui::Terminal;
@@ -10,6 +11,7 @@ use crate::api::Api;
 use crate::app::Ctx;
 use crate::theme::Depth;
 use crate::theme::Theme;
+use crate::theme::Tone;
 
 /// An API handle pointed at a port nothing listens on: a test that
 /// accidentally awaits an effect fails fast instead of reaching a daemon.
@@ -46,8 +48,28 @@ pub fn render(
     server: Option<&types::ServerInfo>,
     draw: impl FnOnce(&Ctx<'_>, &mut Frame, Rect),
 ) -> String {
+    let buffer = draw_in(theme(), width, height, server, draw);
+    let mut out = String::new();
+    for y in 0..buffer.area.height {
+        let mut line = String::new();
+        for x in 0..buffer.area.width {
+            line.push_str(buffer[(x, y)].symbol());
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// Draw `draw` in `theme` into a `width` × `height` buffer.
+fn draw_in(
+    theme: Theme,
+    width: u16,
+    height: u16,
+    server: Option<&types::ServerInfo>,
+    draw: impl FnOnce(&Ctx<'_>, &mut Frame, Rect),
+) -> Buffer {
     let api = api();
-    let theme = theme();
     let ctx = Ctx {
         api: &api,
         server,
@@ -61,17 +83,47 @@ pub fn render(
             draw(&ctx, frame, area);
         })
         .expect("draw");
-    let buffer = terminal.backend().buffer();
-    let mut out = String::new();
-    for y in 0..buffer.area.height {
-        let mut line = String::new();
-        for x in 0..buffer.area.width {
-            line.push_str(buffer[(x, y)].symbol());
-        }
-        out.push_str(line.trim_end());
-        out.push('\n');
-    }
-    out
+    terminal.backend().buffer().clone()
+}
+
+/// The tone `draw` gives `text` on a `width` × `height` true-colour screen:
+/// the one whose colour every cell of its first appearance has. Fails where
+/// the text is not on one row, or its cells differ.
+pub fn tone_of(
+    text: &str,
+    width: u16,
+    height: u16,
+    server: Option<&types::ServerInfo>,
+    draw: impl FnOnce(&Ctx<'_>, &mut Frame, Rect),
+) -> Tone {
+    let theme = Theme::new(Depth::TrueColor);
+    let buffer = draw_in(theme, width, height, server, draw);
+    let wanted: Vec<String> = text.chars().map(String::from).collect();
+    let at = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            usize::from(width - x) >= wanted.len()
+                && (x..)
+                    .zip(&wanted)
+                    .all(|(x, c)| buffer[(x, y)].symbol() == c)
+        });
+    let (x, y) = at.unwrap_or_else(|| panic!("{text:?} is not on screen: {buffer:?}"));
+    let colors: Vec<_> = (x..).zip(&wanted).map(|(x, _)| buffer[(x, y)].fg).collect();
+    assert!(
+        colors.iter().all(|c| *c == colors[0]),
+        "{text:?} is drawn in several colours: {colors:?}"
+    );
+    [
+        Tone::Good,
+        Tone::Warn,
+        Tone::Bad,
+        Tone::Accent,
+        Tone::Muted,
+        Tone::Plain,
+    ]
+    .into_iter()
+    .find(|tone| theme.fg(*tone).fg == Some(colors[0]))
+    .unwrap_or_else(|| panic!("{text:?} is drawn in no tone: {:?}", colors[0]))
 }
 
 /// Run `f` with a context over `server`, for driving `update`.

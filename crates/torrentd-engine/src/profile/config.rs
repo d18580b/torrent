@@ -367,9 +367,9 @@ impl ProfileConfig {
             )),
             (true, None | Some(PortForwardMapping::Proton), Some(_)) => Err(format!(
                 "profile {id:?} sets port_forward = \"natpmp\" and listen_port. Proton's \
-                 gateway assigns the port at runtime and renews its lease, so nothing binds the \
-                 configured one; read the negotiated port from GET /v1/profiles/{id} instead. \
-                 For a standard RFC 6886 gateway, set port_forward_mapping = \"listen_port\"."
+                 gateway assigns the port at runtime and the daemon renews its lease, so nothing \
+                 binds the configured one; read the negotiated port from GET /v1/profiles/{id} \
+                 instead. For a standard RFC 6886 gateway, set port_forward_mapping = \"listen_port\"."
             )),
             _ => Ok(()),
         }

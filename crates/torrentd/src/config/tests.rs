@@ -1212,9 +1212,9 @@ fn dht_false_on_a_vpn_profile_is_refused_like_every_other_wrong_posture_key() {
 #[test]
 fn a_listen_port_under_natpmp_is_refused_rather_than_ignored() {
     // Without `port_forward_mapping = "listen_port"` the gateway assigns the
-    // port at runtime and renews its lease, so nothing binds the configured
-    // one. Accepting and ignoring a key is the shape every other rule in
-    // this conversion exists to refuse.
+    // port at runtime and the daemon renews its lease, so nothing binds the
+    // configured one. Accepting and ignoring a key is the shape every other
+    // rule in this conversion exists to refuse.
     let dir = tempdir().unwrap();
     let body = format!(
             "{TOP_LEVEL}\n[[profile]]\nid = \"acct_a\"\nnetwork = \"vpn\"\n\
@@ -1284,7 +1284,7 @@ fn port_forward_mapping_is_explicit_and_read_with_listen_port() {
         (format!("{standard}listen_port = 0\n"), "other than 0"),
         (
             format!("{natpmp}port_forward_mapping = \"proton\"\nlisten_port = 6891\n"),
-            "nothing binds",
+            "the daemon renews its lease, so nothing binds",
         ),
         (
             "listen_port = 6891\nport_forward_mapping = \"listen_port\"\n".to_owned(),
