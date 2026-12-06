@@ -1376,3 +1376,205 @@ fn engine_queries_report_details_files_and_trackers() {
         );
     }
 }
+
+/// `RealEngine`'s commands, against a real session: each one a torrent can
+/// take reaches it, and each one the session refuses comes back as an error
+/// rather than as `Ok`; the session-wide ones (settings, saved state, pause,
+/// stats) do what they say.
+#[test]
+#[ignore = "real libtorrent + disk; run with --ignored"]
+fn engine_commands_reach_the_session_and_its_refusals_come_back() {
+    use libtorrent_safe::MoveFlags;
+    use libtorrent_safe::TorrentHandle;
+    use torrentd_engine::RealEngine;
+    use torrentd_engine::TorrentEngine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let moved = tempfile::tempdir().unwrap();
+    let data = support::payload(9, FILE_LEN);
+    std::fs::write(dir.path().join("commands"), &data).unwrap();
+    let settings = support::local_seed_settings();
+    let engine = RealEngine::new(&settings).unwrap();
+    assert!(
+        format!("{engine:?}").starts_with("RealEngine"),
+        "{engine:?}"
+    );
+
+    let h = engine
+        .add_torrent(AddParams::File {
+            bytes: support::single_file_torrent("commands", &data, PIECE_LEN),
+            save_path: dir.path().to_str().unwrap().to_string(),
+            flags: TorrentFlags::SEED_MODE,
+            trackers: Vec::new(),
+        })
+        .unwrap();
+
+    // A priority set is the priority the file list then reports.
+    engine.set_file_priority(h, 0, 1).unwrap();
+    let mut priority = None;
+    for _ in 0..100 {
+        priority = engine.torrent_files(h).unwrap().map(|f| f[0].priority);
+        if priority == Some(1) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(priority, Some(1), "the file's priority after setting it");
+
+    engine.force_reannounce(h).unwrap();
+    engine.force_recheck(h).unwrap();
+    engine.resume_torrent(h).unwrap();
+    engine.enforce_no_download(h).unwrap();
+    engine
+        .move_storage(h, moved.path().to_str().unwrap(), MoveFlags::DontReplace)
+        .unwrap();
+
+    // A handle the session never issued: every command is refused.
+    let gone = TorrentHandle {
+        id: 999_999,
+        infohash: h.infohash,
+    };
+    for (op, refused) in [
+        ("resume_torrent", engine.resume_torrent(gone)),
+        ("set_file_priority", engine.set_file_priority(gone, 0, 1)),
+        ("force_recheck", engine.force_recheck(gone)),
+        ("force_reannounce", engine.force_reannounce(gone)),
+        ("enforce_no_download", engine.enforce_no_download(gone)),
+        (
+            "move_storage",
+            engine.move_storage(gone, moved.path().to_str().unwrap(), MoveFlags::DontReplace),
+        ),
+    ] {
+        assert!(refused.is_err(), "{op} on an unknown handle: {refused:?}");
+    }
+
+    // Settings libtorrent cannot take are refused, and ones it can are not.
+    let mut out_of_range = settings.clone();
+    out_of_range.connections_limit = Some(u32::MAX);
+    assert!(engine.apply_settings(&out_of_range).is_err());
+    engine.apply_settings(&settings).unwrap();
+
+    // The saved state is a bencoded dictionary a new session restores from.
+    let state = engine.session_state().unwrap();
+    assert!(
+        state.len() > 2 && state.first() == Some(&b'd') && state.last() == Some(&b'e'),
+        "{state:?}"
+    );
+    let restored = RealEngine::from_session(Session::with_state(&settings, &state).unwrap());
+    restored.close();
+
+    assert!(!engine.session_paused().unwrap());
+    engine.pause_session().unwrap();
+    assert!(
+        engine.session_paused().unwrap(),
+        "paused after pause_session"
+    );
+    engine.resume_session().unwrap();
+    assert!(
+        !engine.session_paused().unwrap(),
+        "running after resume_session"
+    );
+
+    // Stats are posted only when asked for.
+    while !engine.pop_alerts().is_empty() {}
+    engine.post_stats();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut counters = None;
+    while counters.is_none() && std::time::Instant::now() < deadline {
+        counters = engine.pop_alerts().into_iter().find_map(|a| match a {
+            Alert::SessionStats { counters, .. } => Some(counters),
+            _ => None,
+        });
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        counters.is_some_and(|c| !c.is_empty()),
+        "post_stats brings a session_stats alert with its counters"
+    );
+    assert_eq!(engine.alert_translate_errors(), 0, "every alert translated");
+}
+
+/// A torrent added with the download opt-in takes the whole payload from a
+/// seeder, and `total_payload_download` and `download_counters` count it:
+/// the mirror of the willing-seeder scenario, where both stay at zero.
+#[test]
+#[ignore = "real libtorrent + disk + loopback peers; run with --ignored"]
+fn an_opted_in_torrent_downloads_the_payload_and_counts_it() {
+    use std::net::Ipv4Addr;
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    let settings = support::local_seed_settings();
+    let data = support::payload(0x31, FILE_LEN);
+    let torrent = support::single_file_torrent("opted-in", &data, PIECE_LEN);
+
+    let seed_dir = tempfile::tempdir().unwrap();
+    std::fs::write(seed_dir.path().join("opted-in"), &data).unwrap();
+    let seed = Session::new(&settings).unwrap();
+    let seeding = seed
+        .add_torrent(AddParams::File {
+            bytes: torrent.clone(),
+            save_path: seed_dir.path().to_str().unwrap().to_string(),
+            flags: TorrentFlags::SEED_MODE,
+            trackers: Vec::new(),
+        })
+        .unwrap();
+    let mut port = None;
+    let mut seeds = false;
+    support::pump_until(&seed, Duration::from_secs(20), |alert| {
+        match alert {
+            Alert::ListenSucceeded { endpoint, .. } => {
+                port = port.or_else(|| {
+                    endpoint
+                        .rsplit_once(':')
+                        .and_then(|(_, p)| p.parse::<u16>().ok())
+                        .filter(|p| *p != 0)
+                });
+            }
+            Alert::StateUpdate { statuses, .. } => {
+                seeds |= statuses
+                    .iter()
+                    .any(|s| s.handle.id == seeding.id && s.is_seeding);
+            }
+            _ => {}
+        }
+        (port.is_some() && seeds).then_some(())
+    })
+    .expect("the seeder listens and seeds");
+    let seeder = SocketAddr::from((Ipv4Addr::LOCALHOST, port.unwrap()));
+
+    let fetch_dir = tempfile::tempdir().unwrap();
+    let fetch = Session::new(&settings).unwrap();
+    let h = fetch
+        .add_torrent_download(AddParams::File {
+            bytes: torrent,
+            save_path: fetch_dir.path().to_str().unwrap().to_string(),
+            flags: TorrentFlags::empty(),
+            trackers: Vec::new(),
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut dialled: Option<Instant> = None;
+    let mut taken = 0;
+    while taken < FILE_LEN as u64 {
+        assert!(
+            Instant::now() < deadline,
+            "the opted-in torrent takes the payload; it has {taken} of {FILE_LEN}"
+        );
+        seed.drain_alerts();
+        fetch.drain_alerts();
+        if dialled.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            fetch.connect_peer(h, seeder).unwrap();
+            dialled = Some(Instant::now());
+        }
+        taken = fetch.total_payload_download(h).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let counters = fetch.download_counters(h).unwrap();
+    assert!(
+        counters.total_payload_download >= FILE_LEN as u64,
+        "{counters:?}"
+    );
+    assert_eq!(counters.total_wanted, FILE_LEN as u64, "{counters:?}");
+}
