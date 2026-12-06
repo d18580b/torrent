@@ -205,7 +205,8 @@ pub struct Profile {
     pub failure_reason: Option<String>,
     /// Why the profile is fenced, as the `reason` label of
     /// `torrentd_profile_vpn_fenced_total` names it: `ip_lost_or_changed`,
-    /// `route_mismatch`, `handshake_stale`, `no_handshake`,
+    /// `route_mismatch`, `handshake_stale`, `no_handshake`, `disconnected`
+    /// (an OpenVPN profile's openvpn stayed out of its server's session),
     /// `probe_unavailable` (its tunnel's checks, or the kill switch's, could
     /// not run several times in a row), or `kill_switch` (the nftables kill
     /// switch was not in force). Set only when `status` is `vpn_down`.

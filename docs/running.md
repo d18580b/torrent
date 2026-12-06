@@ -269,7 +269,7 @@ authentication posture, and at least one `[[profile]]`:
 | `log_filter` | unset. `EnvFilter` directives laid over `log_level`, e.g. `"torrentd::pool::apply=debug,torrentd::vpn=trace"`: a target named here wins over `log_level`. Reloadable. One that does not parse refuses the boot with exit 78, and fails a reload with the filter in place kept, counted in `torrentd_config_reload_failures_total{stage="log_filter"}` — §12. |
 | `registry_path` | `<resume_dir>/../registry.db`, a SQLite database. A path ending in `.json` names a pre-SQLite registry file: it is imported into a database beside it with a `.db` extension. |
 | `enable_lsd` | `false` (ignored by `vpn` profiles, which disable it unconditionally) |
-| `vpn_handshake_max_age_secs` | `180` — how long a WireGuard profile with torrents that can send may go with no handshake answering them before it is fenced. An aged handshake fences only once the link has sent bytes that nothing answered for this long, so neither an idle profile nor a quiet seeding one is fenced on its handshake (§11, drill 5). |
+| `vpn_handshake_max_age_secs` | `180` — how long a WireGuard profile with torrents that can send may go with no handshake answering them before it is fenced. An aged handshake fences only once the link has sent bytes that nothing answered for this long, so neither an idle profile nor a quiet seeding one is fenced on its handshake (§11, drill 5). For an OpenVPN profile, how long `openvpn` may stay out of `CONNECTED`, reconnecting or negotiating, before the profile is fenced `disconnected`, whatever it carries. |
 | `shutdown_drain_secs` | `60` — how long a stop waits for outstanding resume saves (`1`–`3600`). `deploy/torrentd.service`'s `TimeoutStopSec=120` is sized to the default. A larger value is covered by the `EXTEND_TIMEOUT_USEC` the daemon sends while it stops, so `TimeoutStopSec` needs raising only for a stop that must fit without those extensions. |
 | `config_watch` | `false`. `true` reloads when the config file changes, as a `SIGHUP` would, by watching its directory with inotify: an in-place write, an editor's rename over the file, and kubelet's `..data` symlink swap when a mounted ConfigMap or Secret is updated — §8. Read once, at startup. |
 | `network_kill_switch` | `false` — **refused as uid 0 and beside an OpenVPN profile**; see §11.6 |
@@ -794,7 +794,9 @@ directory, as code. The daemon closes this two ways, as it refuses
   `iproute`, `plugin`, `pkcs11-providers`, `show-pkcs11-ids`, `engine`,
   `providers` with an argument holding a `/` (a bare name such as
   `providers legacy default` loads only from OpenSSL's own module directory
-  and is allowed), `management`, `script-security` above 1, `daemon`,
+  and is allowed), `management` or any `management-*` directive (the
+  daemon gives `openvpn` its own management socket, which the file may not
+  configure), `script-security` above 1, `daemon`,
   `chroot`, `cd`, `config` (a nested include), or one that has `openvpn` create or overwrite a path the file chooses as the
   daemon's user — `log`, `log-append`, `status`, `replay-persist`,
   `ifconfig-pool-persist`, `tls-export-cert`, `genkey` (the daemon's
@@ -2474,6 +2476,25 @@ On a scratch pool, not your real one.
    handshake inside the default 180 s either way, at the cost of a packet
    every 25 s. The daemon applies the config as written (`wg setconf`) and
    adds no keepalive of its own.
+
+   An OpenVPN tunnel whose server stops answering keeps its device, its
+   address and its routes (`--persist-tun`) while `openvpn` reconnects, so
+   the address and route checks still pass. Each poll the monitor also asks
+   `openvpn` for its state over the management socket the daemon gives it,
+   `<state dir>/openvpn-<iface>.mgmt`, and fences the profile with
+   `reason=disconnected` once every poll for longer than
+   `vpn_handshake_max_age_secs` has found it anything but `CONNECTED`. The
+   state does not depend on traffic, so an idle profile is fenced as a busy
+   one is. `openvpn` leaves `CONNECTED` only when its `ping-restart` timer
+   fires, which needs the server to send pings: a provider config with
+   `keepalive` on the server, or `ping` and `ping-restart` pushed, as
+   commercial providers' are. Without one, `openvpn` never notices a dead
+   server, and neither does the monitor. A dead tunnel is then fenced within
+   `ping-restart` + `vpn_handshake_max_age_secs` + 60 s (two polls) + 20 s
+   (the probe timeout): 320 s with a 60 s `ping-restart` and the default
+   threshold. A poll that cannot reach the socket logs `openvpn state probe
+   unavailable` at warn, and three in a row fence `probe_unavailable`. On
+   recovery, see [operations](operations.md#recovering-a-fenced-profile).
 6. **Kill switch.** With `network_kill_switch = true`, `nft list table inet
    torrentd_ks_<uid>` (`<uid>` is the daemon's, `id -u torrentd`) should show egress confined to loopback and the tunnel
    interfaces for the daemon's uid, one line per tunnel address pairing it

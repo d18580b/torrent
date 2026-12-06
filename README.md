@@ -457,7 +457,9 @@ a `vpn` profile's isolation is layered:
   tunnel address, never `0.0.0.0`, and DHT, PEX and LSD are off with no key to
   turn them on, so seeding is tracker-only.
 - **Health monitor** — every 30s it checks the tunnel address and, for
-  WireGuard, the latest-handshake age. On loss, change, or a stale handshake it
+  WireGuard, the latest-handshake age, or, for OpenVPN, whether `openvpn` is
+  connected to its server. On loss, change, a stale handshake, or an
+  `openvpn` that stays disconnected it
   pauses that profile's torrents and **fences** it: no auto-restart, and
   `add`/`resume` return 409 until an operator lifts the fence
   ([docs/operations.md](docs/operations.md#recovering-a-fenced-profile)).

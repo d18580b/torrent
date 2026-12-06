@@ -74,6 +74,8 @@ use std::time::Instant;
 mod gateway_faults;
 #[path = "vpn_netns_e2e/lost_listener.rs"]
 mod lost_listener;
+#[path = "vpn_netns_e2e/openvpn.rs"]
+mod openvpn;
 
 /// Set in the re-run that is inside the namespace.
 const IN_NAMESPACE: &str = "TORRENTD_TEST_VPN_NETNS_E2E";

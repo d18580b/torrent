@@ -3,10 +3,13 @@
 //! Every 30s, re-reads each profile's tunnel interface IP, asks the kernel
 //! where a packet from that IP, and from each global IPv6 address the
 //! interface holds, would be routed, and — for WireGuard — reads the
-//! age of its latest handshake. If the interface is down, its IP changed, its
+//! age of its latest handshake, or — for OpenVPN — asks openvpn whether it is
+//! connected to its server. If the interface is down, its IP changed, its
 //! traffic no longer routes by the tunnel device, the handshake has gone stale
-//! (a tunnel that keeps its address but has silently died), or a WireGuard
-//! tunnel has never handshaked within the threshold of coming up, the monitor
+//! (a tunnel that keeps its address but has silently died), a WireGuard
+//! tunnel has never handshaked within the threshold of coming up, or openvpn
+//! has not been connected for that threshold (the OpenVPN tunnel that keeps
+//! its address through every reconnect after its server died), the monitor
 //! immediately pauses every torrent in that profile, marks the profile
 //! `VpnDown`, and emits metrics — but does **not** restart the session (the
 //! spec Safety Rule: automatic restart risks a window where traffic routes over
@@ -64,10 +67,17 @@ pub(crate) enum DownReason {
     /// look healthy, and the stale-handshake rule cannot fire because there is
     /// no handshake to age.
     NoHandshake,
+    /// An OpenVPN tunnel whose openvpn has reported itself not connected to
+    /// its server (`RECONNECTING`, `WAIT`, …) on every poll for longer than
+    /// the handshake threshold. Its address and route look healthy: with
+    /// `--persist-tun` the device keeps both while openvpn tries server after
+    /// server, and everything sent into it goes nowhere.
+    Disconnected,
     /// [`PROBE_FAILURES_TO_FENCE`] polls in a row on which a check the
     /// profile's tunnel needs could not run: `ip` could not read its address
-    /// or its route, or `wg` its handshake while the profile had traffic to
-    /// carry (its handshake is judged only then), or its probes did not return
+    /// or its route, `wg` its handshake while the profile had traffic to
+    /// carry (its handshake is judged only then), or openvpn's management
+    /// socket its state, or its probes did not return
     /// within [`PROBE_TIMEOUT`]. Or, written by
     /// [`KillSwitchFence`](crate::fence::KillSwitchFence), that
     /// many kill-switch checks in a row could not run `nft`. One such poll
@@ -77,11 +87,12 @@ pub(crate) enum DownReason {
 }
 
 impl DownReason {
-    pub(crate) const ALL: [DownReason; 5] = [
+    pub(crate) const ALL: [DownReason; 6] = [
         DownReason::IpLostOrChanged,
         DownReason::RouteMismatch,
         DownReason::HandshakeStale,
         DownReason::NoHandshake,
+        DownReason::Disconnected,
         DownReason::ProbeUnavailable,
     ];
 
@@ -91,6 +102,7 @@ impl DownReason {
             DownReason::RouteMismatch => "route_mismatch",
             DownReason::HandshakeStale => "handshake_stale",
             DownReason::NoHandshake => "no_handshake",
+            DownReason::Disconnected => "disconnected",
             DownReason::ProbeUnavailable => "probe_unavailable",
         }
     }
@@ -109,16 +121,22 @@ pub(crate) const PROBE_FAILURES_TO_FENCE: u32 = 3;
 /// (`exec::QUICK`), so a probe left running past this one ends on its own.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// What the WireGuard handshake probe said, as far as the verdict cares.
+/// What the tunnel's liveness probe said, as far as the verdict cares: the
+/// WireGuard handshake's, or openvpn's own account of its connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Handshake {
-    /// Not a WireGuard profile, or the probe could not run: no liveness
-    /// signal, and the verdict rests on the other checks.
+    /// The probe could not run: no liveness signal, and the verdict rests on
+    /// the other checks.
     NoSignal,
-    /// The link is readable and no peer has ever handshaked.
+    /// WireGuard: the link is readable and no peer has ever handshaked.
     Never,
-    /// The most recent handshake was this long ago.
+    /// WireGuard: the most recent handshake was this long ago.
     Age(Duration),
+    /// OpenVPN: openvpn reports itself connected to its server.
+    Connected,
+    /// OpenVPN: openvpn reports any other state, reconnecting or
+    /// negotiating.
+    Disconnected,
 }
 
 /// What the address probe said about the interface's address.
@@ -185,6 +203,11 @@ pub(crate) struct Observation {
     /// there, still needed an operator to undo. A seeding profile with no
     /// peer connected sends only its announces, half an hour apart, and was
     /// fenced between two of them on the time it had carried alone.
+    ///
+    /// For an OpenVPN tunnel, the time since the first poll of the current
+    /// run of polls that found openvpn not connected ([`disconnected_clock`]),
+    /// whatever the profile carries: openvpn pings its server on an idle
+    /// tunnel as on a busy one, so its state says the same of both.
     pub unanswered_for: Duration,
 }
 
@@ -200,7 +223,9 @@ pub(crate) struct Observation {
 ///
 /// The handshake fails only once it has gone unanswered past `max_age`
 /// ([`Observation::unanswered_for`]): an aged or absent handshake on a
-/// profile with nothing to send says nothing about the tunnel.
+/// profile with nothing to send says nothing about the tunnel. An openvpn
+/// that is not connected fails once it has stayed so past `max_age`, which
+/// rides out a reconnect to the same server or the next one.
 pub(crate) fn evaluate(obs: &Observation, max_age: Duration) -> Result<(), DownReason> {
     match (obs.current, obs.expected) {
         (Address::Held(c), Some(x)) if c == x => {}
@@ -215,6 +240,7 @@ pub(crate) fn evaluate(obs: &Observation, max_age: Duration) -> Result<(), DownR
             Err(DownReason::HandshakeStale)
         }
         Handshake::Never if obs.unanswered_for > max_age => Err(DownReason::NoHandshake),
+        Handshake::Disconnected if obs.unanswered_for > max_age => Err(DownReason::Disconnected),
         _ => Ok(()),
     }
 }
@@ -247,6 +273,9 @@ fn seed_baselines(profiles: &ProfileRegistry, metrics: &dyn MetricsSink) {
         // WireGuard only. There is no handshake to probe on an OpenVPN
         // profile, so any constant seeded there would assert a health signal
         // nothing measures — an absent series is honest, a pinned one is not.
+        // (openvpn's own state, the OpenVPN liveness probe, has no series of
+        // its own: a run of polls that cannot read it fences the profile
+        // `probe_unavailable`, which `profile_vpn_fenced_total` counts.)
         // For a WireGuard profile the baseline is 1: the profile's session was
         // built on a tunnel that had just come up, and an alert on
         // `profile_vpn_handshake_probe_ok == 0` should read "no" from a cold
@@ -457,7 +486,40 @@ fn unanswered_clock(
                 now.saturating_duration_since(since).min(age)
             })
         }
-        Handshake::NoSignal => Duration::ZERO,
+        // OpenVPN's states: judged by `disconnected_clock`, never here.
+        Handshake::NoSignal | Handshake::Connected | Handshake::Disconnected => Duration::ZERO,
+    }
+}
+
+/// Advance one OpenVPN profile's clock and read it: the time since the first
+/// poll of the current run of polls that found openvpn not connected
+/// ([`Observation::unanswered_for`]).
+///
+/// `session` is what openvpn reported this poll, `None` where it could not be
+/// asked. A poll that finds it connected ends the run. One that could not ask
+/// leaves the clock where it stands and reads zero, as a failed handshake
+/// probe leaves the WireGuard clock: resetting it there let a probe that
+/// failed now and then hold off the fence for good, and a run of failures
+/// fences `probe_unavailable` on its own.
+///
+/// Not gated on the profile carrying traffic, unlike the WireGuard clock:
+/// openvpn pings its server, and its server it, on an idle tunnel as on a
+/// busy one, and a dead server takes it out of `CONNECTED` either way.
+fn disconnected_clock(
+    clocks: &mut std::collections::HashMap<torrentd_engine::ProfileId, Instant>,
+    id: &torrentd_engine::ProfileId,
+    session: Option<&vpn::OpenvpnSession>,
+    now: Instant,
+) -> Duration {
+    match session {
+        Some(vpn::OpenvpnSession::Connected) => {
+            clocks.remove(id);
+            Duration::ZERO
+        }
+        Some(vpn::OpenvpnSession::Down(_)) => {
+            now.saturating_duration_since(*clocks.entry(id.clone()).or_insert(now))
+        }
+        None => Duration::ZERO,
     }
 }
 
@@ -483,25 +545,37 @@ fn probe_tunnel(iface: &str, is_wg: bool) -> TunnelProbes {
     }
 }
 
+/// Everything one poll's probe task returns for a profile: the
+/// [`TunnelProbes`], a WireGuard link's byte counters, and an OpenVPN
+/// tunnel's session state.
+type Probed = (
+    TunnelProbes,
+    Option<Result<vpn::WireguardTransfer, vpn::HandshakeProbeUnavailable>>,
+    Option<Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable>>,
+);
+
 /// What [`run_with`] reads for a profile whose probe task failed or did not
 /// return within [`PROBE_TIMEOUT`]: every probe it would have made, the byte
-/// counters included, as unavailable, for `cause`. The WireGuard probes carry
-/// `why` (`TimedOut` or `TaskFailed`), so their warns name what happened
-/// rather than a `wg` that could not be run.
+/// counters and openvpn's state included, as unavailable, for `cause`. The
+/// WireGuard and OpenVPN probes carry `why` (`TimedOut` or `TaskFailed`), so
+/// their warns name what happened rather than a `wg` that could not be run or
+/// a socket nobody listened on.
 fn unavailable_probes(
     is_wg: bool,
     cause: String,
     why: vpn::HandshakeProbeUnavailable,
-) -> (
-    TunnelProbes,
-    Option<Result<vpn::WireguardTransfer, vpn::HandshakeProbeUnavailable>>,
-) {
+    why_session: vpn::SessionProbeUnavailable,
+) -> Probed {
     let probes = TunnelProbes {
         ip: Err(vpn::AddrProbeUnavailable { cause }),
         route: None,
         handshake: is_wg.then_some(Err(why)),
     };
-    (probes, is_wg.then_some(Err(why)))
+    (
+        probes,
+        is_wg.then_some(Err(why)),
+        (!is_wg).then_some(Err(why_session)),
+    )
 }
 
 /// Where a packet from each address `iface` sends from would be routed:
@@ -565,6 +639,13 @@ pub(crate) fn host_prober() -> Prober {
 type CounterProber = Arc<
     dyn Fn(&str) -> Result<vpn::WireguardTransfer, vpn::HandshakeProbeUnavailable> + Send + Sync,
 >;
+
+/// How [`run_with`] asks an OpenVPN tunnel's openvpn whether it is connected:
+/// [`vpn::openvpn_session`] over the socket under the state directory,
+/// outside tests. Apart from [`Prober`] for the same reason as
+/// [`CounterProber`].
+type SessionProber =
+    Arc<dyn Fn(&str) -> Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable> + Send + Sync>;
 
 /// Whether a fenced profile's tunnel is healthy enough to lift the fence,
 /// asked when the operator sets the profile online. Blocking: it shells out.
@@ -637,12 +718,15 @@ fn check_span(
 
 /// Watch every vpn profile's tunnel and fence the profile whose tunnel is
 /// lost, until `stop` says the shutdown is about to take the network down.
+/// `state_dir` is where the OpenVPN manager keeps its records, openvpn's
+/// management sockets among them.
 pub async fn run(
     profiles: Arc<ProfileRegistry>,
     state: Arc<StateMap>,
     metrics: Arc<PromSink>,
     handshake_max_age: Duration,
     stop: FencingStopped,
+    state_dir: std::path::PathBuf,
 ) {
     run_with(
         profiles,
@@ -652,13 +736,15 @@ pub async fn run(
         stop,
         host_prober(),
         Arc::new(vpn::wireguard_transfer),
+        Arc::new(move |iface: &str| vpn::openvpn_session(&state_dir, iface)),
     )
     .await;
 }
 
-/// [`run`] with the host probes behind `probe` and `counters`, so a test can
-/// drive the poll loop — the gauges it sets, the clock it keeps, the fence —
-/// without a tunnel, and read what it recorded from any sink.
+/// [`run`] with the host probes behind `probe`, `counters` and `sessions`, so
+/// a test can drive the poll loop — the gauges it sets, the clock it keeps,
+/// the fence — without a tunnel, and read what it recorded from any sink.
+#[allow(clippy::too_many_arguments)]
 async fn run_with(
     profiles: Arc<ProfileRegistry>,
     state: Arc<StateMap>,
@@ -667,12 +753,17 @@ async fn run_with(
     mut stop: FencingStopped,
     probe: Prober,
     counters: CounterProber,
+    sessions: SessionProber,
 ) {
     seed_baselines(&profiles, &*metrics);
     // Per profile: when its current run of polls with torrents to carry
     // began, and when a poll in it first saw its WireGuard tunnel never
     // handshaked. See `Observation::unanswered_for`.
     let mut unanswered: std::collections::HashMap<torrentd_engine::ProfileId, Unanswered> =
+        std::collections::HashMap::new();
+    // Per OpenVPN profile: the first poll of the current run that found
+    // openvpn not connected. See `disconnected_clock`.
+    let mut disconnected: std::collections::HashMap<torrentd_engine::ProfileId, Instant> =
         std::collections::HashMap::new();
     // Per profile: how many polls in a row, ending with the latest, a check
     // its tunnel needs could not run. See `DownReason::ProbeUnavailable`.
@@ -713,6 +804,7 @@ async fn run_with(
                     // after it. The run of unavailable probes starts over
                     // likewise.
                     unanswered.remove(e.id());
+                    disconnected.remove(e.id());
                     unavailable.remove(e.id());
                     return None;
                 }
@@ -727,7 +819,14 @@ async fn run_with(
                     let iface = iface.clone();
                     let probe = probe.clone();
                     let counters = counters.clone();
-                    move || (probe(&iface, is_wg), is_wg.then(|| counters(&iface)))
+                    let sessions = sessions.clone();
+                    move || -> Probed {
+                        (
+                            probe(&iface, is_wg),
+                            is_wg.then(|| counters(&iface)),
+                            (!is_wg).then(|| sessions(&iface)),
+                        )
+                    }
                 });
                 Some(async move {
                     let probed = tokio::time::timeout_at(deadline, task).await;
@@ -745,7 +844,7 @@ async fn run_with(
             // nothing: every probe it would have made is unavailable this
             // poll. Skipping the poll instead left a prober that always
             // failed this way with no check in force and nothing fencing.
-            let (p, transfer_probe) = match probed {
+            let (p, transfer_probe, session_probe) = match probed {
                 Ok(Ok(probed)) => probed,
                 Ok(Err(why)) => {
                     error!(
@@ -758,6 +857,7 @@ async fn run_with(
                         is_wg,
                         format!("the probe task failed: {why}"),
                         vpn::HandshakeProbeUnavailable::TaskFailed,
+                        vpn::SessionProbeUnavailable::TaskFailed,
                     )
                 }
                 Err(_) => {
@@ -773,6 +873,7 @@ async fn run_with(
                         is_wg,
                         format!("the probes did not return within {PROBE_TIMEOUT:?}"),
                         vpn::HandshakeProbeUnavailable::TimedOut,
+                        vpn::SessionProbeUnavailable::TimedOut,
                     )
                 }
             };
@@ -797,9 +898,12 @@ async fn run_with(
             // its handshake is not judged then, so its failure leaves no
             // check off either, and a host whose `wg` cannot run fences an
             // idle or offline-held profile only once it has traffic to carry.
+            // openvpn's state is judged whatever the profile carries, so a
+            // management socket that cannot be read always leaves it off.
             let unchecked = addr_probe.is_err()
                 || matches!(route_probe, Some(Err(_)))
-                || (carrying && matches!(handshake_probe, Some(Err(_))));
+                || (carrying && matches!(handshake_probe, Some(Err(_))))
+                || matches!(session_probe, Some(Err(_)));
             let unavailable_polls = if unchecked {
                 let n = unavailable.entry(profile_id.clone()).or_insert(0);
                 *n = n.saturating_add(1);
@@ -808,8 +912,8 @@ async fn run_with(
                 unavailable.remove(&profile_id);
                 0
             };
-            // Handshake liveness applies to WireGuard only; OpenVPN keeps the
-            // IP-presence check (no cheap equivalent probe).
+            // Liveness is the handshake for WireGuard and openvpn's own state
+            // for OpenVPN; the address and route checks apply to both.
             let labels = [("profile_id", profile_id.as_str())];
             let current = Address::from_probe(&addr_probe);
             match &addr_probe {
@@ -884,10 +988,27 @@ async fn run_with(
                 None
             };
 
-            let handshake = match handshake_age {
-                None => Handshake::NoSignal,
-                Some(None) => Handshake::Never,
-                Some(Some(age)) => {
+            let session = match session_probe {
+                Some(Ok(s)) => Some(s),
+                Some(Err(why)) => {
+                    warn!(
+                        target: "torrentd::vpn_monitor",
+                        profile_id = %profile_id,
+                        vpn_iface = %iface,
+                        reason = why.as_str(),
+                        "openvpn state probe unavailable; whether openvpn is connected to its \
+                         server is not being checked this poll",
+                    );
+                    None
+                }
+                None => None,
+            };
+            let handshake = match (&session, handshake_age) {
+                (Some(vpn::OpenvpnSession::Connected), _) => Handshake::Connected,
+                (Some(vpn::OpenvpnSession::Down(_)), _) => Handshake::Disconnected,
+                (None, None) => Handshake::NoSignal,
+                (None, Some(None)) => Handshake::Never,
+                (None, Some(Some(age))) => {
                     metrics.set_gauge(
                         "profile_vpn_handshake_age_seconds",
                         age.as_secs_f64(),
@@ -921,16 +1042,21 @@ async fn run_with(
                 }
                 None => None,
             };
-            let unanswered_for = unanswered_clock(
-                &mut unanswered,
-                &profile_id,
-                handshake,
-                transfer,
-                carrying,
-                // The runtime's clock, which is the wall clock outside tests
-                // and the one the poll interval is measured on.
-                tokio::time::Instant::now().into_std(),
-            );
+            // The runtime's clock, which is the wall clock outside tests and
+            // the one the poll interval is measured on.
+            let now = tokio::time::Instant::now().into_std();
+            let unanswered_for = if is_wg {
+                unanswered_clock(
+                    &mut unanswered,
+                    &profile_id,
+                    handshake,
+                    transfer,
+                    carrying,
+                    now,
+                )
+            } else {
+                disconnected_clock(&mut disconnected, &profile_id, session.as_ref(), now)
+            };
             let observation = Observation {
                 current,
                 expected: health.tunnel_ip,
@@ -974,6 +1100,7 @@ async fn run_with(
             // lifted before that poll would otherwise keep the clock from
             // before it and be fenced again on the first poll after.
             unanswered.remove(&profile_id);
+            disconnected.remove(&profile_id);
             unavailable.remove(&profile_id);
 
             // `fence` has set `profile_vpn_tunnel_up` to 0 with its mark.
@@ -1002,6 +1129,12 @@ async fn run_with(
                     None => "",
                 },
                 handshake_age_secs = handshake_age.flatten().map(|a| a.as_secs()).unwrap_or_default(),
+                openvpn_state = match &session {
+                    Some(vpn::OpenvpnSession::Connected) => "CONNECTED",
+                    Some(vpn::OpenvpnSession::Down(state)) => state.as_str(),
+                    None => "",
+                },
+                unanswered_secs = unanswered_for.as_secs(),
                 unavailable_polls,
                 torrent_count = paused,
                 "VPN tunnel unhealthy; paused all profile torrents \

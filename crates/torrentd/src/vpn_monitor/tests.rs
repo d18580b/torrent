@@ -750,6 +750,79 @@ fn no_counters() -> CounterProber {
     Arc::new(|_| Err(vpn::HandshakeProbeUnavailable::NoTool))
 }
 
+/// An openvpn state probe for the WireGuard profiles most tests poll, which
+/// never ask it: nobody listening.
+fn no_sessions() -> SessionProber {
+    Arc::new(|_| Err(vpn::SessionProbeUnavailable::Unreachable))
+}
+
+/// An openvpn state probe answering `session` on every poll, and counting
+/// the interfaces it was asked about into `asked`.
+fn reporting(
+    session: Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable>,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+) -> SessionProber {
+    Arc::new(move |iface: &str| {
+        asked.lock().unwrap().push(iface.to_string());
+        session.clone()
+    })
+}
+
+/// `acct_a` as an OpenVPN profile on `tun-acct_a`, bound to 10.2.0.2.
+fn openvpn_entry() -> crate::profile_registry::ProfileEntry {
+    let entry = crate::profile_registry::test_vpn_entry("acct_a", ProfileStatus::Active);
+    let mut config = entry.config.clone();
+    if let torrentd_engine::ProfileNetwork::Vpn {
+        vpn_type,
+        vpn_config,
+        vpn_interface,
+        ..
+    } = &mut config.network
+    {
+        *vpn_type = VpnType::Openvpn;
+        *vpn_config = "/etc/openvpn/acct_a.ovpn".into();
+        *vpn_interface = "tun-acct_a".to_string();
+    }
+    crate::profile_registry::ProfileEntry::new(
+        config,
+        Arc::new(torrentd_engine::MockEngine::new()),
+        ip(2),
+        None,
+        0,
+    )
+}
+
+/// Run the poll loop over [`openvpn_entry`] for `polls` polls, its
+/// openvpn's state read by `sessions`, then shut it down. Every other probe
+/// finds the tunnel healthy. Returns the profile's status and the metrics it
+/// recorded.
+async fn poll_openvpn(
+    state: StateMap,
+    max_age: Duration,
+    probe: Prober,
+    sessions: SessionProber,
+    polls: u32,
+) -> (ProfileStatus, Recorded) {
+    let profiles = Arc::new(ProfileRegistry::new(vec![openvpn_entry()]));
+    let metrics = Recorded::default();
+    let stop = FencingStop::new();
+    let task = tokio::spawn(run_with(
+        profiles.clone(),
+        Arc::new(state),
+        metrics.0.clone(),
+        max_age,
+        stop.subscribe(),
+        probe,
+        Arc::new(|_| panic!("an OpenVPN tunnel has no WireGuard counters to read")),
+        sessions,
+    ));
+    tokio::time::sleep(POLL_INTERVAL * polls + Duration::from_secs(1)).await;
+    assert!(stop.stop(Duration::from_secs(5)).await);
+    task.await.unwrap();
+    let status = profiles.iter().next().unwrap().health().status;
+    (status, metrics)
+}
+
 /// A transfer probe whose `tx` grows by `tx_step` and `rx` by `rx_step`
 /// on each poll.
 fn counting(rx_step: u64, tx_step: u64) -> CounterProber {
@@ -814,6 +887,7 @@ async fn poll_acct_a_counted(
         stop.subscribe(),
         probe,
         counters,
+        no_sessions(),
     ));
     tokio::time::sleep(POLL_INTERVAL * polls + Duration::from_secs(1)).await;
     assert!(stop.stop(Duration::from_secs(5)).await);
@@ -925,6 +999,7 @@ async fn a_tunnel_lost_during_drain_still_fences() {
         stop.subscribe(),
         probe,
         no_counters(),
+        no_sessions(),
     ));
     let entry = profiles.iter().next().unwrap();
     tokio::time::sleep(POLL_INTERVAL + Duration::from_secs(1)).await;
@@ -970,6 +1045,7 @@ async fn a_dropped_fencing_stop_stops_the_monitor() {
         stop.subscribe(),
         scripted(Some(Ok(RouteProbe::ViaTunnel)), Ok(None)),
         no_counters(),
+        no_sessions(),
     ));
     drop(stop);
     tokio::time::timeout(Duration::from_secs(5), task)
@@ -993,6 +1069,7 @@ async fn run_seeds_the_series_and_watches_until_its_stop() {
         metrics.clone(),
         MAX,
         stop.subscribe(),
+        std::path::PathBuf::from("/nonexistent"),
     ));
     // Short of the first poll, so no host probe runs.
     tokio::time::sleep(POLL_INTERVAL / 2).await;
@@ -1047,6 +1124,7 @@ async fn a_healthy_verdict_leaves_a_fence_landed_during_its_probes_reading_down(
         stop.subscribe(),
         probe,
         no_counters(),
+        no_sessions(),
     ));
     tokio::time::sleep(POLL_INTERVAL + Duration::from_secs(1)).await;
     assert!(stop.stop(Duration::from_secs(5)).await);
@@ -1398,6 +1476,7 @@ async fn a_hung_probe_holds_back_no_other_profile() {
         stop.subscribe(),
         probe,
         no_counters(),
+        no_sessions(),
     ));
     let mut entries = profiles.iter();
     let (a, b) = (entries.next().unwrap(), entries.next().unwrap());
@@ -1661,6 +1740,7 @@ async fn a_fence_lifted_before_the_next_poll_restarts_the_no_handshake_clock() {
         stop.subscribe(),
         scripted(Some(Ok(RouteProbe::ViaTunnel)), Ok(None)),
         no_counters(),
+        no_sessions(),
     ));
     let entry = profiles.iter().next().unwrap();
 
@@ -1993,6 +2073,151 @@ fn the_recovery_check_probes_the_tunnel_as_its_type() {
     );
 }
 
+/// An openvpn out of `CONNECTED` past the threshold fences `disconnected`;
+/// at the threshold, or connected however long, it does not; and the
+/// address and the route still outrank it.
+#[test]
+fn an_openvpn_out_of_its_session_past_the_threshold_is_disconnected() {
+    let openvpn = |handshake, unanswered_for| Observation {
+        handshake,
+        unanswered_for,
+        ..healthy()
+    };
+    let past = MAX + Duration::from_secs(1);
+    assert_eq!(
+        evaluate(&openvpn(Handshake::Disconnected, past), MAX),
+        Err(DownReason::Disconnected)
+    );
+    assert_eq!(
+        evaluate(&openvpn(Handshake::Disconnected, MAX), MAX),
+        Ok(())
+    );
+    assert_eq!(
+        evaluate(&openvpn(Handshake::Connected, Duration::MAX), MAX),
+        Ok(())
+    );
+    let moved = Observation {
+        current: held(9),
+        ..openvpn(Handshake::Disconnected, past)
+    };
+    assert_eq!(evaluate(&moved, MAX), Err(DownReason::IpLostOrChanged));
+    let rerouted = Observation {
+        route: Some(RouteProbe::Elsewhere("eth0".to_owned())),
+        ..openvpn(Handshake::Disconnected, past)
+    };
+    assert_eq!(evaluate(&rerouted, MAX), Err(DownReason::RouteMismatch));
+}
+
+/// The disconnected clock runs from the first poll that finds openvpn out
+/// of its session, holds through a poll that could not ask, and ends at
+/// the first poll that finds it connected.
+#[test]
+fn the_disconnected_clock_runs_from_the_first_poll_out_of_session() {
+    let mut clocks = std::collections::HashMap::new();
+    let id = torrentd_engine::ProfileId::new("acct_a");
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let down = vpn::OpenvpnSession::Down("RECONNECTING".to_string());
+    let up = vpn::OpenvpnSession::Connected;
+    let mut read = |session: Option<&vpn::OpenvpnSession>, s| {
+        disconnected_clock(&mut clocks, &id, session, at(s)).as_secs()
+    };
+    assert_eq!(read(Some(&up), 0), 0);
+    assert_eq!(read(Some(&down), 30), 0, "the first poll out starts it");
+    assert_eq!(read(Some(&down), 60), 30);
+    assert_eq!(read(None, 90), 0, "a poll that could not ask reads zero");
+    assert_eq!(read(Some(&down), 120), 90, "and left the clock running");
+    assert_eq!(read(Some(&up), 150), 0);
+    assert_eq!(read(Some(&down), 180), 0, "a reconnect started it over");
+    assert_eq!(read(Some(&down), 210), 30);
+}
+
+/// The acceptance test for a dead OpenVPN server: the tunnel keeps its
+/// address and its route, which is all the monitor used to check, while
+/// openvpn reports itself reconnecting. With nothing that can send in the
+/// profile it is fenced all the same, once the threshold has passed (the
+/// fourth poll's 90 s, not the third's 60 s), and only the openvpn state
+/// probe is asked, on the profile's interface. Before the state was read
+/// this profile stayed up for good.
+#[tokio::test(start_paused = true)]
+async fn the_poll_loop_fences_an_openvpn_tunnel_whose_server_has_gone() {
+    let max_age = Duration::from_secs(60);
+    let healthy = || scripted(Some(Ok(RouteProbe::ViaTunnel)), Ok(None));
+    let reconnecting = || Ok(vpn::OpenvpnSession::Down("RECONNECTING".to_string()));
+
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (status, exported) = poll_openvpn(
+        StateMap::new(),
+        max_age,
+        healthy(),
+        reporting(reconnecting(), asked.clone()),
+        3,
+    )
+    .await;
+    assert_eq!(status, ProfileStatus::Active, "{exported}");
+    assert_eq!(*asked.lock().unwrap(), ["tun-acct_a"; 3]);
+
+    let (status, exported) = poll_openvpn(
+        StateMap::new(),
+        max_age,
+        healthy(),
+        reporting(reconnecting(), Arc::default()),
+        4,
+    )
+    .await;
+    assert_eq!(status, ProfileStatus::VpnDown, "{exported}");
+    assert!(fenced_once_for(&exported, "disconnected"), "{exported}");
+    assert_eq!(exported.gauge("profile_vpn_tunnel_up"), Some(0.0));
+    // No WireGuard series for an OpenVPN profile.
+    assert_eq!(exported.gauge("profile_vpn_handshake_probe_ok"), None);
+
+    let (status, exported) = poll_openvpn(
+        StateMap::new(),
+        max_age,
+        healthy(),
+        reporting(Ok(vpn::OpenvpnSession::Connected), Arc::default()),
+        8,
+    )
+    .await;
+    assert_eq!(status, ProfileStatus::Active, "connected: {exported}");
+}
+
+/// A management socket nobody answers on is no verdict on the tunnel, but
+/// a run of them leaves it with no liveness check, and fences
+/// `probe_unavailable` as any run of probes that cannot run does.
+#[tokio::test(start_paused = true)]
+async fn an_openvpn_state_probe_that_cannot_run_fences_after_a_run_of_polls() {
+    let healthy = || scripted(Some(Ok(RouteProbe::ViaTunnel)), Ok(None));
+    let unreachable = || {
+        reporting(
+            Err(vpn::SessionProbeUnavailable::Unreachable),
+            Arc::default(),
+        )
+    };
+    let (status, exported) = poll_openvpn(
+        StateMap::new(),
+        MAX,
+        healthy(),
+        unreachable(),
+        PROBE_FAILURES_TO_FENCE - 1,
+    )
+    .await;
+    assert_eq!(status, ProfileStatus::Active, "{exported}");
+    let (status, exported) = poll_openvpn(
+        StateMap::new(),
+        MAX,
+        healthy(),
+        unreachable(),
+        PROBE_FAILURES_TO_FENCE,
+    )
+    .await;
+    assert_eq!(status, ProfileStatus::VpnDown, "{exported}");
+    assert!(
+        fenced_once_for(&exported, "probe_unavailable"),
+        "{exported}"
+    );
+}
+
 mod props {
     use proptest::prelude::*;
 
@@ -2023,6 +2248,8 @@ mod props {
             Just(Handshake::NoSignal),
             Just(Handshake::Never),
             secs().prop_map(Handshake::Age),
+            Just(Handshake::Connected),
+            Just(Handshake::Disconnected),
         ]
     }
 
@@ -2111,7 +2338,10 @@ mod props {
             } else {
                 let handshake_only = matches!(
                     verdict,
-                    Ok(()) | Err(DownReason::HandshakeStale) | Err(DownReason::NoHandshake)
+                    Ok(())
+                        | Err(DownReason::HandshakeStale)
+                        | Err(DownReason::NoHandshake)
+                        | Err(DownReason::Disconnected)
                 );
                 prop_assert!(handshake_only, "{:?} gave {:?}", obs, verdict);
             }
