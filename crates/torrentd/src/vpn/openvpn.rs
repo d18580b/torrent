@@ -254,7 +254,7 @@ fn management_socket(run_dir: &Path, iface: &str) -> PathBuf {
 /// peers have all gone sends with nothing answering through a healthy
 /// tunnel too.
 pub fn session(run_dir: &Path, iface: &str) -> Result<Session, SessionProbeUnavailable> {
-    use std::io::Read as _;
+    use std::io::BufRead as _;
     use std::io::Write as _;
     let mut stream = std::os::unix::net::UnixStream::connect(management_socket(run_dir, iface))
         .map_err(|_| SessionProbeUnavailable::Unreachable)?;
@@ -262,16 +262,33 @@ pub fn session(run_dir: &Path, iface: &str) -> Result<Session, SessionProbeUnava
         .set_read_timeout(Some(exec::QUICK))
         .and_then(|()| stream.set_write_timeout(Some(exec::QUICK)))
         .map_err(|_| SessionProbeUnavailable::Io)?;
-    // `quit` has openvpn close the connection once it has answered `state`,
-    // so the answer ends where the stream does.
     stream
-        .write_all(b"state\nquit\n")
+        .write_all(b"state\n")
         .map_err(|_| SessionProbeUnavailable::Io)?;
-    let mut answer = Vec::new();
-    stream
-        .read_to_end(&mut answer)
-        .map_err(|_| SessionProbeUnavailable::Io)?;
-    parse_state(&String::from_utf8_lossy(&answer))
+    // Read to the answer's `END` before saying `quit`: openvpn drops what it
+    // has not yet written when a client quits, so a `quit` sent with the
+    // question cut the answer off after the banner.
+    let mut answer = String::new();
+    let mut lines = std::io::BufReader::new(&stream).lines();
+    loop {
+        match lines.next() {
+            Some(Ok(line)) => {
+                let end = line.trim() == "END";
+                answer.push_str(&line);
+                answer.push('\n');
+                if end {
+                    break;
+                }
+            }
+            // A stream that ends before `END` is parsed as far as it got.
+            None => break,
+            Some(Err(_)) => return Err(SessionProbeUnavailable::Io),
+        }
+    }
+    // ignore-result: the answer is in hand; a `quit` that does not arrive
+    // only leaves openvpn to notice the closed socket itself.
+    let _ = (&stream).write_all(b"quit\n");
+    parse_state(&answer)
 }
 
 /// [`session`]'s reading of openvpn's answer to `state`: a banner and any
