@@ -53,6 +53,20 @@ fn the_carve_outs_render_ahead_of_the_drop() {
     assert!(!no_port.dns_exempt() && cluster().dns_exempt());
 }
 
+/// The resolvers `vpn check` lists as let out are the ones named, sorted,
+/// and none where none is named.
+#[test]
+fn the_resolvers_let_out_are_the_named_ones_sorted() {
+    let named = Carveouts::new(
+        None,
+        &[],
+        &["fd00:43::a".parse().unwrap(), "10.43.0.10".parse().unwrap()],
+    );
+    let listed: Vec<String> = named.dns_servers().map(ToString::to_string).collect();
+    assert_eq!(listed, ["10.43.0.10", "fd00:43::a"]);
+    assert_eq!(Carveouts::default().dns_servers().count(), 0);
+}
+
 /// What the carve-outs let out, and everything beside them they do not: the
 /// API port by another interface, another port by the named one, a UDP
 /// packet from the API port, port 53 to an unnamed address, another port to

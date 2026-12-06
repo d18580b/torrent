@@ -2358,6 +2358,7 @@ fn an_ipv6_fence_against_real_nft() {
 }
 
 mod carveouts;
+mod host;
 
 mod props {
     use std::fmt::Debug;

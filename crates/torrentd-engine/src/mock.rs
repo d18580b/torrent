@@ -215,6 +215,11 @@ impl From<&AddParams> for AddParamsSummary {
     }
 }
 
+/// How long [`HeldCall::wait_entered`] waits for its call: far above the
+/// milliseconds a call the code makes takes to reach, and far below the
+/// per-mutant time limit cargo-mutants sets.
+pub const HELD_CALL_BOUND: Duration = Duration::from_secs(30);
+
 /// A call [`MockEngine::hold_next`] parked. Dropping it releases the call.
 #[derive(Debug)]
 pub struct HeldCall {
@@ -223,11 +228,21 @@ pub struct HeldCall {
 }
 
 impl HeldCall {
-    /// Block until the held call has been reached.
+    /// Block until the held call has been reached, panicking where it is not
+    /// within [`HELD_CALL_BOUND`]. Unbounded, code that never makes the call
+    /// (a mutant that pauses nothing, or a thread that already panicked)
+    /// hung the test until cargo-mutants' time limit, which reports the
+    /// mutant as timed out rather than caught.
     pub fn wait_entered(&self) {
-        self.entered
-            .recv()
-            .expect("the engine was dropped before the held call was reached");
+        match self.entered.recv_timeout(HELD_CALL_BOUND) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the held call was not reached within {HELD_CALL_BOUND:?}")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the engine was dropped before the held call was reached")
+            }
+        }
     }
 
     /// Let the held call go on.

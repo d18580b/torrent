@@ -157,4 +157,81 @@ mod tests {
         let distinct = |path: &Path| Ok(conf(&format!("{}:51820", path.display())));
         assert!(shared_endpoint_hosts(&cfg.profile, distinct).is_empty());
     }
+
+    /// The fields of every warning logged while it is the default
+    /// subscriber, each as `name=value`.
+    #[derive(Clone, Default)]
+    struct Warnings(std::sync::Arc<parking_lot::Mutex<Vec<Vec<String>>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(Vec<String>);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.0.push(format!("{}={v:?}", f.name()));
+                }
+            }
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut fields = Fields(Vec::new());
+                event.record(&mut fields);
+                self.0.lock().push(fields.0);
+            }
+        }
+    }
+
+    /// The boot's warning reads each profile's config from disk and names
+    /// the shared server and the profiles sharing it, once; configs naming
+    /// different servers warn of nothing.
+    #[test]
+    fn the_boot_warns_once_of_configs_on_disk_naming_one_endpoint() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, endpoint: &str| {
+            let path = dir.path().join(format!("{name}.conf"));
+            std::fs::write(
+                &path,
+                format!(
+                    "[Interface]\nPrivateKey = k\nAddress = 10.2.0.2/32\n\n\
+                     [Peer]\nPublicKey = p\nAllowedIPs = 0.0.0.0/0\nEndpoint = {endpoint}\n"
+                ),
+            )
+            .unwrap();
+            path.display().to_string()
+        };
+        let profile = |id: &str, iface: &str, n: u8, conf: &str| {
+            vpn(id, iface, n).replace(&format!("/etc/wireguard/{iface}.conf"), conf)
+        };
+        let shared = cfg_with(
+            dir.path(),
+            &[
+                profile("acct_a", "wg-a", 1, &write("a", "one.example.net:51820")),
+                profile("acct_b", "wg-b", 2, &write("b", "one.example.net:443")),
+            ],
+        );
+        let apart = cfg_with(
+            dir.path(),
+            &[
+                profile("acct_a", "wg-a", 1, &write("c", "one.example.net:51820")),
+                profile("acct_b", "wg-b", 2, &write("d", "two.example.net:51820")),
+            ],
+        );
+
+        let warnings = Warnings::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+        warn_if_exits_are_shared(&shared.profile);
+        warn_if_exits_are_shared(&apart.profile);
+        let logged = warnings.0.lock().clone();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(
+            logged[0].contains(&"vpn_endpoint=one.example.net".to_string())
+                && logged[0].contains(&"profiles=acct_a, acct_b".to_string()),
+            "{logged:?}",
+        );
+    }
 }

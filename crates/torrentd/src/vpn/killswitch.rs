@@ -244,13 +244,23 @@ impl TableLock {
 /// apart, so an entry that a concurrent fork or exit hid for an instant does
 /// not turn the message into "another process".
 fn socket_holder(name: &str) -> Option<(u32, String)> {
+    retry_lookup(
+        || find_socket_holder(name),
+        || std::thread::sleep(std::time::Duration::from_millis(2)),
+    )
+}
+
+/// [`socket_holder`]'s retry: `find` up to five times, with `pause` between
+/// one attempt and the next and none after the last, returning the first
+/// answer found.
+fn retry_lookup<T>(mut find: impl FnMut() -> Option<T>, mut pause: impl FnMut()) -> Option<T> {
     const ATTEMPTS: u32 = 5;
     for attempt in 1..=ATTEMPTS {
-        if let Some(holder) = find_socket_holder(name) {
-            return Some(holder);
+        if let Some(found) = find() {
+            return Some(found);
         }
         if attempt < ATTEMPTS {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            pause();
         }
     }
     None
