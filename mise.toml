@@ -271,13 +271,26 @@ run = [
 # (crates/torrentd/tests/upgrade.rs). The release's own tarball is fetched,
 # checked against the digest its SHA256SUMS published, and unpacked under
 # target/upgrade-from, where a finished fetch is kept. The release ships
-# x86_64 only, so this runs there. One test at a time, for test-daemon's
-# reason. TORRENTD_REQUIRE_USERNS=1 makes the overlayfs test fail rather than
-# skip where no user namespace can be made; the CI job sets it.
+# x86_64 only, so on any other machine this task says so and skips, since
+# verify and test-all run it there too; under CI (CI set) that skip is a
+# failure instead, so a runner that moves off x86_64 cannot quietly drop the
+# test. One test at a time, for test-daemon's reason.
+# TORRENTD_REQUIRE_USERNS=1 makes the overlayfs test fail rather than skip
+# where no user namespace can be made; the CI job sets it.
 [tasks.test-upgrade]
 description = "Layer 3: state the v0.2.0 release made, booted by this build"
 run = '''
 set -eu
+arch=$(uname -m)
+if [ "$arch" != x86_64 ]; then
+  msg="test-upgrade needs x86_64: v0.2.0 shipped torrentd for x86_64 only, and this machine is $arch"
+  if [ -n "${CI:-}" ]; then
+    echo "::error::$msg"
+    exit 1
+  fi
+  echo "skipping: $msg" >&2
+  exit 0
+fi
 name=torrent-0.2.0-x86_64-unknown-linux-gnu
 sha=274ab57f4bce9dcd722c112880d683904a880016545f799a8150ec6b92a892d7
 url=https://github.com/d18580b/torrent/releases/download/v0.2.0/$name.tar.gz
