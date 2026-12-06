@@ -238,10 +238,13 @@ fn unescape_hex(s: &str) -> String {
 }
 
 /// A scripted UDP tracker (BEP 15) on loopback, which answers every connect
-/// and, by `refuse`, answers each announce or fails it.
+/// and, by `refuse`, answers each announce or fails it. Once
+/// [`UdpTracker::go_silent`] it still records each announce, and answers
+/// nothing.
 struct UdpTracker {
     port: u16,
     announces: Arc<Mutex<Vec<Announce>>>,
+    silent: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -254,7 +257,12 @@ impl UdpTracker {
         let port = socket.local_addr().unwrap().port();
         let announces = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (record, stopping) = (Arc::clone(&announces), Arc::clone(&stop));
+        let silent = Arc::new(AtomicBool::new(false));
+        let (record, stopping, quiet) = (
+            Arc::clone(&announces),
+            Arc::clone(&stop),
+            Arc::clone(&silent),
+        );
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
             while !stopping.load(Ordering::SeqCst) {
@@ -297,14 +305,22 @@ impl UdpTracker {
                     }
                     _ => continue,
                 };
-                let _ = socket.send_to(&reply, from);
+                if !quiet.load(Ordering::SeqCst) {
+                    let _ = socket.send_to(&reply, from);
+                }
             }
         });
         Self {
             port,
             announces,
+            silent,
             stop,
         }
+    }
+
+    /// Answer nothing from now on, connects included.
+    fn go_silent(&self) {
+        self.silent.store(true, Ordering::SeqCst);
     }
 
     fn url(&self) -> String {
@@ -651,26 +667,55 @@ fn a_udp_tracker_is_announced_to_and_its_refusal_reported() {
     daemon.assert_one_line_for(2);
     daemon.assert_seeding(&refused);
 
-    // Paused rather than stopped with the daemon: a session that is closing
-    // loses its UDP `stopped` announce.
-    let (code, body) = http(
-        &daemon.addr,
-        "POST",
-        &format!("/v1/torrents/{ih}/pause"),
-        None,
+    // Stopped with the daemon, after a peer has taken a block: the `stopped`
+    // announce goes out before the session's UDP sockets close (#843), and
+    // carries what the run uploaded.
+    assert_eq!(
+        fetch_block(daemon.listen_port, &ih),
+        payload_of("udp"),
+        "the block served is the payload"
     );
-    assert!((200..300).contains(&code), "{code} {body}");
-    poll("the stopped announce", Duration::from_secs(20), || {
-        (accepts.announces().len() >= 2).then_some(())
-    });
     daemon.stop();
     let seen: Vec<_> = accepts
         .announces()
         .into_iter()
         .map(|a| (a.infohash, a.event, a.uploaded, a.downloaded, a.left))
         .collect();
-    let expected = |event: &str| (ih.clone(), event.to_owned(), 0, 0, 0);
-    assert_eq!(seen, [expected("started"), expected("stopped")]);
+    let expected = |event: &str, uploaded| (ih.clone(), event.to_owned(), uploaded, 0, 0);
+    assert_eq!(
+        seen,
+        [expected("started", 0), expected("stopped", PIECE as u64)]
+    );
+}
+
+/// A UDP tracker that never answers the `stopped` announce does not hold the
+/// daemon's stop past libtorrent's `stop_tracker_timeout` (5 s): the announce
+/// is sent, and the daemon exits without its answer.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_udp_tracker_that_never_answers_stopped_does_not_hold_the_stop() {
+    /// `stop_tracker_timeout`, which bounds the wait for `stopped` answers,
+    /// and what a stop with no tracker to wait for may take besides it.
+    const STOP_TRACKER_TIMEOUT: Duration = Duration::from_secs(5);
+    const REST_OF_THE_STOP: Duration = Duration::from_secs(5);
+    let tracker = UdpTracker::new(None);
+    let mut daemon = Daemon::spawn("");
+    let ih = daemon.seed("udp-silent", &tracker.url());
+    daemon.wait_tracker(&ih, "working", Duration::from_secs(20));
+    tracker.go_silent();
+    let stopping = Instant::now();
+    daemon.stop();
+    let took = stopping.elapsed();
+    let events: Vec<_> = tracker.announces().into_iter().map(|a| a.event).collect();
+    assert_eq!(
+        events,
+        ["started", "stopped"],
+        "the stopped announce is sent"
+    );
+    assert!(
+        took < STOP_TRACKER_TIMEOUT + REST_OF_THE_STOP,
+        "the stop took {took:?} waiting on a tracker that never answers"
+    );
 }
 
 /// A tracker that has unregistered every torrent: each reads as failed,

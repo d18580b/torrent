@@ -513,11 +513,14 @@ mod tests {
             matches!((closed, paused), (Some(c), Some(p)) if c < p),
             "{calls:?}"
         );
+        // The host session is paused only by the shutdown drain, which pauses
+        // every session (#843); its sockets are left open.
         assert!(
             !host
                 .calls()
                 .iter()
-                .any(|c| matches!(c, RecordedCall::PauseSession)),
+                .any(|c| matches!(c, RecordedCall::ApplySettings(s)
+                    if s.listen_interfaces.as_deref() == Some(""))),
             "the host session is not the one fenced"
         );
     }

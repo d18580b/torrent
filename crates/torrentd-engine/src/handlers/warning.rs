@@ -142,6 +142,8 @@ pub const TRACKER_KINDS: &[&str] = &["error", "reply", "warning", "scrape_failed
 /// - `aborted`: the announce was cancelled (see `Alert::TrackerError`).
 /// - `fenced`: the VPN monitor fenced the profile, which pauses every torrent
 ///   in it at once, before the next state update says so.
+/// - `shutdown`: the shutdown drain has paused every session (see
+///   `StateMap::begin_shutdown`), and posts no state update that would say so.
 /// - `paused`: the last state update showed the torrent paused.
 /// - `removed`: the torrent is gone, so the handle carried no info-hash, or
 ///   the state map no longer holds it for this profile and handle (an entry
@@ -163,6 +165,9 @@ fn stop_cause(
     }
     if ctx.profile_fenced.is_some_and(|f| f(&ctx.profile_id)) {
         return Some("fenced");
+    }
+    if ctx.state.is_shutting_down() {
+        return Some("shutdown");
     }
     let Some(ih) = hdr.infohash else {
         return Some("removed");

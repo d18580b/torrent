@@ -10,6 +10,7 @@ use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -344,6 +345,9 @@ pub struct StateMap {
     /// not whichever torrent the profile adds under the info-hash next, so
     /// that add's first save must not be skipped for finding it.
     stale_resume_files: Mutex<HashSet<(ProfileId, InfoHash)>>,
+    /// Set once the shutdown drain has begun stopping every session; see
+    /// [`Self::begin_shutdown`]. Never cleared: the daemon exits after it.
+    shutting_down: AtomicBool,
 }
 
 impl Default for StateMap {
@@ -355,6 +359,7 @@ impl Default for StateMap {
             retry_heap: Mutex::new(BinaryHeap::new()),
             removals: Mutex::new(HashMap::new()),
             stale_resume_files: Mutex::new(HashSet::new()),
+            shutting_down: AtomicBool::new(false),
         }
     }
 }
@@ -627,6 +632,19 @@ impl StateMap {
         self.stale_resume_files
             .lock()
             .remove(&(profile.clone(), *ih))
+    }
+
+    /// Record that the shutdown drain is stopping every session, so every
+    /// torrent from here on is stopping too, whatever phase its last state
+    /// update showed. The drain posts no state updates, so nothing else would
+    /// say so to a handler that asks why a tracker announce failed.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Self::begin_shutdown`] has been called.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     pub fn get(&self, ih: &InfoHash) -> Option<TorrentState> {

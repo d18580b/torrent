@@ -103,6 +103,11 @@ pub(super) fn run_shutdown(
 
     let stop_at = started + deadline;
 
+    // Before the pause, so a `stopped` announce that fails while the drain
+    // runs is counted as a stop rather than as the tracker's failure.
+    state.begin_shutdown();
+    stop_announcing(source);
+
     // Drain whatever's pending so the resume queue is in a known state. A pop
     // is capped at `MAX_ALERTS_PER_POP`, so one drain may leave a backlog;
     // keep draining while it comes back non-empty, bounded by the deadline.
@@ -208,6 +213,34 @@ pub(super) fn run_shutdown(
     // here was emitted as the process exited, so no scrape ever saw it. The
     // daemon persists this through `AlertLoopHandle::unsaved_at_shutdown`.
     outstanding
+}
+
+/// Pause every profile's session, so each torrent sends its trackers
+/// `stopped` now, while the drain runs, rather than only once the session is
+/// destroyed after it. The destroy pauses the session too and waits for the
+/// announces still in flight, but for at most `stop_tracker_timeout`; a large
+/// pool's announces fit in the drain where they would not fit in that.
+///
+/// A paused session serves no peer, so nothing uploads after the drain has
+/// begun, and the counters a `stopped` announce carries are the run's final
+/// ones. A session already paused, a fenced profile's, announces nothing
+/// again. A pause that fails is logged and the drain goes on: the destroy
+/// still sends the announces.
+fn stop_announcing(source: &Arc<dyn AlertSource>) {
+    for profile in source.profiles() {
+        let Some(engine) = source.engine_for(&profile) else {
+            continue;
+        };
+        if let Err(e) = engine.pause_session() {
+            warn!(
+                target: "torrentd_engine::alert_loop",
+                profile_id = %profile,
+                error.cause = %e,
+                "shutdown: could not pause the session; its trackers hear `stopped` only \
+                 once it closes",
+            );
+        }
+    }
 }
 
 /// Dispatch one `source.drain()`; true when it returned any alert.

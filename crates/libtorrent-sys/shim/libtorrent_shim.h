@@ -198,8 +198,11 @@ lt_session* lt_session_create_with_state(const char* settings_json,
                                          const uint8_t* state_buf, size_t state_len,
                                          char* err_out, int err_len);
 
-/* Free every alert payload still queued, then destroy the session, which
- * blocks while libtorrent shuts it down. A no-op on NULL. `s` is invalid
+/* Pause the session, which sends every torrent's tracker `stopped` announces
+ * while its sockets are open, and wait until none is in flight or
+ * `stop_tracker_timeout` has passed. Then free every alert payload still
+ * queued, and destroy the session, which blocks while libtorrent shuts it
+ * down. A no-op on NULL. `s` is invalid
  * afterwards, and so is every lt_handle it issued. */
 void        lt_session_destroy(lt_session* s);
 
