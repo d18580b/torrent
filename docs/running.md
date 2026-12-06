@@ -1448,8 +1448,11 @@ sudo systemd-run --pipe --wait -p User=torrentd \
 **Signals:** `SIGHUP` reloads the six keys the
 [README lists as reloadable](../README.md#http-api); every other key takes a
 restart.
-`SIGTERM` drains resume data (`shutdown_drain_secs`, default 60s), persists session state, brings
-tunnels down, and exits.
+`SIGTERM` pauses every session, which sends each tracker, HTTP or UDP, its
+`stopped` announce; drains resume data (`shutdown_drain_secs`, default 60s);
+persists session state; closes each session once its `stopped` announces are
+answered or 5 s (libtorrent's `stop_tracker_timeout`) have passed; brings
+tunnels down; and exits.
 
 `POST /v1/config/reload` does what `SIGHUP` does, over HTTP, for a caller that
 has no way to signal the process — a container without `kill`, or a remote
