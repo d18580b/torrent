@@ -351,7 +351,7 @@ printf '%s\n' "$recipe" > "$root/stamp"
 '''
 
 [tasks.test-netns]
-description = "Real-kernel VPN tests: nft, WireGuard and the daemon in private network namespaces"
+description = "Real-kernel VPN tests: nft, WireGuard, OpenVPN and the daemon in private network namespaces"
 run = '''
 set -eu
 mise run netns-tools

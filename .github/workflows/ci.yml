@@ -372,7 +372,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           system-deps: 'true'
-          extra-packages: nftables wireguard-tools iproute2 util-linux
+          # openvpn and openssl for the OpenVPN client and server test.
+          extra-packages: nftables wireguard-tools iproute2 util-linux openvpn openssl
           cache-prefix: cargo-netns
 
       - uses: ./.github/actions/native-cache
@@ -387,12 +388,14 @@ jobs:
       # machine, so `target/` and the caches stay the runner's to save.
       # This is the runner's own host setup, not a check, so it stays here
       # rather than in a mise task a developer could run on their machine.
-      - name: Allow unprivileged user namespaces, and load wireguard
+      - name: Allow unprivileged user namespaces, and load wireguard and tun
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          sudo modprobe -a wireguard nf_tables veth
+          sudo modprobe -a wireguard nf_tables veth tun
+          openvpn --version | head -n 1
+          ls -l /dev/net/tun
           # The e2e mounts a tmpfs of its own over this; it has to exist.
           sudo install -d -m 0700 /etc/wireguard
           nft --version
