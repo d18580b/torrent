@@ -474,14 +474,15 @@ impl VerifyQueue {
 
     /// Release the record entries of held adds whose check ended, at most
     /// once every [`HOLDS_FLUSH_INTERVAL`] while held adds remain, and at
-    /// once when none does.
+    /// once when none does or `force` is set.
     ///
     /// The record is rewritten whole on each change, so releasing each check
     /// as it ended rewrote a file naming every waiting torrent once per check:
     /// quadratic over a `torrent_dir` of thousands. An entry released late
-    /// costs only a restart in between, which loads its torrent paused and
-    /// checks it again in turn.
-    fn flush_ended_holds(&self, ended: Vec<(ProfileId, libtorrent_safe::InfoHash)>) {
+    /// costs a restart in between, which loads its torrent paused and checks
+    /// it again in turn, so a graceful stop writes them all
+    /// ([`Self::release_ended_holds_at_shutdown`]).
+    fn flush_ended_holds(&self, ended: Vec<(ProfileId, libtorrent_safe::InfoHash)>, force: bool) {
         let mut pending = self.ended_holds.lock();
         pending.extend(ended);
         if pending.is_empty() {
@@ -494,7 +495,7 @@ impl VerifyQueue {
                 .iter()
                 .any(|(r, _)| r.held_by.is_some());
         let mut last = self.holds_flushed.lock();
-        if !idle && last.elapsed() < HOLDS_FLUSH_INTERVAL {
+        if !force && !idle && last.elapsed() < HOLDS_FLUSH_INTERVAL {
             return;
         }
         *last = std::time::Instant::now();
@@ -507,6 +508,19 @@ impl VerifyQueue {
         for (profile, ihs) in by_profile {
             self.release_holds(&profile, ihs);
         }
+    }
+
+    /// The daemon is stopping: free the slots of the checks `state` shows
+    /// ended, and write the release of every held add whose check ended now,
+    /// rather than at the next [`HOLDS_FLUSH_INTERVAL`] the stop never
+    /// reaches. An entry left in the record loads its torrent paused at the
+    /// next boot, where it waits for a check slot again and announces only
+    /// once that check ends. Run before the sessions close, while `state`
+    /// still holds every loaded torrent: one missing from it reads as
+    /// removed, which also releases its entry.
+    pub fn release_ended_holds_at_shutdown(&self, state: &torrentd_engine::StateMap) {
+        worker::retire_checking(self, state, RECHECK_EXPIRY);
+        self.flush_ended_holds(Vec::new(), true);
     }
 
     /// Forget a held add whose add failed: its entry in the record, written

@@ -908,7 +908,7 @@ pub(super) fn retire_checking(q: &VerifyQueue, state: &StateMap, expiry: Duratio
     for (ih, started) in ended {
         q.await_recheck_verdict(ih, started);
     }
-    q.flush_ended_holds(released);
+    q.flush_ended_holds(released, false);
 }
 
 /// Whether libtorrent has error-paused a torrent whose re-hash started, as a

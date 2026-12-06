@@ -1277,6 +1277,9 @@ impl DaemonHandle {
             crate::http::healthz::run_runtime_tick(Arc::clone(&runtime_tick)),
         );
 
+        // Kept for the stop, which writes the held adds whose check ended.
+        let (stop_checks, stop_state) = (Arc::clone(&checks), Arc::clone(&state));
+
         let trusted_proxies = crate::http::forwarded::TrustedProxies::parse(&cfg.trusted_proxies)
             .expect("validated at startup");
         let app_state = AppState {
@@ -1404,6 +1407,14 @@ impl DaemonHandle {
         // exists to prevent. Applies stop at their next step boundary; a scan
         // or drift check runs to its end or to this bound.
         wait_for_pool_work(&work, POOL_WORK_DRAIN).await;
+
+        // The record of held adds releases a torrent whose check ended at
+        // most once a minute while others wait, and the verify queue's task
+        // just returns on the shutdown signal: without this write the next
+        // boot loads every add checked since the last one paused, and holds
+        // each for a check slot again (#844). Before the alert loop stops,
+        // while the state map still reads every torrent the sessions hold.
+        stop_checks.release_ended_holds_at_shutdown(&stop_state);
         sd_notify::status("draining resume data");
 
         // Trigger alert-loop shutdown and join (saves all resume data). If the
