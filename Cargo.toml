@@ -9,6 +9,9 @@ members = [
     "crates/torrentd-bench",
     "crates/torrentctl",
 ]
+# The cargo-fuzz targets build on nightly with libFuzzer's instrumentation,
+# from their own lockfile; `mise run fuzz` builds them.
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2021"

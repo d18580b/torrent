@@ -1,0 +1,74 @@
+# Coverage-guided fuzz targets (cargo-fuzz, libFuzzer under AddressSanitizer)
+# for the parsers that read input the daemon did not write. Not a workspace
+# member (the root Cargo.toml excludes it): cargo-fuzz builds it on nightly
+# with its own instrumentation flags, and nothing else should.
+#
+#   mise run fuzz                      # every target, 30 s each (CI's run)
+#   mise run fuzz dns_answer 600       # one target, ten minutes
+#
+# The parsers are compiled from their own source files by path (src/lib.rs),
+# so a target fuzzes exactly the code the daemon runs, and none of them
+# drags in libtorrent.
+[package]
+name = "torrentd-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own, so cargo never takes it for a member of whatever
+# workspace encloses the checkout (a linked worktree inside another
+# checkout's directory, say); the root Cargo.toml excludes it as well.
+[workspace]
+members = ["."]
+
+[lib]
+path = "src/lib.rs"
+test = false
+doc = false
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+# forwarded.rs reads a `kynos::http::HeaderMap`; the workspace pins this
+# release. `openapi31` is the one feature kynos refuses to build without.
+kynos = { version = "=0.6.2", default-features = false, features = ["openapi31"] }
+# dns.rs and fastresume.rs derive their errors with it.
+thiserror = "2"
+
+[[bin]]
+name = "resume_hints"
+path = "fuzz_targets/resume_hints.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_answer"
+path = "fuzz_targets/dns_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forwarded"
+path = "fuzz_targets/forwarded.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openvpn_directives"
+path = "fuzz_targets/openvpn_directives.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wireguard_config"
+path = "fuzz_targets/wireguard_config.rs"
+test = false
+doc = false
+bench = false
