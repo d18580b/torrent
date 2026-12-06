@@ -1,0 +1,58 @@
+name: Fuzz
+
+# The fuzz targets (fuzz/, `mise run fuzz`), nightly and for longer than CI's
+# 30 seconds each: 20 minutes a target, on a corpus kept between runs, so each
+# night starts where the last one stopped. A panic, a failed assertion or a
+# sanitizer report fails the run, and the input that caused it is uploaded;
+# once the parser is fixed, that input goes in fuzz/seeds/<target>, which
+# every run, CI's included, replays.
+#
+# These jobs provision the way ci.yml's do; its header comments apply here.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: fuzz untrusted-input parsers (20 min each)
+    runs-on: ubuntu-24.04
+    # Five targets at 20 minutes, the build, and room to spare.
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ''
+      - run: mise run fuzz-toolchain
+
+      # The corpus each run grew, restored from the newest run's and saved
+      # under this run's id, so it accumulates night over night. Only the
+      # corpus: the build is redone on each night's nightly.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      - run: mise run fuzz all 1200
+
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: target/fuzz/artifacts
+          if-no-files-found: ignore

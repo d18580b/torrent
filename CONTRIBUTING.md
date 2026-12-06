@@ -13,7 +13,7 @@ non-goals are spelled out in [`README.md`](./README.md) and
 Linux on x86_64 and arm64 (aarch64). Verified on:
 
 - Fedora 43 (kernel 6.18+), GCC 14, x86_64
-- Ubuntu 24.04, GCC 13, x86_64 and arm64 (CI's `arm64` job runs the tests and the daemon's lifecycle there)
+- Ubuntu 24.04, GCC 13, x86_64 and arm64 (CI's `arm64` job runs the tests and the shim, lifecycle, daemon and torrentctl suites there)
 
 The binary is not supported on Windows or macOS.
 
@@ -225,6 +225,27 @@ submodules), and nightly it runs `mutants-shard` in 40 shards and `mutants-suite
 beside them, each of which fails if it times out or cargo-mutants stops part-way.
 Each job uploads its `mutants.out` as an artifact, and each nightly one lists its
 survivors in its summary.
+
+### Fuzzing
+
+The parsers of input the daemon did not write (another client's `.fastresume`,
+a resolver's DNS answer, a request's forwarding headers, a provider's `.ovpn` and
+WireGuard `.conf`) have [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html)
+targets in `fuzz/`, run by libFuzzer under AddressSanitizer with debug assertions
+on. `fuzz/src/lib.rs` says what each target feeds its parser and asserts of the
+answer; each compiles the daemon's own source file by path, so a parser has to
+stay in a file that needs nothing but `std` and the fuzz crate's dependencies.
+
+| Task | Runs |
+| --- | --- |
+| `mise run fuzz-toolchain` | installs the nightly the targets build on (once) |
+| `mise run fuzz [target] [seconds]` | every target, or one, for `seconds` each (default 30), from the corpus under `target/fuzz/corpus` and the committed inputs in `fuzz/seeds` |
+
+A failure leaves its input in `target/fuzz/artifacts/<target>/`; `cargo +nightly
+fuzz run <target> <file>` replays it. Once the parser is fixed, commit the input
+to `fuzz/seeds/<target>/`, which every run replays. CI's `fuzz` job runs every
+target for 30 seconds, and the `Fuzz` workflow nightly for 20 minutes each, on a
+corpus it keeps between nights.
 
 Deploying it for real — packages, submodules, the service user, directories,
 config, auth bootstrap, ulimits, and the drills worth running once before you
