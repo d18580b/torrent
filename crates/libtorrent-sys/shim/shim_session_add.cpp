@@ -4,6 +4,8 @@
 
 #include "shim_internal.h"
 
+#include <thread>
+
 using namespace lt_shim;
 
 namespace lt_shim {
@@ -408,8 +410,67 @@ extern "C" lt_session* lt_session_create(const char* settings_json,
     return lt_session_create_with_state(settings_json, nullptr, 0, err_out, err_len);
 }
 
+namespace {
+
+// Whether any of `th`'s trackers has an announce in flight. A torrent that
+// is gone has none.
+bool announcing(lt::torrent_handle const& th) {
+    try {
+        for (auto const& ae : th.trackers()) {
+            for (auto const& ep : ae.endpoints) {
+                if (!ep.enabled) continue;
+                for (auto const& ih : ep.info_hashes) {
+                    if (ih.updating) return true;
+                }
+            }
+        }
+    } catch (const lt::system_error&) {
+        // The torrent was removed: nothing of it is announcing.
+    }
+    return false;
+}
+
+// Send every torrent's `stopped` announces while the session's sockets are
+// still open, and wait for them to be answered.
+//
+// libtorrent's own shutdown (session_impl::abort) queues the `stopped`
+// announces and closes the session's UDP sockets in the same step, so a UDP
+// tracker's never leaves (#843); HTTP ones use sockets of their own and are
+// the only ones it waits for. Pausing the session first sends them all now,
+// the way a pause does, and abort then finds every torrent already stopped
+// and announces nothing more.
+//
+// The wait ends when no tracker has an announce in flight, or after
+// `stop_tracker_timeout`, the bound libtorrent gives each `stopped` announce,
+// whichever is first: a tracker that never answers holds the destroy no
+// longer than that. Each wait re-asks only the torrents still announcing.
+void send_stopped_announces(lt::session& ses) {
+    using clock = std::chrono::steady_clock;
+    int const timeout = ses.get_settings().get_int(lt::settings_pack::stop_tracker_timeout);
+    ses.pause();
+    // libtorrent sends no `stopped` at all with a timeout of 0 or less.
+    if (timeout <= 0) return;
+    auto const until = clock::now() + std::chrono::seconds(timeout);
+    std::vector<lt::torrent_handle> pending = ses.get_torrents();
+    for (;;) {
+        std::vector<lt::torrent_handle> still;
+        for (auto const& th : pending) {
+            if (clock::now() >= until) return;
+            if (announcing(th)) still.push_back(th);
+        }
+        if (still.empty()) return;
+        pending = std::move(still);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+}  // namespace
+
 extern "C" void lt_session_destroy(lt_session* s) {
     if (!s) return;
+    LT_SHIM_TRY_VOID
+    send_stopped_announces(s->ses);
+    LT_SHIM_CATCH_VOID(LT_FFI_CALL_SESSION_DESTROY)
     LT_SHIM_TRY_VOID
     // Free any heap payloads still queued.
     std::lock_guard<std::mutex> lk(s->alert_mutex);

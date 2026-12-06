@@ -993,10 +993,13 @@ impl TrackerOverride {
     }
 }
 
-/// Destroys the session: frees every alert payload still queued in the shim,
-/// then blocks while libtorrent shuts the session down, for as long as that
-/// takes under libtorrent's own timeouts (`stop_tracker_timeout` bounds the
-/// tracker `stopped` announces). Every
+/// Destroys the session: pauses it, which sends every torrent's tracker
+/// `stopped` announces while its sockets are open, and waits until each is
+/// answered or `stop_tracker_timeout` has passed; then frees every alert
+/// payload still queued in the shim, and blocks while libtorrent shuts the
+/// session down, for as long as that takes under libtorrent's own timeouts.
+/// Without the pause, a UDP tracker's `stopped` announce was queued as
+/// libtorrent closed the UDP sockets, and never sent. Every
 /// [`TorrentHandle`] the session issued names nothing afterwards. Alerts
 /// already popped own their payloads and outlive it.
 impl Drop for Session {
