@@ -37,7 +37,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: ''
-      - run: mise run fuzz-toolchain
+      - run: mise run sanitizer-toolchain
 
       # The corpus each run grew, restored from the newest run's and saved
       # under this run's id, so it accumulates night over night. Only the

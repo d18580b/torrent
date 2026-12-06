@@ -280,6 +280,50 @@ jobs:
       # contract allows; inputs in exact-size blocks; LeakSanitizer at exit.
       - run: mise run test-shim-asan
 
+  rust-asan:
+    name: shim FFI, unit + lifecycle suites under ASan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      # shim-asan's compilers, and the nightly `-Zsanitizer=address` needs,
+      # which sanitizer-toolchain installs. No cargo cache: the nightly moves
+      # every day, and a target/ built by yesterday's is rebuilt anyway.
+      - uses: ./.github/actions/setup-rust
+        with:
+          system-deps: 'true'
+          extra-packages: clang libclang-rt-18-dev llvm-18
+          toolchain: ''
+      - run: mise run sanitizer-toolchain
+
+      # The instrumented prefix shim-asan builds and caches, under the same
+      # key: whichever job misses first builds it.
+      - id: asan-key
+        run: |
+          set -euo pipefail
+          key=$(crates/libtorrent-sys/tests/asan/prefix.sh --key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - id: asan-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.LIBTORRENT_SYS_CACHE_DIR }}
+          key: shim-asan-v1-${{ runner.os }}-${{ steps.asan-key.outputs.key }}
+      - if: steps.asan-cache.outputs.cache-hit != 'true'
+        run: mise run native-fetch
+      # test-shim reads .torrent fixtures from the vendored corpus, which a
+      # cache hit has not fetched (the native-cache action does the same).
+      - if: steps.asan-cache.outputs.cache-hit == 'true'
+        run: git submodule update --init --depth 1 vendor/libtorrent
+
+      # test-shim's FFI suite, the unit tests of every crate that links
+      # libtorrent, and test-lifecycle's real sessions, built on nightly with
+      # -Zsanitizer=address against the instrumented libtorrent and shim.
+      - run: mise run test-rust-asan
+
   fuzz:
     name: fuzz untrusted-input parsers (30 s each)
     runs-on: ubuntu-24.04
@@ -290,14 +334,14 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      # The targets build on nightly, which fuzz-toolchain installs, and link
-      # no libtorrent, so nothing native is cached or fetched. Uncached: the
-      # fuzz crate's few dependencies build in under a minute, and the
+      # The targets build on nightly, which sanitizer-toolchain installs, and
+      # link no libtorrent, so nothing native is cached or fetched. Uncached:
+      # the fuzz crate's few dependencies build in under a minute, and the
       # nightly moves every day.
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: ''
-      - run: mise run fuzz-toolchain
+      - run: mise run sanitizer-toolchain
 
       # Every target for 30 seconds from the committed seeds, which replay
       # every input that once failed. .github/workflows/fuzz.yml runs them

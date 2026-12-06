@@ -185,13 +185,15 @@ Every test command is a mise task, and CI runs the same tasks:
 | `mise run release-features` | not a test: fails if the release build resolves `fault-injection` or `test-support` on for `torrentd` or `torrentd-engine`. Reads `cargo metadata`; builds nothing. |
 | `mise run lint-workflows` | not a test: actionlint (with shellcheck) and zizmor over `.github/`. Reads files only. |
 | `mise run test-shim` | Layer 2, the C ABI boundary. Needs the `vendor/libtorrent` submodule for its `.torrent` fixtures. |
+| `mise run test-shim-asan` | Layer 2 under AddressSanitizer and LeakSanitizer: the shim's buffer ownership, in a C++ binary against a libtorrent built with ASan (its first run builds that libtorrent: 5-15 min). Needs clang with its ASan runtime. |
+| `mise run test-rust-asan` | `test-shim`, the unit tests of every crate that links libtorrent, and `test-lifecycle`, built on nightly with `-Zsanitizer=address` against that same instrumented libtorrent and an instrumented shim. Needs what `test-shim-asan` and `test-shim` need, and `mise run sanitizer-toolchain`. [`rust.sh`](./crates/libtorrent-sys/tests/asan/rust.sh) says where LeakSanitizer is off, and why `torrentctl` is left out. |
 | `mise run test-lifecycle` | Layer 3, real libtorrent against real disk. No network. |
 | `mise run test-daemon` | Layer 3, spawns the built binary and drives it over HTTP |
 | `mise run test-torrentctl` | Layer 3, torrentctl's generated client against a spawned daemon (builds `torrentd` first) |
 | `mise run test-netns` | the VPN in a real kernel: the kill switch's nft rules, WireGuard's live links, the listen device, and the daemon end to end over a real tunnel, WireGuard and OpenVPN, each in a private network namespace. Needs unprivileged user namespaces, `nft`, `wg`, `ip`, `unshare` and `nsenter` (util-linux 2.38 or later, for `unshare --map-user`), `openvpn` 2.6 or later and `openssl` for the OpenVPN test, an `/etc/wireguard` directory (`wireguard-tools` ships one), a `/dev/net/tun` anyone may open, and the `wireguard`, `nf_tables`, `veth` and `tun` modules loaded. It first runs `netns-tools`, which builds a pinned miniupnpd and natpmpc under `target/`: the first run downloads them, and needs `cc`, `make`, `pkg-config`, `curl`, `tar`, `gzip`, `xz`, `bzip2` and `sha256sum`. Its tests run `ss` (`iproute2`), and one runs `python3`. |
 | `mise run test-alerts` | `promtool` checks `deploy/prometheus`'s alert rules and runs their fixtures. Needs podman or docker. |
 | `mise run test-k8s [image] [archive]` | the Helm chart installed on k3s, in a k3d cluster of its own that it deletes on exit: a `host` release seeding a fixture torrent to a second one, and a `vpn` release behind the kill switch whose WireGuard peer is another pod. Checks the probes, a metrics scrape with the metrics token, the seeding, tracker DNS through the carve-out, that nothing leaves the vpn pod outside the tunnel but the carve-outs, a clean `kubectl delete pod` restart, and a config Secret reloaded without one; [`deploy/k8s-test/run.sh`](./deploy/k8s-test/run.sh) lists each failure. Installs the image `mise run container` builds (`localhost/torrentd:dev`). Needs docker (or podman's docker-compatible socket, through `DOCKER_HOST`) for k3d, `python3`, and the `wireguard` and `nf_tables` modules loaded. A failure writes every pod's logs, description and events to `target/k8s-test`; `K8S_TEST_KEEP=1` leaves the cluster up. |
-| `mise run test-all` | every row above except `deny`, `release-features` and `test-k8s`, in order, so it needs what `test-shim`, `test-netns` and `test-alerts` need |
+| `mise run test-all` | every row above except `deny`, `release-features` and `test-k8s`, in order, then `fuzz` (Fuzzing, below), so it needs what `test-shim`, `test-rust-asan`, `test-netns` and `test-alerts` need |
 | `mise run bench -- <subcommand>` | Layer 4: alert throughput, memory per torrent, startup time, and the pool's scan, match and adopt preview over a synthetic pool. Each subcommand exits non-zero on a breach of [`crates/torrentd-bench/budgets.toml`](./crates/torrentd-bench/budgets.toml), or where the work it timed failed. CI's `bench` job runs the pool at `--size ci`; the default, `--size full` (a million files, 5,000 torrents), takes minutes and is where the README's figures come from. A budget may only tighten: raising one needs the measured run that shows why. |
 
 Layers 2 and 3 are `#[ignore]`d or feature-gated so `mise run test` stays fast.
@@ -238,7 +240,7 @@ stay in a file that needs nothing but `std` and the fuzz crate's dependencies.
 
 | Task | Runs |
 | --- | --- |
-| `mise run fuzz-toolchain` | installs the nightly the targets build on (once) |
+| `mise run sanitizer-toolchain` | installs the nightly the targets build on (once) |
 | `mise run fuzz [target] [seconds]` | every target, or one, for `seconds` each (default 30), from the corpus under `target/fuzz/corpus` and the committed inputs in `fuzz/seeds` |
 
 A failure leaves its input in `target/fuzz/artifacts/<target>/`; `cargo +nightly

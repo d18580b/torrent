@@ -3,10 +3,13 @@
 #
 #   crates/libtorrent-sys/tests/asan/run.sh      (or: mise run test-shim-asan)
 #
-# The Rust suite (`mise run test-shim`) cannot run under ASan: rustc links
-# through lld without expanding `-fsanitize=address`, so the `__asan_*`
-# runtime goes unresolved, and the libtorrent build.rs provisions is not
-# instrumented. This builds everything with the C++ driver instead:
+# The Rust suite (`mise run test-shim`) cannot run under ASan on stable:
+# rustc links through lld without expanding `-fsanitize=address`, so the
+# `__asan_*` runtime goes unresolved, and the libtorrent build.rs provisions
+# is not instrumented. Nightly's `-Zsanitizer=address` links rustc's own
+# runtime instead, which rust.sh beside this (`mise run test-rust-asan`) uses
+# to run the Rust suites against the prefix built here. This binary needs no
+# Rust at all, and builds everything with the C++ driver:
 #
 #   1. prefix.sh provisions an instrumented static libtorrent, once per
 #      vendor commit and toolchain;

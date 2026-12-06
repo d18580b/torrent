@@ -9,7 +9,7 @@
 #   mise run fmt|fmt-fix|lint|lint-fix|test|check|msrv|rustfmt-toolchain
 #   mise run verify|verify-all|commit-lint-branch [base]
 #   mise run test-shim|test-shim-asan|test-lifecycle|test-daemon|test-torrentctl|test-upgrade|test-netns|test-all|test-alerts
-#   mise run fuzz-toolchain|fuzz [target|all] [seconds]
+#   mise run sanitizer-toolchain|test-rust-asan|fuzz [target|all] [seconds]
 #   mise run openapi|openapi-check|test-fault-injection|release-features|deny
 #   mise run lint-tracing|lint-workflows|size-check|container|image-check|commit-lint <file-or-range>
 #   mise run dist|dist-musl
@@ -76,19 +76,21 @@ hk = "2.13.0"
 jobs = 1
 
 [env]
-# Nightly is used for rustfmt, and for the fuzz targets (FUZZ_TOOLCHAIN below):
-# granular import normalization (imports_granularity / group_imports in
-# rustfmt.toml) is an unstable feature. Everything else builds/lints/tests on
-# the stable channel rust-toolchain.toml names. The latest nightly, not a dated one, so it never needs bumping; a
-# rustfmt change that reformats the tree is applied with `fmt-fix` when it
-# lands. This is its only definition, and `setup`, `rustfmt-toolchain`, `fmt`
-# and `fmt-fix` all read it.
+# Nightly is used for rustfmt, and for the sanitizer builds
+# (SANITIZER_TOOLCHAIN below): granular import normalization
+# (imports_granularity / group_imports in rustfmt.toml) is an unstable
+# feature. Everything else builds/lints/tests on the stable channel
+# rust-toolchain.toml names. The latest nightly, not a dated one, so it never
+# needs bumping; a rustfmt change that reformats the tree is applied with
+# `fmt-fix` when it lands. This is its only definition, and `setup`,
+# `rustfmt-toolchain`, `fmt` and `fmt-fix` all read it.
 RUSTFMT_TOOLCHAIN = "nightly"
-# The other use of nightly: the fuzz targets, which cargo-fuzz builds with
-# `-Zsanitizer=address` and libFuzzer's coverage passes, neither of which
-# stable has. Latest for the same reason as rustfmt's; `fuzz-toolchain`
-# installs it and `fuzz` builds on it. Nothing the daemon ships builds on it.
-FUZZ_TOOLCHAIN = "nightly"
+# The other use of nightly: `-Zsanitizer=address`, which stable does not
+# have. The fuzz targets build with it (and libFuzzer's coverage passes), and
+# so do the Rust suites `test-rust-asan` runs. Latest for the same reason as
+# rustfmt's; `sanitizer-toolchain` installs it. Nothing the daemon ships
+# builds on it.
+SANITIZER_TOOLCHAIN = "nightly"
 # Warnings are errors everywhere a mise task builds, locally exactly as in CI,
 # so a warning fails a hook or a local `mise run test` instead of first
 # surfacing as a red CI run. It replaces, rather than extends, a RUSTFLAGS the
@@ -256,12 +258,31 @@ run = "cargo test -p libtorrent-sys --features shim-tests"
 
 # The shim's buffer-ownership cases again, in a C++ binary built with
 # AddressSanitizer against an instrumented libtorrent, since test-shim cannot
-# run under it (crates/libtorrent-sys/tests/asan/run.sh says why). Needs
+# run under it on stable (crates/libtorrent-sys/tests/asan/run.sh says why;
+# test-rust-asan runs it on nightly). Needs
 # clang with its ASan runtime; the first run builds that libtorrent into the
 # native cache root, which native-clean empties.
 [tasks.test-shim-asan]
 description = "Layer 2 under ASan: the shim's buffer ownership, with LeakSanitizer (needs clang)"
 run = "crates/libtorrent-sys/tests/asan/run.sh"
+
+# The nightly `-Zsanitizer=address` needs, for `test-rust-asan` and `fuzz`.
+[tasks.sanitizer-toolchain]
+description = "Install or update the nightly toolchain the sanitizer builds (test-rust-asan, fuzz) use"
+run = "rustup toolchain install $SANITIZER_TOOLCHAIN --profile minimal"
+
+# The Rust suites under AddressSanitizer: test-shim's FFI suite, `test`'s
+# unit and in-memory tests of every crate that links libtorrent, and
+# test-lifecycle's real sessions, with every crate, the shim and libtorrent
+# instrumented. Built on nightly with `-Zsanitizer=address` against the
+# instrumented libtorrent test-shim-asan provisions (one build serves both),
+# into target/rust-asan. LeakSanitizer is on except for torrentd's own
+# tests; crates/libtorrent-sys/tests/asan/rust.sh says why, and why
+# torrentctl is left out. Needs what test-shim-asan and test-shim need, and
+# sanitizer-toolchain's nightly.
+[tasks.test-rust-asan]
+description = "The shim FFI, unit and lifecycle suites under ASan, nightly -Zsanitizer=address (needs clang, sanitizer-toolchain)"
+run = "crates/libtorrent-sys/tests/asan/rust.sh"
 
 # The parsers of input the daemon did not write, fuzzed: another client's
 # .fastresume, a resolver's DNS answer, a request's forwarding headers, and a
@@ -274,13 +295,10 @@ run = "crates/libtorrent-sys/tests/asan/run.sh"
 # committed inputs in fuzz/seeds/<t>, which it only reads: an input that once
 # failed belongs there once it is fixed, so every run replays it. CI's fuzz job
 # runs every target for 30 seconds; .github/workflows/fuzz.yml runs them
-# nightly for longer, on a corpus it keeps between runs.
-[tasks.fuzz-toolchain]
-description = "Install or update the nightly toolchain the fuzz targets build on"
-run = "rustup toolchain install $FUZZ_TOOLCHAIN --profile minimal"
-
+# nightly for longer, on a corpus it keeps between runs. Builds on
+# sanitizer-toolchain's nightly.
 [tasks.fuzz]
-description = "Fuzz the untrusted-input parsers (fuzz/): every target, or one, for SECONDS each (needs fuzz-toolchain)"
+description = "Fuzz the untrusted-input parsers (fuzz/): every target, or one, for SECONDS each (needs sanitizer-toolchain)"
 usage = '''
 arg "[target]" default="all" help="A target in fuzz/fuzz_targets, or all"
 arg "[seconds]" default="30" help="How long each target runs"
@@ -289,7 +307,7 @@ run = '''
 set -eu
 out=$PWD/target/fuzz
 if [ "$usage_target" = all ]; then
-  targets=$(cargo "+$FUZZ_TOOLCHAIN" fuzz list)
+  targets=$(cargo "+$SANITIZER_TOOLCHAIN" fuzz list)
 else
   targets=$usage_target
 fi
@@ -300,7 +318,7 @@ for t in $targets; do
     set -- "$@" "fuzz/seeds/$t"
   fi
   echo "fuzzing $t for ${usage_seconds}s"
-  cargo "+$FUZZ_TOOLCHAIN" fuzz run --debug-assertions --target-dir "$out/build" "$t" "$@" -- \
+  cargo "+$SANITIZER_TOOLCHAIN" fuzz run --debug-assertions --target-dir "$out/build" "$t" "$@" -- \
     -max_total_time="$usage_seconds" -artifact_prefix="$out/artifacts/$t/" -print_final_stats=1
 done
 '''
@@ -574,12 +592,14 @@ run = [
   "mise run test-fault-injection",
   "mise run test-shim",
   "mise run test-shim-asan",
+  "mise run test-rust-asan",
   "mise run test-lifecycle",
   "mise run test-daemon",
   "mise run test-torrentctl",
   "mise run test-upgrade",
   "mise run test-netns",
   "mise run test-alerts",
+  "mise run fuzz",
 ]
 
 # CI, locally: `verify` runs every check .github/workflows/ci.yml runs that a
@@ -627,6 +647,7 @@ description = "verify, plus the CI jobs needing clang, network namespaces, podma
 run = [
   "mise run verify",
   "mise run test-shim-asan",
+  "mise run test-rust-asan",
   "mise run test-netns",
   "mise run drill-udp-transport",
   "mise run drill-listener-replies",
