@@ -35,8 +35,6 @@ pub const RESTART_PENDING_KEYS: &[&str] = &[
     "max_concurrent_http_announces",
     "upload_rate_limit",
     "unchoke_slots_limit",
-    "peer_fingerprint",
-    "user_agent",
     "vpn_handshake_max_age_secs",
     "shutdown_drain_secs",
     "network_kill_switch",
@@ -53,10 +51,13 @@ impl Config {
     /// Compute a diff against an old config. Used by SIGHUP reload to
     /// apply only the fields that may change without restart.
     pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
-        // Destructured exhaustively, with no `..` and no `field: _`: a field
-        // added to `Config` does not compile until it is named here, and one
-        // named but never compared is an unused-variable warning, which the
-        // lint task and CI deny. Every changed key is then reported.
+        // Destructured exhaustively, with no `..` and no `field: _` but for
+        // the two retired keys: a field added to `Config` does not compile
+        // until it is named here, and one named but never compared is an
+        // unused-variable warning, which the lint task and CI deny. Every
+        // changed key is then reported. The retired top-level
+        // `peer_fingerprint` and `user_agent` are refused by `validate`, so
+        // no config a reload compares holds either.
         let Config {
             default_save_path: new_default_save_path,
             resume_dir: new_resume_dir,
@@ -77,8 +78,8 @@ impl Config {
             max_concurrent_http_announces: new_max_concurrent_http_announces,
             upload_rate_limit: new_upload_rate_limit,
             unchoke_slots_limit: new_unchoke_slots_limit,
-            peer_fingerprint: new_peer_fingerprint,
-            user_agent: new_user_agent,
+            peer_fingerprint: _,
+            user_agent: _,
             vpn_handshake_max_age_secs: new_vpn_handshake_max_age_secs,
             shutdown_drain_secs: new_shutdown_drain_secs,
             network_kill_switch: new_network_kill_switch,
@@ -145,12 +146,6 @@ impl Config {
         // It also chooses the choker, which is never switched under live peers.
         if old.unchoke_slots_limit != *new_unchoke_slots_limit {
             d.non_reloadable_changes.push("unchoke_slots_limit");
-        }
-        if old.peer_fingerprint != *new_peer_fingerprint {
-            d.non_reloadable_changes.push("peer_fingerprint");
-        }
-        if old.user_agent != *new_user_agent {
-            d.non_reloadable_changes.push("user_agent");
         }
         // Restart-only by decision (#209): the authenticator is built once at
         // startup, so a `[[auth.token]]` removed here keeps authenticating
@@ -225,8 +220,9 @@ impl Config {
 /// so a rate-cap edit must not emit it.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ProfileChangeKind {
-    /// The account a tracker sees: the network block, the peer fingerprint,
-    /// the user agent, and the profile set itself.
+    /// The account a tracker sees: the network block, the client identity
+    /// (honest or custom, and a custom one's peer fingerprint and user
+    /// agent), and the profile set itself.
     Identity,
     /// Non-reloadable for its own reason, but nothing a tracker reads: the
     /// per-profile rate cap, the tracker-domain list, and the store
@@ -300,8 +296,7 @@ fn diff_profiles(old: &[ProfileConfig], new: &[ProfileConfig]) -> Vec<ProfileCha
         let ProfileConfig {
             id: _,
             network,
-            peer_fingerprint,
-            user_agent,
+            identity,
             resume_dir,
             torrent_dir,
             allowed_tracker_domains,
@@ -311,8 +306,7 @@ fn diff_profiles(old: &[ProfileConfig], new: &[ProfileConfig]) -> Vec<ProfileCha
         let ProfileConfig {
             id: _,
             network: b_network,
-            peer_fingerprint: b_peer_fingerprint,
-            user_agent: b_user_agent,
+            identity: b_identity,
             resume_dir: b_resume_dir,
             torrent_dir: b_torrent_dir,
             allowed_tracker_domains: b_allowed_tracker_domains,
@@ -321,12 +315,8 @@ fn diff_profiles(old: &[ProfileConfig], new: &[ProfileConfig]) -> Vec<ProfileCha
         } = b;
         // Compared whole: which tunnel, which port, whether DHT runs.
         field("network", network != b_network, Identity);
-        field(
-            "peer_fingerprint",
-            peer_fingerprint != b_peer_fingerprint,
-            Identity,
-        );
-        field("user_agent", user_agent != b_user_agent, Identity);
+        // Compared whole too: honest or custom, and a custom one's labels.
+        field("identity", identity != b_identity, Identity);
         // Nothing a tracker reads: the stores are opened at startup, and the
         // add path reads the startup snapshot of the profile registry.
         field("resume_dir", resume_dir != b_resume_dir, NonIdentity);
@@ -521,8 +511,8 @@ mod tests {
             max_concurrent_http_announces: None,
             upload_rate_limit: None,
             unchoke_slots_limit: Some(8),
-            peer_fingerprint: Some("-AA1000-".into()),
-            user_agent: Some("agent/1.0".into()),
+            peer_fingerprint: None,
+            user_agent: None,
             vpn_handshake_max_age_secs: old.vpn_handshake_max_age_secs + 1,
             shutdown_drain_secs: old.shutdown_drain_secs + 1,
             network_kill_switch: !old.network_kill_switch,
@@ -535,8 +525,7 @@ mod tests {
                     listen_interfaces: "127.0.0.1:6881".into(),
                     dht: false,
                 },
-                peer_fingerprint: None,
-                user_agent: None,
+                identity: torrentd_engine::ClientIdentity::Honest,
                 resume_dir: None,
                 torrent_dir: None,
                 allowed_tracker_domains: vec![],

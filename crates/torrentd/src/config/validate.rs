@@ -1,5 +1,5 @@
 //! What a configuration must hold before anything acts on it: the shape
-//! checks, the boot rules, the effective identities and store directories,
+//! checks, the boot rules, the retired identity keys, the effective store directories,
 //! and the HTTP listener's, all reached through [`Config::validate`].
 
 use std::fs;
@@ -13,7 +13,6 @@ use torrentd_engine::ProfileConfigError;
 use super::mounts::check_roots_do_not_alias;
 use super::Config;
 use super::HttpListen;
-use super::TOP_LEVEL_FINGERPRINT;
 
 impl Config {
     /// Refuse a configuration that does not state its authentication posture
@@ -108,11 +107,10 @@ impl Config {
     }
 
     fn validate_inner(&self, check_auth_posture: bool) -> anyhow::Result<()> {
+        self.validate_no_top_level_identity()?;
         // Unconditional: an empty set is itself a refusal now, because there
         // is no implicit profile to fall back to.
         ProfileConfig::validate_set(&self.profile).context("[[profile]] validation failed")?;
-        self.validate_effective_identities()
-            .context("[[profile]] validation failed")?;
         self.validate_effective_store_dirs()
             .context("[[profile]] validation failed")?;
         self.validate_http_listen_port()?;
@@ -421,100 +419,26 @@ impl Config {
         Ok(())
     }
 
-    /// A profile's effective `peer_fingerprint` and `user_agent` — its own
-    /// values, or the top-level defaults it inherits — which is what goes on
-    /// the wire.
-    fn effective_identity<'a>(
-        &'a self,
-        p: &'a ProfileConfig,
-    ) -> (Option<&'a str>, Option<&'a str>) {
-        (
-            p.peer_fingerprint
-                .as_deref()
-                .or(self.peer_fingerprint.as_deref()),
-            p.user_agent.as_deref().or(self.user_agent.as_deref()),
-        )
-    }
-
-    /// Refuse two profiles that would announce one identity, by their
-    /// *effective* values: a profile inheriting the top-level default collides
-    /// with one declaring the same value, which `ProfileConfig::validate_set`
-    /// cannot see (Safety Rules 2-4 in `torrentd_engine::profile`).
-    ///
-    /// Two profiles that both inherit the default are exempt: that is the
-    /// documented use of the top-level key. An error names the key the
-    /// operator wrote, `top-level peer_fingerprint` for an inherited value.
-    fn validate_effective_identities(&self) -> Result<(), ProfileConfigError> {
-        if let Some(fp) = self.peer_fingerprint.as_deref() {
-            if !ProfileConfig::is_valid_fingerprint(fp) {
-                return Err(ProfileConfigError::BadFingerprint {
-                    key: TOP_LEVEL_FINGERPRINT,
-                    value: fp.to_string(),
-                });
-            }
-        }
-        let mut seen_fp: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        let mut seen_ua: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        for p in &self.profile {
-            let (fp, ua) = self.effective_identity(p);
-            if let Some(fp) = fp {
-                let inherited = p.peer_fingerprint.is_none();
-                let key = if inherited {
-                    TOP_LEVEL_FINGERPRINT
-                } else {
-                    "peer_fingerprint"
-                };
-                // On the effective fingerprint, so an inherited default prefix
-                // is refused as a declared one is.
-                if ProfileConfig::is_libtorrent_default_fingerprint(fp) {
-                    return Err(ProfileConfigError::DefaultFingerprintForbidden {
-                        key,
-                        value: fp.to_string(),
-                        default: ProfileConfig::LIBTORRENT_DEFAULT_FINGERPRINT,
-                    });
-                }
-                match seen_fp.insert(fp, p.id.as_str()) {
-                    Some(prev) if inherited && self.inherits_fingerprint(prev) => {}
-                    Some(_) => {
-                        return Err(ProfileConfigError::DuplicateFingerprint {
-                            key,
-                            value: fp.to_string(),
-                        })
-                    }
-                    None => {}
-                }
-            }
-            if let Some(ua) = ua {
-                let inherited = p.user_agent.is_none();
-                match seen_ua.insert(ua, p.id.as_str()) {
-                    Some(prev) if inherited && self.inherits_user_agent(prev) => {}
-                    Some(_) => {
-                        return Err(ProfileConfigError::DuplicateUserAgent {
-                            key: "user_agent",
-                            value: ua.to_string(),
-                        })
-                    }
-                    None => {}
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether the profile named `id` declares no `peer_fingerprint`.
-    fn inherits_fingerprint(&self, id: &str) -> bool {
-        self.profile
-            .iter()
-            .find(|p| p.id.as_str() == id)
-            .is_some_and(|p| p.peer_fingerprint.is_none())
-    }
-
-    /// Whether the profile named `id` declares no `user_agent`.
-    fn inherits_user_agent(&self, id: &str) -> bool {
-        self.profile
-            .iter()
-            .find(|p| p.id.as_str() == id)
-            .is_some_and(|p| p.user_agent.is_none())
+    /// Refuse the top-level `peer_fingerprint` and `user_agent` an earlier
+    /// release read as every profile's default identity, naming what
+    /// replaced them: each `[[profile]]`'s own `identity`. Applying them
+    /// would choose a custom identity for profiles that did not state one;
+    /// ignoring them would change what a tracker sees without a word.
+    fn validate_no_top_level_identity(&self) -> anyhow::Result<()> {
+        let key = match (self.peer_fingerprint, self.user_agent) {
+            (Some(_), _) => "peer_fingerprint",
+            (None, Some(_)) => "user_agent",
+            (None, None) => return Ok(()),
+        };
+        anyhow::bail!(
+            "the top-level {key} is no longer read. Each [[profile]] states its own identity \
+             instead: identity = \"honest\" announces the libtorrent this daemon runs on, and \
+             identity = \"custom\" announces the peer_fingerprint and user_agent written \
+             beside it in that [[profile]] table, which changes those labels and nothing else \
+             a tracker can observe. Some trackers prohibit a custom identity. Delete the \
+             top-level peer_fingerprint and user_agent, and set identity in every \
+             network = \"vpn\" profile; a host profile that sets none is honest"
+        );
     }
 
     /// A profile's effective resume and `.torrent` directories — its own
@@ -659,7 +583,7 @@ mod tests {
              torrent_dir = \"/var/lib/torrentd/torrents\"\nallow_unauthenticated = true\n\
              network_kill_switch = true\n{extra}\n\n[[profile]]\nid = \"acct_a\"\n\
              network = \"vpn\"\nvpn_type = \"wireguard\"\nvpn_config = \"{}\"\n\
-             vpn_interface = \"wg0\"\nlisten_port = 6891\npeer_fingerprint = \"-AA1000-\"\n\
+             vpn_interface = \"wg0\"\nlisten_port = 6891\nidentity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\n\
              user_agent = \"ua-a\"\n",
             conf.display(),
         );

@@ -413,15 +413,24 @@ vpn_type                = "wireguard"
 vpn_config              = "/etc/wireguard/wg-acct-a.conf"
 vpn_interface           = "wg-acct-a"
 port_forward            = "natpmp"
-peer_fingerprint        = "-qB5030-"  # 8-char peer-id prefix, as written,
-user_agent              = "qBittorrent/5.0.3"  # of the same client
+identity                = "custom"    # required on vpn: "honest" or "custom"
+peer_fingerprint        = "-qB5310-"  # custom only: 8-char peer-id prefix,
+user_agent              = "qBittorrent/5.3.1"  # and the same client's agent
 allowed_tracker_domains = ["tracker.example.com"]  # required on vpn
 ```
+
+> **Client identity.** Every `vpn` profile states `identity`, with no default.
+> `"honest"` announces the libtorrent the daemon runs on. `"custom"` announces
+> the `peer_fingerprint` and `user_agent` written beside it, and changes those
+> labels only: the extension handshake, the announces and the rest of the wire
+> behaviour stay libtorrent's. **Some trackers prohibit a client that reports
+> itself as another**, so check the tracker's rules before choosing it.
+> Profiles may share an identity; it is not what keeps accounts apart.
 
 > **Account isolation.** A `vpn` profile without `allowed_tracker_domains`, two
 > profiles whose `allowed_tracker_domains` overlap unless both set
 > `allowed_tracker_urls`, a host profile listening on `0.0.0.0` or `[::]`
-> beside a `vpn` profile, and any `peer_fingerprint` starting `-LT` are
+> beside a `vpn` profile, and a custom `peer_fingerprint` starting `-LT` are
 > refused at load. See
 > [docs/running.md](docs/running.md#account-isolation) for what each means.
 

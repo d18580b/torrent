@@ -636,8 +636,8 @@ fn write_config_top(dir: &std::path::Path, top: &str, profile_extra: &str) -> st
                  vpn_type = \"wireguard\"\n\
                  vpn_config = \"{wg}\"\n\
                  vpn_interface = \"{WG}\"\n\
-                 peer_fingerprint = \"-qB5030-\"\n\
-                 user_agent = \"qBittorrent/5.0.3\"\n\
+                 identity = \"custom\"\npeer_fingerprint = \"-qB5310-\"\n\
+                 user_agent = \"qBittorrent/5.3.1\"\n\
                  allowed_tracker_domains = [\"{PEER_TUNNEL}\", \"{PEER_TUNNEL_V6}\", \"{TRACKER_NAME}\", \"{OUTSIDE_TRACKER}\"]\n\
                  {profile_extra}\n",
             d = dir.display(),

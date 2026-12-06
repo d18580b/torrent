@@ -49,6 +49,18 @@ impl LogLevel {
     }
 }
 
+/// A key the config no longer reads, whatever value it holds: present only
+/// so that validation can refuse it with the name of what replaced it,
+/// where `deny_unknown_fields` would refuse it as unknown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetiredKey;
+
+impl<'de> Deserialize<'de> for RetiredKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| RetiredKey)
+    }
+}
+
 /// Where the control API listens: a TCP address, or a unix socket written
 /// `unix:/run/torrentd/api.sock`.
 ///
@@ -238,10 +250,16 @@ pub struct Config {
     /// choker with exactly this many. Read at startup.
     #[serde(default)]
     pub unchoke_slots_limit: Option<u32>,
-    #[serde(default)]
-    pub peer_fingerprint: Option<String>,
-    #[serde(default)]
-    pub user_agent: Option<String>,
+    /// The top-level `peer_fingerprint` an earlier release read as every
+    /// profile's default, parsed only so that `validate` can refuse it by
+    /// name: each `[[profile]]` now states its own `identity`. Not refused
+    /// here, at parse, so that `net-cleanup` still reads a config written
+    /// for the release before.
+    #[serde(default, skip_serializing)]
+    pub peer_fingerprint: Option<RetiredKey>,
+    /// The top-level `user_agent`, retired with `peer_fingerprint`.
+    #[serde(default, skip_serializing)]
+    pub user_agent: Option<RetiredKey>,
 
     /// Max age of a WireGuard tunnel's latest handshake before the health
     /// monitor treats the profile as down. Catches a tunnel that
@@ -442,10 +460,6 @@ fn is_json(p: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
 }
 
-/// How a fingerprint error names the top-level key, which shares its name
-/// with the per-profile key it is the default for.
-const TOP_LEVEL_FINGERPRINT: &str = "top-level peer_fingerprint";
-
 impl Config {
     fn default_http_listen() -> HttpListen {
         HttpListen::Tcp(SocketAddr::from(([127, 0, 0, 1], 8080)))
@@ -510,8 +524,27 @@ impl Config {
     /// after the daemon is gone. A config edited while the daemon ran into
     /// one any validation refuses must still let it remove that daemon's kill
     /// switch and tunnels. Only a file that does not parse refuses.
+    ///
+    /// Each profile's client identity is set aside before the file is read,
+    /// because nothing here reads it and its keys changed: every vpn profile
+    /// written for the release before `identity` sets `peer_fingerprint` and
+    /// `user_agent` on their own, which parsing refuses, and the binary an
+    /// upgrade installs is the one the unit stops the old daemon with.
     pub fn load_for_net_cleanup(path: &Path) -> anyhow::Result<Self> {
-        Self::parse(path)
+        let bytes = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let mut doc: toml::Table =
+            toml::from_str(&bytes).with_context(|| format!("parse {}", path.display()))?;
+        if let Some(toml::Value::Array(profiles)) = doc.get_mut("profile") {
+            for p in profiles.iter_mut().filter_map(toml::Value::as_table_mut) {
+                for key in ["identity", "peer_fingerprint", "user_agent"] {
+                    p.remove(key);
+                }
+                p.insert("identity".into(), "honest".into());
+            }
+        }
+        toml::Value::Table(doc)
+            .try_into()
+            .with_context(|| format!("parse {}", path.display()))
     }
 
     fn parse(path: &Path) -> anyhow::Result<Self> {
@@ -545,13 +578,6 @@ impl Config {
             // `validate` holds it to 1..=1_000_000, so it fits the i32.
             s.choking_algorithm = Some(libtorrent_safe::Settings::FIXED_SLOTS_CHOKER);
             s.unchoke_slots_limit = Some(i32::try_from(v).unwrap_or(i32::MAX));
-        }
-        if let Some(v) = self.peer_fingerprint.as_ref() {
-            s.peer_fingerprint = Some(v.clone());
-        }
-        if let Some(v) = self.user_agent.as_ref() {
-            s.user_agent = Some(v.clone());
-            s.handshake_client_version = Some(v.clone());
         }
         s
     }

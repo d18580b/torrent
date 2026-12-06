@@ -26,6 +26,19 @@ use crate::ui::widgets::placeholder;
 use crate::ui::widgets::spinner;
 use crate::ui::widgets::state_span;
 
+/// The client identity a profile announces: `honest`, or a custom one's user
+/// agent, which names the client it presents as.
+fn identity(p: &types::Profile) -> String {
+    match p.identity {
+        types::ClientIdentity::Honest => "honest".to_owned(),
+        types::ClientIdentity::Custom => p
+            .user_agent
+            .clone()
+            .into_option()
+            .unwrap_or_else(|| "custom".to_owned()),
+    }
+}
+
 /// The status a row shows: the daemon's `status`, except that a live profile
 /// held offline reads `offline`, which is what an operator acts on.
 fn shown_status(profile: &types::Profile) -> String {
@@ -115,13 +128,7 @@ fn list(state: &State, ctx: &Ctx<'_>, frame: &mut Frame, area: Rect) {
             Line::from(forward(&p.port_forward, p.forwarded_port.into_option())),
         ];
         if wide {
-            cells.push(Line::from(Span::styled(
-                p.user_agent
-                    .clone()
-                    .into_option()
-                    .unwrap_or_else(|| "default".to_owned()),
-                theme.fg(Tone::Muted),
-            )));
+            cells.push(Line::from(Span::styled(identity(p), theme.fg(Tone::Muted))));
         }
         Row::new(cells)
     });
@@ -140,7 +147,7 @@ fn list(state: &State, ctx: &Ctx<'_>, frame: &mut Frame, area: Rect) {
     if wide {
         widths[1] = Constraint::Length(20);
         widths.push(Constraint::Fill(1));
-        header.push("user agent");
+        header.push("identity");
     }
 
     let mut title = vec![Span::raw(format!(" profiles ({}) ", state.profiles.len()))];
@@ -329,17 +336,7 @@ fn detail(state: &State, profile: &types::Profile, ctx: &Ctx<'_>, frame: &mut Fr
                 None => waiting(),
             },
         ),
-        kv(
-            theme,
-            "user agent",
-            plain(
-                profile
-                    .user_agent
-                    .clone()
-                    .into_option()
-                    .unwrap_or_else(|| "default".to_owned()),
-            ),
-        ),
+        kv(theme, "identity", plain(identity(profile))),
     ];
 
     // Tracker domains: beside the facts where there is room, else inline.

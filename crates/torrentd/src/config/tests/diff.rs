@@ -34,8 +34,7 @@ fn each_profile_field_changed_alone(base: &ProfileConfig) -> Vec<FieldEdit> {
     let ProfileConfig {
         id: _,
         network,
-        peer_fingerprint,
-        user_agent,
+        identity,
         resume_dir,
         torrent_dir,
         allowed_tracker_domains,
@@ -52,16 +51,17 @@ fn each_profile_field_changed_alone(base: &ProfileConfig) -> Vec<FieldEdit> {
         listen_interfaces: "0.0.0.0:6899".into(),
         dht: false,
     };
-    let new_fingerprint = Some("-AA1000-".to_string());
-    let new_user_agent = Some("ua/1.0".to_string());
+    let new_identity = torrentd_engine::ClientIdentity::Custom {
+        peer_fingerprint: "-qB5310-".to_string(),
+        user_agent: "qBittorrent/5.3.1".to_string(),
+    };
     let new_resume_dir = Some(PathBuf::from("/var/lib/torrentd/resume-public"));
     let new_torrent_dir = Some(PathBuf::from("/var/lib/torrentd/torrents-public"));
     let new_domains = vec!["tracker.example.com".to_string()];
     let new_urls = vec!["https://tracker.example.com/PASS/".to_string()];
     let new_rate = Some(100_000);
     assert_ne!(network, &new_network);
-    assert_ne!(peer_fingerprint, &new_fingerprint);
-    assert_ne!(user_agent, &new_user_agent);
+    assert_ne!(identity, &new_identity);
     assert_ne!(resume_dir, &new_resume_dir);
     assert_ne!(torrent_dir, &new_torrent_dir);
     assert_ne!(allowed_tracker_domains, &new_domains);
@@ -77,14 +77,9 @@ fn each_profile_field_changed_alone(base: &ProfileConfig) -> Vec<FieldEdit> {
             with(&|p| p.network = new_network.clone()),
         ),
         (
-            "peer_fingerprint",
+            "identity",
             Identity,
-            with(&|p| p.peer_fingerprint = new_fingerprint.clone()),
-        ),
-        (
-            "user_agent",
-            Identity,
-            with(&|p| p.user_agent = new_user_agent.clone()),
+            with(&|p| p.identity = new_identity.clone()),
         ),
         (
             "resume_dir",
@@ -232,7 +227,9 @@ fn an_unchanged_profile_set_produces_an_empty_diff() {
     let a = Config::load(&write_cfg(
         dir.path(),
         &two_host_profiles(
-            r#"user_agent = "ua/1.0"
+            r#"identity = "custom"
+peer_fingerprint = "-qB5310-"
+user_agent = "qBittorrent/5.3.1"
 upload_rate_limit = 0"#,
             r#"allowed_tracker_domains = ["tracker.example.com"]"#,
         ),
@@ -342,10 +339,6 @@ fn each_non_reloadable_top_level_key_changed_alone_is_reported_alone() {
         ("torrent_dir", |c| c.torrent_dir = "/var/lib/other/t".into()),
         ("file_pool_size", |c| c.file_pool_size = Some(2048)),
         ("unchoke_slots_limit", |c| c.unchoke_slots_limit = Some(128)),
-        ("peer_fingerprint", |c| {
-            c.peer_fingerprint = Some("-ZZ1000-".into())
-        }),
-        ("user_agent", |c| c.user_agent = Some("other/1.0".into())),
         ("auth", |c| {
             c.auth = Some(crate::auth::AuthConfig {
                 password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),

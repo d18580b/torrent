@@ -1,13 +1,13 @@
 ---
-source: crates/torrentctl/src/screens/profiles.rs
+source: crates/torrentctl/src/screens/profiles/tests.rs
 expression: screen
 ---
 ╭ profiles (4) ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│    profile              status     torrents tunnel          listen forward        user agent                                                                 │
-│▶   acct_a               ● active        900 10.2.0.2             — natpmp :51413  qBittorrent/4.6.2                                                          │
-│  ! acct_b               ✖ vpn_down      334 10.3.0.2         51414 static         default                                                                    │
-│    host                 ‖ offline         1 host              6881 static         default                                                                    │
-│  ! acct_c               ✖ failed         12 —                    — natpmp —       default                                                                    │
+│    profile              status     torrents tunnel          listen forward        identity                                                                   │
+│▶   acct_a               ● active        900 10.2.0.2             — natpmp :51413  qBittorrent/5.3.1                                                          │
+│  ! acct_b               ✖ vpn_down      334 10.3.0.2         51414 static         honest                                                                     │
+│    host                 ‖ offline         1 host              6881 static         honest                                                                     │
+│  ! acct_c               ✖ failed         12 —                    — natpmp —       honest                                                                     │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ acct_a ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │● active — session up                                                                                                                                         │
@@ -21,7 +21,7 @@ expression: screen
 │   port forward  natpmp :51413                  r     bring online                                                                                            │
 │ forward health  ● ok                           Enter show its torrents                                                                                       │
 │ paused for vpn  0                                                                                                                                            │
-│     user agent  qBittorrent/4.6.2                                                                                                                            │
+│       identity  qBittorrent/5.3.1                                                                                                                            │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │                                                                                                                                                              │

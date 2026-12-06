@@ -297,12 +297,14 @@ where
         };
     }
 
-    if let Some(ua) = &p.user_agent {
-        settings.user_agent = Some(ua.clone());
-        settings.handshake_client_version = Some(ua.clone());
+    // An honest identity overrides neither, so the session announces the
+    // libtorrent it is; a custom one replaces both labels and nothing else.
+    if let Some(ua) = p.identity.user_agent() {
+        settings.user_agent = Some(ua.to_owned());
+        settings.handshake_client_version = Some(ua.to_owned());
     }
-    if let Some(fp) = &p.peer_fingerprint {
-        settings.peer_fingerprint = Some(fp.clone());
+    if let Some(fp) = p.identity.peer_fingerprint() {
+        settings.peer_fingerprint = Some(fp.to_owned());
     }
     // `is_some()`, not `> 0`. `0` is a legal per-profile value meaning
     // *unlimited* — the top-level key's own comment says so — and testing
@@ -745,7 +747,7 @@ mod profile_construction_tests {
         format!(
             "[[profile]]\nid = \"{id}\"\nnetwork = \"vpn\"\nvpn_type = \"wireguard\"\n\
              vpn_config = \"/etc/wireguard/{iface}.conf\"\nvpn_interface = \"{iface}\"\n\
-             port_forward = \"natpmp\"\npeer_fingerprint = \"-BB1000-\"\n\
+             port_forward = \"natpmp\"\nidentity = \"custom\"\npeer_fingerprint = \"-BB1000-\"\n\
              user_agent = \"ua-{id}\"\n"
         )
     }
@@ -1106,7 +1108,7 @@ mod profile_construction_tests {
         let dir = tempfile::tempdir().unwrap();
         let second = "[[profile]]\nid = \"acct_b\"\nnetwork = \"vpn\"\nvpn_type = \"wireguard\"\n\
              vpn_config = \"/etc/wireguard/wg-b.conf\"\nvpn_interface = \"wg-b\"\n\
-             port_forward = \"natpmp\"\npeer_fingerprint = \"-BB1001-\"\n\
+             port_forward = \"natpmp\"\nidentity = \"custom\"\npeer_fingerprint = \"-BB1001-\"\n\
              user_agent = \"ua-acct_b\"\n"
             .to_string();
         let cfg = cfg_with(dir.path(), &[natpmp("acct_a", "wg-a"), second]);
@@ -1146,7 +1148,7 @@ mod profile_construction_tests {
         let dir = tempfile::tempdir().unwrap();
         let second = "[[profile]]\nid = \"acct_b\"\nnetwork = \"vpn\"\nvpn_type = \"wireguard\"\n\
              vpn_config = \"/etc/wireguard/wg-b.conf\"\nvpn_interface = \"wg-b\"\n\
-             port_forward = \"natpmp\"\npeer_fingerprint = \"-BB1001-\"\n\
+             port_forward = \"natpmp\"\nidentity = \"custom\"\npeer_fingerprint = \"-BB1001-\"\n\
              user_agent = \"ua-acct_b\"\n"
             .to_string();
         let cfg = cfg_with(
@@ -1179,7 +1181,7 @@ mod profile_construction_tests {
         let dir = tempfile::tempdir().unwrap();
         let second = "[[profile]]\nid = \"acct_b\"\nnetwork = \"vpn\"\nvpn_type = \"wireguard\"\n\
              vpn_config = \"/etc/wireguard/wg-b.conf\"\nvpn_interface = \"wg-b\"\n\
-             port_forward = \"natpmp\"\npeer_fingerprint = \"-BB1001-\"\n\
+             port_forward = \"natpmp\"\nidentity = \"custom\"\npeer_fingerprint = \"-BB1001-\"\n\
              user_agent = \"ua-acct_b\"\n"
             .to_string();
         let cfg = cfg_with(dir.path(), &[natpmp("acct_a", "wg-a"), second]);

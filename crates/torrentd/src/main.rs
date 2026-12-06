@@ -1146,7 +1146,7 @@ http_listen = "127.0.0.1:8080"
                  [[profile]]\nid = \"acct_a\"\n\
                  network = \"vpn\"\nvpn_type = \"wireguard\"\n\
                  vpn_config = \"/etc/wireguard/wg0.conf\"\nvpn_interface = \"wg0\"\n\
-                 listen_port = 6891\npeer_fingerprint = \"-AA1000-\"\n\
+                 listen_port = 6891\nidentity = \"custom\"\npeer_fingerprint = \"-AA1000-\"\n\
                  user_agent = \"ua-a\"\nallowed_tracker_domains = [\"t.example\"]\n"
             ),
         )
@@ -1310,7 +1310,7 @@ http_listen = "127.0.0.1:8080"
         let profile = |ovpn: &std::path::Path| {
             cfg_from(&format!(
                 "{TOP}\n[[profile]]\nid = \"acct_b\"\nnetwork = \"vpn\"\n\
-                 vpn_type = \"openvpn\"\nvpn_config = \"{}\"\nvpn_interface = \"tun-b\"\n",
+                 vpn_type = \"openvpn\"\nvpn_config = \"{}\"\nvpn_interface = \"tun-b\"\nidentity = \"honest\"\n",
                 ovpn.display()
             ))
         };
