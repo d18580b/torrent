@@ -131,7 +131,12 @@ use super::route;
 
 /// The arguments `bring_up` hands to `openvpn`, in order. Split out so the
 /// routing flags are asserted without an `openvpn` binary.
-fn openvpn_args<'a>(config: &'a str, iface: &'a str, pid_file: &'a str) -> Vec<&'a str> {
+fn openvpn_args<'a>(
+    config: &'a str,
+    iface: &'a str,
+    pid_file: &'a str,
+    management: &'a str,
+) -> Vec<&'a str> {
     vec![
         "--daemon",
         "--config",
@@ -169,7 +174,127 @@ fn openvpn_args<'a>(config: &'a str, iface: &'a str, pid_file: &'a str) -> Vec<&
         // Keep the device across a reconnect: the routing below lives in a
         // table keyed on its ifindex (see the module docs).
         "--persist-tun",
+        // The daemon's own window on whether openvpn is connected to its
+        // server, which the health monitor reads ([`session`]). A unix
+        // socket beside the pid file, so only the daemon's uid reaches it; a
+        // profile's file may not name one of its own (`refusal_reason`).
+        "--management",
+        management,
+        "unix",
     ]
+}
+
+/// The longest path a unix socket can have: `sun_path` is 108 bytes, the
+/// last of them the terminating NUL. openvpn truncates a longer one without
+/// saying so, and the monitor would then never find the socket it named.
+const SOCKET_PATH_MAX: usize = 107;
+
+/// What openvpn's management interface says of its connection to the
+/// server ([`session`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Session {
+    /// `CONNECTED`: the session with the server is up and carrying the
+    /// tunnel.
+    Connected,
+    /// Any other state, named as openvpn names it: `RECONNECTING` after a
+    /// `ping-restart`, `WAIT` or `AUTH` while it negotiates again, and so on.
+    /// The tun device, its address and its routes stay through all of them
+    /// (`--persist-tun`), and nothing sent into it reaches the server.
+    Down(String),
+}
+
+/// Why [`session`] could not say.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionProbeUnavailable {
+    /// The management socket could not be connected to: no openvpn is
+    /// listening on it.
+    Unreachable,
+    /// The socket was connected to, and the exchange then failed or did not
+    /// finish within its timeout.
+    Io,
+    /// openvpn answered with nothing the probe recognises as a state.
+    Unparseable,
+    /// The probe did not return within the monitor's deadline.
+    TimedOut,
+    /// The task running the probe failed.
+    TaskFailed,
+}
+
+impl SessionProbeUnavailable {
+    /// The `reason` a log line names it by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::Io => "io",
+            Self::Unparseable => "unparseable",
+            Self::TimedOut => "timed_out",
+            Self::TaskFailed => "task_failed",
+        }
+    }
+}
+
+/// Where the openvpn running `iface` listens for management commands, under
+/// the state directory `run_dir` beside its pid file.
+fn management_socket(run_dir: &Path, iface: &str) -> PathBuf {
+    run_dir.join(format!("openvpn-{iface}.mgmt"))
+}
+
+/// Whether the openvpn the daemon raised on `iface`, with its records under
+/// `run_dir`, is connected to its server, as its management interface's
+/// `state` command reports it. Blocking: one exchange over a unix socket,
+/// each read and write bounded by `exec::QUICK`.
+///
+/// What tells a live OpenVPN tunnel from a dead one that keeps its address.
+/// A server that stops answering leaves openvpn's tun device standing, with
+/// its address and the daemon's routes, through every reconnect
+/// (`--persist-tun`); once its `ping-restart` timer fires openvpn reports
+/// `RECONNECTING`, and it reports `CONNECTED` again only once a server has
+/// taken it back. The device's own byte counters cannot tell the two apart
+/// as well: they count only the tunnel's inner traffic, and a seed whose
+/// peers have all gone sends with nothing answering through a healthy
+/// tunnel too.
+pub fn session(run_dir: &Path, iface: &str) -> Result<Session, SessionProbeUnavailable> {
+    use std::io::Read as _;
+    use std::io::Write as _;
+    let mut stream = std::os::unix::net::UnixStream::connect(management_socket(run_dir, iface))
+        .map_err(|_| SessionProbeUnavailable::Unreachable)?;
+    stream
+        .set_read_timeout(Some(exec::QUICK))
+        .and_then(|()| stream.set_write_timeout(Some(exec::QUICK)))
+        .map_err(|_| SessionProbeUnavailable::Io)?;
+    // `quit` has openvpn close the connection once it has answered `state`,
+    // so the answer ends where the stream does.
+    stream
+        .write_all(b"state\nquit\n")
+        .map_err(|_| SessionProbeUnavailable::Io)?;
+    let mut answer = Vec::new();
+    stream
+        .read_to_end(&mut answer)
+        .map_err(|_| SessionProbeUnavailable::Io)?;
+    parse_state(&String::from_utf8_lossy(&answer))
+}
+
+/// [`session`]'s reading of openvpn's answer to `state`: a banner and any
+/// real-time notifications, each a line opening with `>`, then
+/// `<unix time>,<STATE>,<detail>,…` and `END`.
+fn parse_state(text: &str) -> Result<Session, SessionProbeUnavailable> {
+    let state = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('>'))
+        .take_while(|l| *l != "END")
+        .filter_map(|l| {
+            let mut fields = l.split(',');
+            fields.next()?.parse::<u64>().ok()?;
+            fields.next().filter(|s| !s.is_empty())
+        })
+        .last()
+        .ok_or(SessionProbeUnavailable::Unparseable)?;
+    Ok(if state == "CONNECTED" {
+        Session::Connected
+    } else {
+        Session::Down(state.to_string())
+    })
 }
 
 /// Why `name`, the directive an `.ovpn` line gives, is refused, or `None`
@@ -665,9 +790,26 @@ impl VpnManager for OpenvpnManager {
         let iface = exec::iface(&profile.interface).map_err(VpnError::Io)?;
         let config = profile.config_path.to_string_lossy();
         let pid_path = pid_file.to_string_lossy();
+        let socket = management_socket(&self.run_dir, iface);
+        let socket_path = socket.to_string_lossy();
+        if socket_path.len() > SOCKET_PATH_MAX {
+            // openvpn would cut the name short without a word, and the
+            // monitor, never reaching the socket, would fence the profile
+            // `probe_unavailable` minutes later with nothing naming why.
+            return Err(VpnError::Spawn(format!(
+                "openvpn's management socket {socket_path} is {} bytes long, over the {SOCKET_PATH_MAX} a \
+                 unix socket's path may have: move the state directory (resume_dir's parent) \
+                 somewhere shorter",
+                socket_path.len(),
+            )));
+        }
+        // One left by an openvpn that was killed outright would stand in the
+        // way of the new one's. The path is this daemon's alone.
+        // ignore-result: a socket that is not there is what this wants.
+        let _ = std::fs::remove_file(&socket);
         let out = exec::run(
             "openvpn",
-            &openvpn_args(&config, iface, &pid_path),
+            &openvpn_args(&config, iface, &pid_path, &socket_path),
             None,
             exec::CHANGE,
         )
@@ -1025,13 +1167,148 @@ mod tests {
         (d, m)
     }
 
+    /// The monitor's only liveness signal for an OpenVPN tunnel is the
+    /// management socket: drop the flag, or move it ahead of `--config`
+    /// where nothing stops a later line naming another, and the monitor
+    /// reads every OpenVPN profile as unavailable.
+    #[test]
+    fn openvpn_listens_for_the_daemon_on_a_unix_socket_of_its_own() {
+        let args = openvpn_args(
+            "/etc/openvpn/a.conf",
+            "tun-a",
+            "/var/lib/torrentd/p.pid",
+            "/var/lib/torrentd/openvpn-tun-a.mgmt",
+        );
+        let config = args.iter().position(|a| *a == "--config").unwrap();
+        let at = args
+            .windows(3)
+            .position(|w| {
+                w == [
+                    "--management",
+                    "/var/lib/torrentd/openvpn-tun-a.mgmt",
+                    "unix",
+                ]
+            })
+            .unwrap_or_else(|| panic!("no unix management socket: {args:?}"));
+        assert!(at > config, "{args:?}");
+        assert_eq!(
+            management_socket(Path::new("/var/lib/torrentd"), "tun-a"),
+            Path::new("/var/lib/torrentd/openvpn-tun-a.mgmt"),
+        );
+    }
+
+    /// The answer openvpn 2.6 and 2.7 give `state`, banner first.
+    #[test]
+    fn a_state_answer_reads_as_its_last_state() {
+        let banner =
+            ">INFO:OpenVPN Management Interface Version 5 -- type 'help' for more info\r\n";
+        let connected =
+            format!("{banner}1733420000,CONNECTED,SUCCESS,10.8.0.2,10.9.0.2,1194,,,\r\nEND\r\n");
+        assert_eq!(parse_state(&connected), Ok(Session::Connected));
+        let reconnecting = format!(
+            "{banner}>HOLD:Waiting for hold release:0\r\n\
+             1733420042,RECONNECTING,ping-restart,,,,,\r\nEND\r\n"
+        );
+        assert_eq!(
+            parse_state(&reconnecting),
+            Ok(Session::Down("RECONNECTING".to_string()))
+        );
+        // A notification after the answer is not part of it.
+        let notified = format!(
+            "{banner}1733420050,WAIT,,,,,,\r\nEND\r\n>STATE:1733420051,CONNECTED,SUCCESS,,,,,\r\n"
+        );
+        assert_eq!(
+            parse_state(&notified),
+            Ok(Session::Down("WAIT".to_string()))
+        );
+        for garbage in [
+            "",
+            banner,
+            "END\r\n",
+            "ERROR: unknown command\r\nEND\r\n",
+            "x,CONNECTED\r\n",
+        ] {
+            assert_eq!(
+                parse_state(garbage),
+                Err(SessionProbeUnavailable::Unparseable),
+                "{garbage:?}"
+            );
+        }
+    }
+
+    /// A socket nobody listens on is no verdict on the tunnel.
+    #[test]
+    fn a_missing_management_socket_is_unreachable_not_down() {
+        let (d, _m) = mgr();
+        assert_eq!(
+            session(d.path(), "tun-a"),
+            Err(SessionProbeUnavailable::Unreachable)
+        );
+    }
+
+    /// The whole exchange over a real socket: what is sent, and that the
+    /// answer is read to the end openvpn's `quit` makes.
+    #[test]
+    fn the_session_probe_asks_for_the_state_and_quits() {
+        use std::io::BufRead as _;
+        use std::io::Write as _;
+        let (d, _m) = mgr();
+        let listener =
+            std::os::unix::net::UnixListener::bind(management_socket(d.path(), "tun-a")).unwrap();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut lines = std::io::BufReader::new(conn.try_clone().unwrap()).lines();
+            let mut conn = conn;
+            conn.write_all(b">INFO:OpenVPN Management Interface Version 5\r\n")
+                .unwrap();
+            let asked = lines.next().unwrap().unwrap();
+            conn.write_all(b"1733420042,RECONNECTING,ping-restart,,,,,\r\nEND\r\n")
+                .unwrap();
+            let quit = lines.next().unwrap().unwrap();
+            (asked, quit)
+        });
+        assert_eq!(
+            session(d.path(), "tun-a"),
+            Ok(Session::Down("RECONNECTING".to_string()))
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            ("state".to_string(), "quit".to_string())
+        );
+    }
+
+    /// openvpn would truncate the name and the monitor never find it, so
+    /// the bring-up refuses it, before anything is spawned.
+    #[test]
+    fn a_state_directory_too_long_for_the_socket_is_refused_at_bring_up() {
+        let d = tempfile::tempdir().unwrap();
+        let long = d.path().join("x".repeat(120));
+        let config = d.path().join("a.ovpn");
+        std::fs::write(&config, "client\nremote 192.0.2.1 1194\n").unwrap();
+        let m = OpenvpnManager::with_boot_id(long, Some(BOOT));
+        match m.bring_up(&VpnTunnel {
+            r#type: torrentd_engine::VpnType::Openvpn,
+            config_path: config,
+            interface: "tun-a".to_string(),
+        }) {
+            Err(VpnError::Spawn(msg)) => assert!(msg.contains("management socket"), "{msg}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!m.pid_file("tun-a").exists(), "nothing was spawned");
+    }
+
     /// openvpn installs no routes and never takes the default gateway: at
     /// a9eb5a1 a server's pushed `redirect-gateway` moved the host's default
     /// route — every other process and every other profile — into this
     /// tunnel. Drop either flag and this fails.
     #[test]
     fn openvpn_runs_with_no_routes_of_its_own_and_no_gateway_redirect() {
-        let args = openvpn_args("/etc/openvpn/a.conf", "tun-a", "/var/lib/torrentd/p.pid");
+        let args = openvpn_args(
+            "/etc/openvpn/a.conf",
+            "tun-a",
+            "/var/lib/torrentd/p.pid",
+            "/var/lib/torrentd/openvpn-tun-a.mgmt",
+        );
         assert!(args.contains(&"--route-noexec"), "{args:?}");
         let filter = args
             .windows(3)
@@ -1049,7 +1326,12 @@ mod tests {
     /// before, or drop it, and this fails.
     #[test]
     fn script_security_1_overrides_whatever_the_file_sets() {
-        let args = openvpn_args("/etc/openvpn/a.conf", "tun-a", "/var/lib/torrentd/p.pid");
+        let args = openvpn_args(
+            "/etc/openvpn/a.conf",
+            "tun-a",
+            "/var/lib/torrentd/p.pid",
+            "/var/lib/torrentd/openvpn-tun-a.mgmt",
+        );
         let config = args.iter().position(|a| *a == "--config").unwrap();
         let level = args
             .windows(2)
@@ -1072,7 +1354,12 @@ mod tests {
     /// and this fails.
     #[test]
     fn the_built_in_dns_script_is_disabled_after_the_config() {
-        let args = openvpn_args("/etc/openvpn/a.conf", "tun-a", "/var/lib/torrentd/p.pid");
+        let args = openvpn_args(
+            "/etc/openvpn/a.conf",
+            "tun-a",
+            "/var/lib/torrentd/p.pid",
+            "/var/lib/torrentd/openvpn-tun-a.mgmt",
+        );
         let config = args.iter().position(|a| *a == "--config").unwrap();
         let disable = args
             .windows(4)
@@ -1257,7 +1544,12 @@ mod tests {
     /// bare and the monitor fences the profile on every reconnect.
     #[test]
     fn a_reconnect_keeps_the_device_its_routing_lives_on() {
-        let args = openvpn_args("/etc/openvpn/a.conf", "tun-a", "/var/lib/torrentd/p.pid");
+        let args = openvpn_args(
+            "/etc/openvpn/a.conf",
+            "tun-a",
+            "/var/lib/torrentd/p.pid",
+            "/var/lib/torrentd/openvpn-tun-a.mgmt",
+        );
         assert!(args.contains(&"--persist-tun"), "{args:?}");
     }
 

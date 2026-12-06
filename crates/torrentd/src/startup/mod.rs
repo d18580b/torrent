@@ -736,6 +736,7 @@ pub async fn boot(
             metrics.clone(),
             std::time::Duration::from_secs(cfg.vpn_handshake_max_age_secs),
             fencing.subscribe(),
+            cfg.state_dir(),
         ),
     );
 
