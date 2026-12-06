@@ -104,7 +104,8 @@
 //! * The file is read before `openvpn` is spawned, and by `--check-config`
 //!   ([`config_refusal`]), and a file naming a hook (`dns-updown` included,
 //!   unless it is `disable`), a plugin or other directive that loads a
-//!   shared library, a management interface, a nested `config`, a directive
+//!   shared library, a management interface or any `management-*` setting
+//!   of the daemon's own, a nested `config`, a directive
 //!   that changes how openvpn runs its own process, or one that has openvpn
 //!   write a path the file chooses (`log`, `status` and the like) is refused
 //!   with the directive named ([`refused_directive`]). The flag alone would
@@ -360,6 +361,16 @@ fn refusal_reason(name: &str, args: &[String]) -> Option<&'static str> {
             Some("loads a shared library into openvpn from a path the file chooses")
         }
         "management" => Some("opens a control interface that can drive openvpn"),
+        // openvpn rejects every `management-*` directive unless `management`
+        // is set, and the daemon always sets it, so here each one would take
+        // effect on the daemon's own socket: `management-hold` and
+        // `management-query-passwords` stall the bring-up waiting on a client
+        // that never answers, `management-client` turns the socket into an
+        // outbound connection, and `management-external-key` hands signing to
+        // that socket.
+        n if n.starts_with("management-") => {
+            Some("changes the daemon's management interface, which the file may not configure")
+        }
         "script-security" => match args.first().map(String::as_str) {
             Some("0" | "1") => None,
             _ => Some("above 1 lets the file run external programs"),
@@ -1470,6 +1481,14 @@ mod tests {
             ("dns-updown force", "dns-updown"),
             ("dns-updown", "dns-updown"),
             ("management 0.0.0.0 7505", "management"),
+            // The daemon always passes `--management`, so each of these
+            // would act on its socket rather than fail as openvpn's own
+            // "--management is not specified" error.
+            ("management-hold", "management-hold"),
+            ("management-query-passwords", "management-query-passwords"),
+            ("management-external-key", "management-external-key"),
+            ("management-client", "management-client"),
+            ("management-signal", "management-signal"),
             ("script-security 2", "script-security"),
             ("script-security 3 system", "script-security"),
             ("script-security", "script-security"),

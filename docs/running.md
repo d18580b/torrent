@@ -754,7 +754,9 @@ directory, as code. The daemon closes this two ways, as it refuses
   `iproute`, `plugin`, `pkcs11-providers`, `show-pkcs11-ids`, `engine`,
   `providers` with an argument holding a `/` (a bare name such as
   `providers legacy default` loads only from OpenSSL's own module directory
-  and is allowed), `management`, `script-security` above 1, `daemon`,
+  and is allowed), `management` or any `management-*` directive (the
+  daemon gives `openvpn` its own management socket, which the file may not
+  configure), `script-security` above 1, `daemon`,
   `chroot`, `cd`, `config` (a nested include), or one that has `openvpn` create or overwrite a path the file chooses as the
   daemon's user — `log`, `log-append`, `status`, `replay-persist`,
   `ifconfig-pool-persist`, `tls-export-cert`, `genkey` (the daemon's
