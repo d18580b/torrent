@@ -250,6 +250,130 @@ fn a_recheck_verdict_survives_a_sigkill() {
     assert_exits_zero(&mut child.0, Duration::from_secs(30));
 }
 
+/// Issue #844: a SIGTERM writes the release of every `.torrent` add whose
+/// check ended, so the next boot loads it running rather than paused and
+/// held for a check slot again. While other adds still wait, the record of
+/// held adds is rewritten at most once a minute, and the stop used to leave
+/// the releases since the last write unwritten.
+///
+/// Three adds whose check takes a while (a large sparse payload, hashed
+/// whole) hold three of the four check slots, so the small add's check
+/// ends while they still run, and a fourth waits behind it: its release is
+/// batched, not written. The stop comes while they still check, and
+/// `check_holds.json` must name the slow ones and not the small one.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_sigterm_writes_the_release_of_adds_whose_check_ended() {
+    use base64::Engine as _;
+    use sha1::Digest;
+
+    // Large enough that hashing it outlasts the small add's check and the
+    // polls below; sparse, so it costs no disk.
+    const SLOW_LEN: u64 = 16 << 30;
+    const SLOW_PIECE: u64 = 16 << 20;
+    const PIECE: usize = 16384;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let addr = &free_http();
+    let cfg = write_config(p, free_port(), addr);
+    let log = DaemonLog::new(p);
+    let add = |torrent: &[u8]| -> String {
+        let (code, body) = http(
+            addr,
+            "POST",
+            "/v1/torrents",
+            Some(&format!(
+                "{{\"profile_id\":\"{PROFILE}\",\"source\":{{\"kind\":\"metainfo\",\
+                 \"data\":\"{}\"}}}}",
+                base64::engine::general_purpose::STANDARD.encode(torrent),
+            )),
+        );
+        assert_eq!(code, 201, "{body}");
+        libtorrent_safe::info_hash_from_torrent(torrent)
+            .unwrap()
+            .to_hex()
+    };
+    // A payload whose hashes are junk: its check reads all of it, and finds
+    // nothing, which is a check that ended all the same.
+    let slow = |name: &str| -> Vec<u8> {
+        let file = std::fs::File::create(p.join("data").join(name)).unwrap();
+        file.set_len(SLOW_LEN).unwrap();
+        let pieces = SLOW_LEN / SLOW_PIECE;
+        let mut torrent = format!(
+            "d4:infod6:lengthi{SLOW_LEN}e4:name{}:{name}12:piece lengthi{SLOW_PIECE}e6:pieces{}:",
+            name.len(),
+            pieces * 20,
+        )
+        .into_bytes();
+        torrent.extend(std::iter::repeat_n(0xA5, pieces as usize * 20));
+        torrent.extend_from_slice(b"ee");
+        torrent
+    };
+    let payload: Vec<u8> = (0..PIECE).map(|i| (i % 251) as u8).collect();
+    std::fs::write(p.join("data").join("quick"), &payload).unwrap();
+    let mut quick =
+        format!("d4:infod6:lengthi{PIECE}e4:name5:quick12:piece lengthi{PIECE}e6:pieces20:")
+            .into_bytes();
+    quick.extend_from_slice(&sha1::Sha1::digest(&payload));
+    quick.extend_from_slice(b"ee");
+
+    let child = start(&cfg, &log);
+    wait_healthy(addr);
+    let mut slow_ihs: Vec<String> = ["slow1", "slow2", "slow3"]
+        .into_iter()
+        .map(|name| add(&slow(name)))
+        .collect();
+    let quick_ih = add(&quick);
+    slow_ihs.push(add(&slow("slow4")));
+
+    let seen = settled_in(
+        addr,
+        &quick_ih,
+        Duration::from_secs(60),
+        |phase, progress| phase == "seeding" && progress == 1.0,
+    );
+    assert!(seen.is_ok(), "the quick add never seeded: {seen:?}");
+    let holds = p.join("check_holds.json");
+    let record = || std::fs::read_to_string(&holds).unwrap_or_default();
+    // Without a slow check still running the queue is idle, and writes the
+    // release at once: the stop would have nothing left to write.
+    let checking = slow_ihs[..3]
+        .iter()
+        .filter(|ih| torrent_phase(addr, ih).as_deref() == Some("checking"))
+        .count();
+    assert!(
+        checking > 0,
+        "every slow check ended before the stop; the test needs a larger SLOW_LEN"
+    );
+    child.stop();
+
+    let record = record();
+    assert!(
+        !record.contains(quick_ih.as_str()),
+        "the stop left the add whose check ended in the record of held adds: {record}"
+    );
+    assert!(
+        record.contains(slow_ihs[3].as_str()),
+        "the add still waiting for a slot left the record: {record}"
+    );
+
+    // The next boot loads it running: it seeds without a check slot.
+    let child = start(&cfg, &log);
+    wait_healthy(addr);
+    let seen = settled_in(
+        addr,
+        &quick_ih,
+        Duration::from_secs(30),
+        |phase, progress| phase == "seeding" && progress == 1.0,
+    );
+    assert!(
+        seen.is_ok(),
+        "the quick add did not seed after the restart: {seen:?}"
+    );
+    child.stop();
+}
+
 /// Spawn the daemon against `cfg`, its output appended to `log`.
 fn start(cfg: &std::path::Path, log: &DaemonLog) -> Running {
     Running(
