@@ -1780,6 +1780,70 @@ fn a_refused_pause_does_not_stop_the_shutdown_drain() {
     assert_eq!((unsaved, written), (0, 2));
 }
 
+/// The drain pauses every session but posts no state update, so a `stopped`
+/// announce that fails while it runs (a UDP tracker that never answers times
+/// out after `stop_tracker_timeout`) must still read as a stop: counted as
+/// `kind="stopped"`, with no tracker-failure warning, even for a torrent the
+/// state map last saw seeding. The same failure outside a shutdown is
+/// `kind="error"` (`the_same_timeout_on_a_seeding_torrent_is_a_tracker_failure`).
+#[test]
+fn a_tracker_failure_during_the_shutdown_drain_is_counted_as_a_stop() {
+    let engine = Arc::new(MockEngine::new().with_auto_save_resume(true));
+    let state = loaded(&engine, 1);
+    let h = state.handles()[0];
+    state.update(&h.infohash, |st| st.phase = TorrentPhase::Seeding);
+    engine.push_alert(Alert::TrackerError {
+        hdr: AlertHeader {
+            kind: AlertKind::TrackerError,
+            infohash: Some(h.infohash),
+            handle: Some(h),
+            timestamp_us: 0,
+        },
+        error_code: 36,
+        error_category: libtorrent_safe::alert::ErrorCategory::Libtorrent,
+        aborted: false,
+        times_in_row: 1,
+        tracker_url: "udp://t:6969/announce".into(),
+        message: String::new(),
+    });
+    let source: Arc<dyn AlertSource> = Arc::new(single_profile_source(engine.clone()));
+    let resume: Arc<dyn ResumeStore> = Arc::new(MemoryResumeStore::new());
+    let torrents: Arc<dyn TorrentStore> = Arc::new(MemoryTorrentStore::new());
+    let recording = Arc::new(RecordingSink::new());
+    let metrics: Arc<dyn MetricsSink> = recording.clone();
+    let clock: Arc<dyn Clock> = Arc::new(MockClock::new());
+    let mut tracker_failures = TrackerFailureLog::default();
+    let unsaved = run_shutdown(
+        ShutdownReason::Test,
+        DEFAULT_SHUTDOWN_DEADLINE,
+        &source,
+        &state,
+        &resume,
+        &torrents,
+        &metrics,
+        &clock,
+        None,
+        None,
+        None,
+        &mut ListenFailures::default(),
+        &mut tracker_failures,
+    );
+    assert_eq!(unsaved, 0);
+    assert!(state.is_shutting_down());
+    let kinds: Vec<_> = recording
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            MetricCall::IncCounter { name, labels } if name == "tracker_alerts_total" => labels
+                .into_iter()
+                .find(|(k, _)| k == "kind")
+                .map(|(_, v)| v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, vec!["stopped".to_string()]);
+}
+
 #[test]
 fn the_shutdown_drain_asks_only_for_modified_resume_data() {
     let engine = Arc::new(MockEngine::new().with_auto_save_resume(true));

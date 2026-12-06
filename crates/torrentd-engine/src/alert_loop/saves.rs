@@ -103,6 +103,9 @@ pub(super) fn run_shutdown(
 
     let stop_at = started + deadline;
 
+    // Before the pause, so a `stopped` announce that fails while the drain
+    // runs is counted as a stop rather than as the tracker's failure.
+    state.begin_shutdown();
     stop_announcing(source);
 
     // Drain whatever's pending so the resume queue is in a known state. A pop
