@@ -304,6 +304,20 @@ jobs:
       - run: mise run test-daemon
       - run: mise run test-torrentctl
 
+      # The upgrade from v0.2.0: the release's binary makes state, and this
+      # build boots on it. Its overlayfs test mounts in a user namespace of
+      # its own, which Ubuntu 24.04's AppArmor refuses until this is lifted
+      # (the vpn-netns job says more); TORRENTD_REQUIRE_USERNS makes a
+      # namespace that still cannot be made a failure, not a skip.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - run: mise run test-upgrade
+        env:
+          TORRENTD_REQUIRE_USERNS: '1'
+
   arm64:
     name: test + lifecycle on arm64
     # A native arm64 runner, as the release's arm64 builds use: the release

@@ -8,7 +8,7 @@
 #   mise run setup       # install nightly rustfmt + activate the hooks (once)
 #   mise run fmt|fmt-fix|lint|lint-fix|test|check|msrv|rustfmt-toolchain
 #   mise run verify|verify-all|commit-lint-branch [base]
-#   mise run test-shim|test-shim-asan|test-lifecycle|test-daemon|test-torrentctl|test-netns|test-all|test-alerts
+#   mise run test-shim|test-shim-asan|test-lifecycle|test-daemon|test-torrentctl|test-upgrade|test-netns|test-all|test-alerts
 #   mise run openapi|openapi-check|test-fault-injection|release-features|deny
 #   mise run lint-tracing|lint-workflows|size-check|container|image-check|commit-lint <file-or-range>
 #   mise run dist|dist-musl
@@ -267,6 +267,54 @@ run = [
   "cargo test -p torrentctl --test e2e -- --ignored --test-threads=1",
 ]
 
+# The released v0.2.0 build makes real state, and this build boots on it
+# (crates/torrentd/tests/upgrade.rs). The release's own tarball is fetched,
+# checked against the digest its SHA256SUMS published, and unpacked under
+# target/upgrade-from, where a finished fetch is kept. The release ships
+# x86_64 only, so on any other machine this task says so and skips, since
+# verify and test-all run it there too; under CI (CI set) that skip is a
+# failure instead, so a runner that moves off x86_64 cannot quietly drop the
+# test. One test at a time, for test-daemon's reason.
+# TORRENTD_REQUIRE_USERNS=1 makes the overlayfs test fail rather than skip
+# where no user namespace can be made; the CI job sets it.
+[tasks.test-upgrade]
+description = "Layer 3: state the v0.2.0 release made, booted by this build"
+run = '''
+set -eu
+arch=$(uname -m)
+if [ "$arch" != x86_64 ]; then
+  msg="test-upgrade needs x86_64: v0.2.0 shipped torrentd for x86_64 only, and this machine is $arch"
+  if [ -n "${CI:-}" ]; then
+    echo "::error::$msg"
+    exit 1
+  fi
+  echo "skipping: $msg" >&2
+  exit 0
+fi
+name=torrent-0.2.0-x86_64-unknown-linux-gnu
+sha=274ab57f4bce9dcd722c112880d683904a880016545f799a8150ec6b92a892d7
+url=https://github.com/d18580b/torrent/releases/download/v0.2.0/$name.tar.gz
+root=$PWD/target/upgrade-from
+if [ ! -x "$root/$name/torrentd" ]; then
+  rm -rf "$root"
+  mkdir -p "$root"
+  curl -fsSL --retry 3 --max-time 300 -o "$root/$name.tar.gz" "$url"
+  if ! printf '%s  %s\n' "$sha" "$root/$name.tar.gz" | sha256sum --check --quiet; then
+    echo "::error::$url does not match the digest v0.2.0's SHA256SUMS published"
+    rm -rf "$root"
+    exit 1
+  fi
+  # Unpacked aside and moved into place whole, so an interrupted unpack is
+  # fetched again rather than kept.
+  mkdir "$root/unpack"
+  tar -xzf "$root/$name.tar.gz" -C "$root/unpack"
+  mv "$root/unpack/$name" "$root/$name"
+  rm -rf "$root/unpack" "$root/$name.tar.gz"
+fi
+TORRENTD_UPGRADE_FROM="$root/$name" \
+  cargo test -p torrentd --test upgrade -- --ignored --test-threads=1
+'''
+
 # Every test that needs a real kernel network stack: the kill switch's real
 # `nft` tests and WireGuard's live-link tests in the binary target, the
 # listen-device test, and the daemon end to end over a real tunnel
@@ -470,6 +518,7 @@ run = [
   "mise run test-lifecycle",
   "mise run test-daemon",
   "mise run test-torrentctl",
+  "mise run test-upgrade",
   "mise run test-netns",
   "mise run test-alerts",
 ]
@@ -510,6 +559,7 @@ run = [
   "mise run test-lifecycle",
   "mise run test-daemon",
   "mise run test-torrentctl",
+  "mise run test-upgrade",
 ]
 
 [tasks.verify-all]
