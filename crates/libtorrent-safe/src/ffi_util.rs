@@ -194,6 +194,13 @@ mod tests {
         assert_eq!(fixed_c_str(&buf::<4>(b"")), "");
     }
 
+    /// A list the shim left empty (null, count 0) reads as no statuses,
+    /// without building a slice from the null pointer.
+    #[test]
+    fn an_empty_status_list_reads_as_none() {
+        assert!(StatusListGuard::new().statuses().is_empty());
+    }
+
     /// A buffer with no NUL is read whole and no further.
     #[test]
     fn a_fixed_buffer_without_a_nul_is_read_whole() {

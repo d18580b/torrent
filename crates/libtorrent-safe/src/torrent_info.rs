@@ -286,6 +286,14 @@ mod tests {
         }
     }
 
+    /// Lists the shim left empty (null, count 0) read as no entries, without
+    /// building a slice from the null pointer.
+    #[test]
+    fn empty_file_and_tracker_lists_read_as_none() {
+        assert!(FileListGuard::new().entries().is_empty());
+        assert!(TrackerListGuard::new().entries().is_empty());
+    }
+
     #[test]
     fn details_sentinels_become_none() {
         let mut raw: ffi::lt_torrent_details = unsafe { std::mem::zeroed() };

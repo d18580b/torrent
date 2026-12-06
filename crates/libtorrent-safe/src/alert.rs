@@ -635,4 +635,40 @@ mod tests {
         assert_eq!(ffi::lt_alert_kind_LT_ALERT_TORRENT_LOG, 17);
         assert_eq!(ffi::lt_alert_kind_LT_ALERT_TRACKER_REPLY, 28);
     }
+
+    /// The names metrics and logs carry: libtorrent's own alert and category
+    /// names.
+    #[test]
+    fn kinds_and_categories_have_their_libtorrent_names() {
+        assert_eq!(
+            AlertKind::StorageMovedFailed.as_str(),
+            "storage_moved_failed"
+        );
+        assert_eq!(AlertKind::TrackerReply.as_str(), "tracker_reply");
+        assert_eq!(ErrorCategory::Libtorrent.as_str(), "libtorrent");
+        assert_eq!(ErrorCategory::Other.as_str(), "other");
+    }
+
+    /// Each flag of a status view is read from its own field, and a nonzero
+    /// value is true whatever it is.
+    #[test]
+    fn a_status_view_reads_each_flag_from_its_field() {
+        let mut raw: ffi::lt_torrent_status_view = unsafe { std::mem::zeroed() };
+        assert!(
+            TorrentStatusView::from_raw(&raw).is_none(),
+            "handle 0 is no torrent"
+        );
+        raw.handle = 7;
+        let none = TorrentStatusView::from_raw(&raw).expect("a torrent");
+        assert!(!none.is_finished && !none.is_seeding && !none.has_metadata);
+
+        raw.is_finished = 2;
+        let finished = TorrentStatusView::from_raw(&raw).expect("a torrent");
+        assert!(finished.is_finished && !finished.is_seeding);
+
+        raw.is_finished = 0;
+        raw.is_seeding = 1;
+        let seeding = TorrentStatusView::from_raw(&raw).expect("a torrent");
+        assert!(seeding.is_seeding && !seeding.is_finished);
+    }
 }

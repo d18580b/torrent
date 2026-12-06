@@ -252,6 +252,75 @@ mod tests {
         assert_eq!(InfoHashes::default().keys().count(), 0);
     }
 
+    #[test]
+    fn a_v2_hash_shows_as_lowercase_hex() {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0xcd;
+        let v2 = InfoHashV2(bytes);
+        let hex = format!("cd{}", "0".repeat(62));
+        assert_eq!(v2.to_string(), hex);
+        assert_eq!(format!("{v2:?}"), format!("InfoHashV2({hex})"));
+        assert_eq!(InfoHashV2::from_hex(&hex), Some(v2));
+        assert_eq!(InfoHashV2::from_hex("cd"), None);
+    }
+
+    /// A hybrid torrent carries both hashes and a merkle root per file; a v1
+    /// torrent carries neither the v2 hash nor any root, and no file of
+    /// either is read as padding unless it is one.
+    #[test]
+    fn the_hashes_and_file_flags_are_read_from_the_metadata() {
+        let hybrid = torrent_metadata(&crate::session::tests::hybrid_torrent()).expect("parses");
+        let (v1, v2) = (
+            hybrid.infohash_v1.expect("a v1 hash"),
+            hybrid.infohash_v2.expect("a v2 hash"),
+        );
+        assert!(hybrid.has_v2());
+        assert_eq!(
+            hybrid.info_hashes(),
+            InfoHashes {
+                v1: Some(v1),
+                v2: Some(v2)
+            }
+        );
+        assert_eq!(hybrid.best_infohash(), Some(v1));
+        let real: Vec<_> = hybrid.files.iter().filter(|f| !f.pad_file).collect();
+        assert!(!real.is_empty());
+        assert!(real.iter().all(|f| f.pieces_root.is_some()), "{real:?}");
+
+        let plain = torrent_metadata(&crate::session::tests::single_file_torrent(
+            "v1.bin",
+            64 * 1024,
+            16 * 1024,
+        ))
+        .expect("parses");
+        assert!(!plain.has_v2());
+        assert_eq!(plain.infohash_v2, None);
+        let v1 = plain.infohash_v1.expect("a v1 hash");
+        assert_eq!(plain.best_infohash(), Some(v1));
+        assert_eq!(
+            plain.files,
+            [TorrentMetaFile {
+                path: "v1.bin".into(),
+                size: 64 * 1024,
+                pieces_root: None,
+                pad_file: false,
+            }]
+        );
+    }
+
+    /// libtorrent's own message for a buffer it cannot parse comes back.
+    #[test]
+    fn a_parse_failure_carries_libtorrents_message() {
+        let Err(Error::Shim(message)) = torrent_metadata(b"not bencode") else {
+            panic!("garbage parses");
+        };
+        assert!(message.contains("bdecode"), "{message}");
+        let mut empty = [0 as std::os::raw::c_char; 4];
+        assert_eq!(err_to_string(&empty), "unknown shim error");
+        empty[0] = b'x' as std::os::raw::c_char;
+        assert_eq!(err_to_string(&empty), "x");
+    }
+
     fn bstr(out: &mut Vec<u8>, s: &[u8]) {
         out.extend_from_slice(format!("{}:", s.len()).as_bytes());
         out.extend_from_slice(s);

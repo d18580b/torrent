@@ -39,3 +39,21 @@ impl From<Vec<u8>> for ResumeData {
         Self(v)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_data_is_its_bytes() {
+        let empty = ResumeData::new(Vec::new());
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+
+        let data = ResumeData::from(b"d1:ai2ee".to_vec());
+        assert!(!data.is_empty());
+        assert_eq!(data.len(), 8);
+        assert_eq!(data.as_bytes(), b"d1:ai2ee");
+        assert_eq!(data.into_inner(), b"d1:ai2ee");
+    }
+}

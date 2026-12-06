@@ -80,3 +80,28 @@ impl TorrentHandle {
         self.id
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_info_hash_shows_as_lowercase_hex() {
+        let mut bytes = [0u8; 20];
+        bytes[0] = 0xab;
+        bytes[19] = 0x01;
+        let ih = InfoHash(bytes);
+        assert_eq!(ih.as_bytes(), &bytes);
+        let hex = "ab00000000000000000000000000000000000001";
+        assert_eq!(ih.to_string(), hex);
+        assert_eq!(format!("{ih:?}"), format!("InfoHash({hex})"));
+        assert_eq!(InfoHash::from_hex(hex), Some(ih));
+    }
+
+    #[test]
+    fn a_handle_is_its_shim_id() {
+        let h = TorrentHandle::from_raw(42, [0; 20]).expect("a handle");
+        assert_eq!(h.raw_id(), 42);
+        assert!(TorrentHandle::from_raw(0, [0; 20]).is_none());
+    }
+}

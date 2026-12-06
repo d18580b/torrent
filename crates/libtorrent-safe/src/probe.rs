@@ -454,4 +454,16 @@ mod tests {
 
         assert!(add_info_hashes(&resume_params(b"not bencode".to_vec(), None)).is_err());
     }
+
+    /// Counter names resolve to libtorrent's indices: the first counter is
+    /// index 0, a later one is past it, and a name libtorrent does not know
+    /// is none.
+    #[test]
+    fn session_stats_names_resolve_to_their_indices() {
+        assert_eq!(session_stats_metric_index("peer.error_peers"), Some(0));
+        let sent = session_stats_metric_index("net.sent_bytes").expect("a known counter");
+        assert!(sent > 1, "{sent}");
+        assert_eq!(session_stats_metric_index("no.such_counter"), None);
+        assert_eq!(session_stats_metric_index("nul\0name"), None);
+    }
 }

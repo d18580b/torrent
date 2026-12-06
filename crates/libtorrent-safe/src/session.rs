@@ -1518,4 +1518,163 @@ pub(crate) mod tests {
             "no alert failed to translate"
         );
     }
+
+    #[test]
+    fn an_add_names_its_kind() {
+        let file = AddParams::File {
+            bytes: vec![1],
+            save_path: String::new(),
+            flags: TorrentFlags::empty(),
+            trackers: Vec::new(),
+        };
+        let magnet = AddParams::Magnet {
+            uri: String::new(),
+            save_path: String::new(),
+            flags: TorrentFlags::empty(),
+        };
+        let kinds = [
+            file.kind(),
+            magnet.kind(),
+            AddParams::resume(vec![1]).kind(),
+        ];
+        assert_eq!(kinds, ["file", "magnet", "resume"]);
+    }
+
+    /// The session-wide calls do what they say: pause and resume are read
+    /// back, the saved state restores a session, settings libtorrent cannot
+    /// take are refused, and stats come when asked for.
+    #[test]
+    fn the_session_wide_calls_are_read_back() {
+        let s = Session::new(&loopback_settings()).expect("session");
+        assert!(format!("{s:?}").starts_with("Session {"), "{s:?}");
+
+        assert!(!s.is_paused().expect("is_paused"));
+        s.pause().expect("pause");
+        assert!(s.is_paused().expect("is_paused"), "paused after pause");
+        s.resume().expect("resume");
+        assert!(!s.is_paused().expect("is_paused"), "running after resume");
+
+        let state = s.save_state().expect("save_state");
+        assert!(
+            state.len() > 2 && state.first() == Some(&b'd') && state.last() == Some(&b'e'),
+            "a bencoded dictionary: {state:?}"
+        );
+        Session::with_state(&loopback_settings(), &state).expect("restored from it");
+
+        let mut out_of_range = loopback_settings();
+        out_of_range.connections_limit = Some(u32::MAX);
+        assert!(
+            matches!(s.apply_settings(&out_of_range), Err(Error::Shim(m)) if m.contains("out of range")),
+            "a connections_limit past i32 is refused"
+        );
+
+        drop(s.drain_alerts());
+        s.post_session_stats();
+        let counters = wait_for(Duration::from_secs(10), || {
+            s.drain_alerts().into_iter().find_map(|a| match a {
+                Alert::SessionStats { counters, .. } => Some(counters),
+                _ => None,
+            })
+        })
+        .expect("a session_stats alert after post_session_stats");
+        assert!(!counters.is_empty());
+
+        assert_eq!(s.alert_translate_errors(), 0);
+        s.unknown_alerts.set(3);
+        assert_eq!(s.alert_translate_errors(), 3, "skipped alerts are counted");
+    }
+
+    /// The per-torrent commands reach the torrent, and the session's refusal
+    /// of a handle it never issued comes back as an error, not as `Ok`.
+    #[test]
+    fn per_torrent_commands_are_applied_or_refused() {
+        let dir = Scratch::new("commands");
+        let moved = Scratch::new("commands-moved");
+        let s = Session::new(&loopback_settings()).expect("session");
+        let h = s
+            .add_torrent(AddParams::File {
+                bytes: single_file_torrent("commands", 64 * 1024, 16 * 1024),
+                save_path: dir.path(),
+                flags: TorrentFlags::empty(),
+                trackers: Vec::new(),
+            })
+            .expect("add");
+        assert_ne!(h.raw_id(), 0);
+
+        let files = s.torrent_files(h).expect("files").expect("metadata");
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            (files[0].path.as_str(), files[0].size),
+            ("commands", 64 * 1024)
+        );
+        let page = s
+            .torrent_files_page(h, 0, 10)
+            .expect("page")
+            .expect("metadata");
+        assert_eq!((page.total, page.files.len()), (1, 1));
+        let raw = s.torrent_files_raw(h, 0, 10).expect("raw");
+        let shown = format!("{raw:?}");
+        assert!(
+            shown.contains("has_metadata: true") && shown.contains("num_files: 1"),
+            "{shown}"
+        );
+
+        s.set_file_priority(h, 0, 1).expect("set_file_priority");
+        let priority = wait_for(Duration::from_secs(5), || {
+            let f = s.torrent_files(h).ok()??;
+            (f[0].priority == 1).then_some(())
+        });
+        assert!(priority.is_some(), "the priority set is the one reported");
+        s.force_reannounce(h).expect("force_reannounce");
+        s.unset_flags(h, TorrentFlags::DISABLE_PEX | TorrentFlags::DISABLE_DHT)
+            .expect("unset_flags");
+        s.move_storage(h, &moved.path(), MoveFlags::DontReplace)
+            .expect("move_storage");
+
+        let gone = TorrentHandle {
+            id: 999_999,
+            infohash: h.infohash,
+        };
+        for (op, refused) in [
+            ("set_file_priority", s.set_file_priority(gone, 0, 1)),
+            ("force_reannounce", s.force_reannounce(gone)),
+            (
+                "move_storage",
+                s.move_storage(gone, &moved.path(), MoveFlags::DontReplace),
+            ),
+        ] {
+            assert!(
+                matches!(refused, Err(Error::TorrentNotFound(ih)) if ih == h.infohash),
+                "{op}: {refused:?}"
+            );
+        }
+        assert!(matches!(
+            s.torrent_files_page(gone, 0, 10),
+            Err(Error::TorrentNotFound(_))
+        ));
+    }
+
+    /// Dropping the session shuts libtorrent down, which closes its listen
+    /// socket: the port is free to bind again.
+    #[test]
+    fn dropping_the_session_releases_its_listen_port() {
+        let s = Session::new(&loopback_settings()).expect("session");
+        let port = wait_for(Duration::from_secs(10), || {
+            s.drain_alerts().into_iter().find_map(|a| match a {
+                Alert::ListenSucceeded { endpoint, .. } => endpoint
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok())
+                    .filter(|p| *p != 0),
+                _ => None,
+            })
+        })
+        .expect("the session listens");
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "the session holds {port}"
+        );
+        drop(s);
+        std::net::TcpListener::bind(("127.0.0.1", port))
+            .unwrap_or_else(|e| panic!("{port} is free once the session is dropped: {e}"));
+    }
 }
