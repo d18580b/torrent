@@ -130,12 +130,55 @@ impl Drop for Timed {
 mod tests {
     use super::*;
 
+    /// Set in the process
+    /// [`a_shim_call_is_a_debug_span_with_its_duration_and_error`] starts, the
+    /// only one in which [`a_shim_call_in_a_process_of_its_own`] runs.
+    const OWN_PROCESS: &str = "LIBTORRENT_SAFE_TEST_SHIM_SPAN_OWN_PROCESS";
+
     /// A shim call runs in its DEBUG `ffi.*` span, which closes carrying the
     /// call's duration, with the error the call returned logged inside it.
     /// Drop `Timed` and the span closes without `duration_us`; drop the
     /// attribute's `err` and the refusal is never logged.
+    ///
+    /// The assertions run in a process of their own: this test binary again,
+    /// filtered to [`a_shim_call_in_a_process_of_its_own`]. `tracing` caches
+    /// each callsite's interest process-wide, and while one subscriber is
+    /// alive it computes a newly registered callsite's interest from the
+    /// registering thread's default. Another test calling the shim with no
+    /// subscriber, after this one builds its own, would cache the
+    /// `ffi.torrent_info_hashes` span as disabled for every thread, this
+    /// one's included.
     #[test]
     fn a_shim_call_is_a_debug_span_with_its_duration_and_error() {
+        let name = "ffi_util::tests::a_shim_call_in_a_process_of_its_own";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                name,
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(OWN_PROCESS, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("test result: ok. 1 passed"),
+            "the filter ran no test: {stdout}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by a_shim_call_is_a_debug_span_with_its_duration_and_error"]
+    fn a_shim_call_in_a_process_of_its_own() {
+        // Outside the process its parent starts, other tests may share the
+        // callsite cache, so it asserts nothing there.
+        if std::env::var_os(OWN_PROCESS).is_none() {
+            return;
+        }
         use std::sync::Arc;
         use std::sync::Mutex;
 
