@@ -1488,3 +1488,60 @@ async fn a_kill_switch_lift_just_after_a_failed_verify_leaves_the_torrent_paused
         "a refused pause left it running, and the lift resumes it",
     );
 }
+
+/// Issue #844: a held add whose check ended while others still wait has its
+/// release batched, and a graceful stop writes it, so the next boot does not
+/// load it paused and hold it for a check slot again. The adds still waiting
+/// stay in the record.
+#[test]
+fn a_graceful_stop_writes_the_release_of_held_adds_whose_check_ended() {
+    use torrentd_engine::StateMap;
+
+    use super::CheckSource;
+    use super::VerifyQueue;
+    use crate::profile_state::PacedHolds;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(super::CHECK_HOLDS_FILE);
+    let on_disk = || PacedHolds::load(path.clone()).0.held(&id());
+    fn id() -> ProfileId {
+        ProfileId::new("p")
+    }
+    let (checked, waiting) = (InfoHash([0x11; 20]), InfoHash([0x22; 20]));
+    let q = VerifyQueue::new(1);
+    q.set_holds(PacedHolds::load(path.clone()).0);
+    let state = StateMap::new();
+    for (n, ih) in [checked, waiting].into_iter().enumerate() {
+        q.hold_add(&id(), ih).unwrap();
+        q.enqueue_add(id(), ih, CheckSource::Add);
+        let handle = TorrentHandle {
+            id: n as u64 + 1,
+            infohash: ih,
+        };
+        let mut s = TorrentState::newly_added(handle, id(), Instant::now());
+        s.phase = TorrentPhase::Paused;
+        state.insert(ih, s);
+    }
+    // `checked` takes the slot and its check ends; `waiting` still waits.
+    q.start_held_add_now(checked);
+    q.age_checks(Duration::from_secs(1));
+    let mut s = state.get(&checked).unwrap();
+    s.phase = TorrentPhase::Seeding;
+    s.checked_at = Some(Instant::now());
+    state.insert(checked, s);
+
+    super::worker::retire_checking(&q, &state, super::RECHECK_EXPIRY);
+    assert_eq!(q.in_flight(), 0, "the ended check frees its slot");
+    assert_eq!(
+        on_disk(),
+        std::collections::HashSet::from([checked, waiting]),
+        "a tick batches the release while an add still waits",
+    );
+
+    q.release_ended_holds_at_shutdown(&state);
+    assert_eq!(
+        on_disk(),
+        std::collections::HashSet::from([waiting]),
+        "the stop writes the release, and keeps the add still waiting",
+    );
+}
