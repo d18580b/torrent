@@ -581,6 +581,45 @@ mod tests {
             .unwrap()
             .detail
             .contains("not installed"));
+        // An nft that is there but fails is not called missing from the host.
+        let fails = missing(&out, Requirement::Nft).unwrap();
+        assert!(fails.detail.contains("does not run"), "{}", fails.detail);
+        assert!(!fails.detail.contains("not installed"), "{}", fails.detail);
+    }
+
+    /// A capability that is ambient already is reported as reaching every
+    /// tool; one that is only permitted, as reaching the tools it is raised
+    /// for.
+    #[test]
+    fn the_capability_is_described_as_ambient_only_where_it_is() {
+        let net_admin = |ambient: u64| {
+            let host = Scripted {
+                sets: Some(CapSets {
+                    permitted: 1 << CAP_NET_ADMIN,
+                    ambient,
+                    ..CapSets::default()
+                }),
+                ..Scripted::healthy()
+            };
+            let out = run(&ALL, &host);
+            let o = out
+                .into_iter()
+                .find(|o| o.requirement == Requirement::NetAdmin)
+                .expect("judged");
+            assert_eq!(o.finding, Finding::Met);
+            o.detail
+        };
+        assert!(net_admin(1 << CAP_NET_ADMIN).contains("every tool inherits it"));
+        assert!(net_admin(0).contains("get it as ambient"));
+    }
+
+    /// The real host's answers: this process's capability sets are always
+    /// readable on Linux, and a family the kernel does not register is
+    /// reported absent rather than present.
+    #[test]
+    fn the_host_reads_its_capabilities_and_an_unknown_family_is_absent() {
+        assert!(Host.cap_sets().is_some());
+        assert!(!genl_family_exists("torrentd-none").expect("the kernel answers"));
     }
 
     /// A host that does not answer is not a host that lacks the facility.
