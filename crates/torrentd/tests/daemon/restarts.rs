@@ -258,9 +258,11 @@ fn a_recheck_verdict_survives_a_sigkill() {
 ///
 /// Three adds whose check takes a while (a large sparse payload, hashed
 /// whole) hold three of the four check slots, so the small add's check
-/// ends while they still run, and a fourth waits behind it: its release is
-/// batched, not written. The stop comes while they still check, and
-/// `check_holds.json` must name the slow ones and not the small one.
+/// ends while they still run: its release is batched, not written. A
+/// fourth slow add takes the slot it frees and is checking at the stop, and
+/// a fifth still waits for a slot. The stop comes while they still check,
+/// and `check_holds.json` must keep the fourth (checking) and the fifth
+/// (waiting), and not name the small one.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
 fn a_sigterm_writes_the_release_of_adds_whose_check_ended() {
@@ -326,6 +328,7 @@ fn a_sigterm_writes_the_release_of_adds_whose_check_ended() {
         .collect();
     let quick_ih = add(&quick);
     slow_ihs.push(add(&slow("slow4")));
+    let waiting_ih = add(&slow("slow5"));
 
     let seen = settled_in(
         addr,
@@ -346,6 +349,14 @@ fn a_sigterm_writes_the_release_of_adds_whose_check_ended() {
         checking > 0,
         "every slow check ended before the stop; the test needs a larger SLOW_LEN"
     );
+    // With four slots, four slow checks running leave the fifth waiting;
+    // one checking here means a slow check already ended.
+    let waiting_phase = torrent_phase(addr, &waiting_ih);
+    assert!(
+        waiting_phase.as_deref() != Some("checking"),
+        "the fifth slow add took a slot before the stop ({waiting_phase:?}); \
+         the test needs a larger SLOW_LEN"
+    );
     child.stop();
 
     let record = record();
@@ -353,8 +364,13 @@ fn a_sigterm_writes_the_release_of_adds_whose_check_ended() {
         !record.contains(quick_ih.as_str()),
         "the stop left the add whose check ended in the record of held adds: {record}"
     );
+    // The last slow add to start checking, so the one surest to be running.
     assert!(
         record.contains(slow_ihs[3].as_str()),
+        "the stop dropped the add still checking from the record: {record}"
+    );
+    assert!(
+        record.contains(waiting_ih.as_str()),
         "the add still waiting for a slot left the record: {record}"
     );
 
