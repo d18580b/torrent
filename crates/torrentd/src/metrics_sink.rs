@@ -385,12 +385,14 @@ pub const CATALOGUE: &[Series] = catalogue! {
     "profile_vpn_tunnel_ip_changes_total" Counter VpnProfile Owner("live vpn profiles") =>
         "Tunnel address losses or changes.";
     "profile_vpn_fenced_total" Counter VpnProfile
-        ("reason": &["ip_lost_or_changed", "route_mismatch", "handshake_stale", "no_handshake", "probe_unavailable", "kill_switch"])
+        ("reason": &["ip_lost_or_changed", "route_mismatch", "handshake_stale", "no_handshake", "disconnected", "probe_unavailable", "kill_switch"])
         Owner("live vpn profiles") =>
-        "Times the VPN monitor fenced the profile, by reason; probe_unavailable when its \
-         address or route probe, its handshake probe while it had traffic to carry, or the \
-         kill-switch watch's check, could not run 3 times in a row; kill_switch when the kill-switch watch fenced it because the nftables \
-         table was missing or drifted.";
+        "Times the VPN monitor fenced the profile, by reason; disconnected when an OpenVPN \
+         profile's openvpn stayed out of CONNECTED past vpn_handshake_max_age_secs; \
+         probe_unavailable when its address or route probe, its handshake probe while it had \
+         traffic to carry, openvpn's state probe, or the kill-switch watch's check, could not \
+         run 3 times in a row; kill_switch when the kill-switch watch fenced it because the \
+         nftables table was missing or drifted.";
     "profile_vpn_handshake_probe_ok" Gauge VpnProfile Owner("live wireguard profiles") =>
         "1 while the WireGuard handshake probe runs; 0 when it cannot (wg missing or \
          unprivileged).";

@@ -32,6 +32,7 @@ The small state files are described in full in
 | `wireguard-<iface>.raised` | A note that this boot of this host raised the WireGuard link standing under that name, with the public key it carried. | For every profile: shutdown leaves the daemon's own link standing instead of removing it, because teardown removes only a link this record names by the key it carries. A config that carries its private key is still adopted by that key at the next start. For a config the daemon derives no key from (no `PrivateKey` line, or a file it cannot read; the `PostUp = wg set %i private-key …` pattern that once kept the key out of the file is refused, running.md §11.6) the record is the only ground for adoption, so a restart finds the link still standing, after an unclean exit or after that shutdown, and cannot adopt it: that profile stays dark until you remove the link by hand and restart. | Every WireGuard bring-up. |
 | `openvpn-<iface>.pid` | The pid of that profile's `openvpn` process. It is the teardown's only handle on it. | The `openvpn` process keeps running past the next shutdown, and you must stop it by hand. | Every OpenVPN bring-up. |
 | `openvpn-<iface>.table` | The routing table that profile's source-address `ip rule` entries point at. | If that `openvpn` process dies on its own, its `ip rule` entries stay behind, and you must delete them by hand. | Every OpenVPN bring-up. |
+| `openvpn-<iface>.mgmt` | The unix socket on which that profile's `openvpn` answers the health monitor's `state` query: whether it is connected to its server. It is a socket, not a file to back up. | The monitor cannot tell whether `openvpn` is connected, and after 3 polls in a row it fences the profile `probe_unavailable`. | Every OpenVPN bring-up, which replaces one left behind. |
 
 The `<infohash>` in a `.resume`, `.torrent`, `.save_path`, `.trackers` or
 `.magnet` name is the info-hash in exactly 40 lower-case hex digits, the
@@ -789,7 +790,17 @@ paragraph of this section describes.
    force or off, the fence is lifted, every
    torrent in the profile is resumed, and the monitor watches the profile
    again from its next poll, handshake included. A handshake that never
-   follows fences it again.
+   follows fences it again. Whether an OpenVPN profile's `openvpn` is
+   connected to its server is not checked here either: the monitor asks
+   again from its next poll, and if `openvpn` is still reconnecting, it
+   fences the profile `disconnected` again once `vpn_handshake_max_age_secs`
+   has passed. Before you lift a `disconnected` fence, ask `openvpn` what
+   the monitor asks it, as the daemon's user, and lift it once the second
+   field of the answer is `CONNECTED`:
+
+   ```sh
+   printf 'state\nquit\n' | nc -U /var/lib/torrentd/openvpn-<iface>.mgmt
+   ```
 
 Lifting the fence resumes **every** torrent in the profile, including any you
 had paused on purpose before the fence, because the fence did not record which
