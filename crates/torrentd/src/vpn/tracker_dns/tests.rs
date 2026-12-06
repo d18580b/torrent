@@ -13,6 +13,7 @@ use tokio::net::TcpStream;
 use tokio::net::UdpSocket;
 
 use super::askable_from;
+use super::bind_device;
 use super::dns;
 use super::parse_udp;
 use super::Target;
@@ -119,6 +120,11 @@ fn a_pointer_loop_is_malformed() {
 /// A resolver on loopback answering `name` with `addr` and anything else
 /// with NXDOMAIN; the number of questions it was asked.
 async fn fake_dns(name: &'static str, addr: Ipv4Addr) -> (SocketAddr, Arc<AtomicUsize>) {
+    fake_dns_of(vec![name], addr).await
+}
+
+/// [`fake_dns`], answering each of `names` with `addr`.
+async fn fake_dns_of(names: Vec<&'static str>, addr: Ipv4Addr) -> (SocketAddr, Arc<AtomicUsize>) {
     let sock = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
     let at = sock.local_addr().unwrap();
     let asked = Arc::new(AtomicUsize::new(0));
@@ -129,8 +135,10 @@ async fn fake_dns(name: &'static str, addr: Ipv4Addr) -> (SocketAddr, Arc<Atomic
             let (n, from) = sock.recv_from(&mut buf).await.unwrap();
             count.fetch_add(1, Ordering::SeqCst);
             let q = &buf[..n];
-            let ours = dns::query(0, name, dns::TYPE_A).unwrap();
-            let reply = if q[2..] == ours[2..] {
+            let ours = names
+                .iter()
+                .any(|name| q[2..] == dns::query(0, name, dns::TYPE_A).unwrap()[2..]);
+            let reply = if ours {
                 reply_to(q, &[addr], 0)
             } else {
                 reply_to(q, &[], 3)
@@ -246,9 +254,27 @@ fn only_resolvers_of_the_tunnel_address_family_are_askable() {
     assert!(askable_from(IpAddr::from([10, 2, 0, 2]), &[]).is_empty());
 }
 
+/// How long the proxy has to answer a request. A proxy that sends a short
+/// reply, or none, fails the test rather than hanging it.
+const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Greet, authenticate and send `request` (`CMD RSV ATYP ADDR PORT`); the
 /// reply's `REP` and bound address.
 async fn socks(
+    proxy: &TrackerProxy,
+    from: IpAddr,
+    password: &str,
+    request: &[u8],
+) -> std::io::Result<(TcpStream, u8, SocketAddr)> {
+    tokio::time::timeout(
+        ANSWER_WITHIN,
+        socks_unbounded(proxy, from, password, request),
+    )
+    .await
+    .expect("the proxy answered the request in full")
+}
+
+async fn socks_unbounded(
     proxy: &TrackerProxy,
     from: IpAddr,
     password: &str,
@@ -461,4 +487,194 @@ async fn a_dropped_proxy_stops_listening_and_a_kept_one_does_not() {
     kept.keep();
     tokio::task::yield_now().await;
     assert!(TcpStream::connect(at).await.is_ok());
+}
+
+/// A second name's answer is cached beside the first's, not in its place:
+/// the cache is cleared only once it is full.
+#[tokio::test]
+async fn a_second_answer_is_cached_beside_the_first() {
+    let (dns, asked) = fake_dns_of(vec!["a.test", "b.test"], Ipv4Addr::new(192, 0, 2, 9)).await;
+    let r = resolver(dns);
+    for name in ["a.test", "b.test", "a.test", "b.test"] {
+        r.resolve(name).await.unwrap();
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "each name asked once");
+}
+
+/// A request for `addr` by address, in the form `atyp` names.
+fn by_addr(cmd: u8, addr: SocketAddr) -> Vec<u8> {
+    let mut r = vec![cmd, 0];
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            r.push(1);
+            r.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            r.push(4);
+            r.extend_from_slice(&ip.octets());
+        }
+    }
+    r.extend_from_slice(&addr.port().to_be_bytes());
+    r
+}
+
+/// A loopback port nothing listens on.
+async fn closed_port() -> SocketAddr {
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// A tracker that refuses the connection is reported refused, and an IPv6
+/// one, read in the IPv6 address form, as unreachable from an IPv4 tunnel
+/// address: neither is a general failure or an address form refused.
+#[tokio::test]
+async fn a_refused_or_other_family_tracker_gets_its_own_reply() {
+    let proxy = TrackerProxy::start(resolver("127.0.0.1:9".parse().unwrap()))
+        .await
+        .unwrap();
+    let password = proxy.password.clone();
+
+    let refused = by_addr(1, closed_port().await);
+    let (_, rep, _) = socks(&proxy, LOOPBACK, &password, &refused).await.unwrap();
+    assert_eq!(rep, 5, "connection refused");
+
+    let v6 = by_addr(1, "[::1]:9".parse().unwrap());
+    let (_, rep, _) = socks(&proxy, LOOPBACK, &password, &v6).await.unwrap();
+    assert_eq!(rep, 4, "host unreachable");
+}
+
+/// Send `user` and `password` under subnegotiation version `ver` after
+/// greeting; the stream and the status byte the proxy answered.
+async fn authenticate(proxy: &TrackerProxy, ver: u8, password: &str) -> (TcpStream, u8) {
+    let mut s = TcpStream::connect(proxy.addr()).await.unwrap();
+    s.write_all(&[5, 1, 2]).await.unwrap();
+    let mut m = [0u8; 2];
+    s.read_exact(&mut m).await.unwrap();
+    let mut auth = vec![ver, proxy.username.len() as u8];
+    auth.extend_from_slice(proxy.username.as_bytes());
+    auth.push(password.len() as u8);
+    auth.extend_from_slice(password.as_bytes());
+    s.write_all(&auth).await.unwrap();
+    let mut a = [0u8; 2];
+    s.read_exact(&mut a).await.unwrap();
+    (s, a[1])
+}
+
+/// Credentials that do not match, however near, are refused, and so are
+/// matching ones sent under a version other than RFC 1929's: either way the
+/// connection ends after the status, and a request sent after it gets no
+/// reply.
+#[tokio::test]
+async fn near_or_foreign_credentials_end_the_connection() {
+    let proxy = TrackerProxy::start(resolver("127.0.0.1:9".parse().unwrap()))
+        .await
+        .unwrap();
+    let right = proxy.password.clone();
+    let differ = right
+        .char_indices()
+        .zip(right.chars().skip(1))
+        .find(|((_, a), b)| a != b)
+        .map(|((i, _), _)| i)
+        .expect("a random token has two different neighbours");
+    let mut swapped = right.clone().into_bytes();
+    swapped.swap(differ, differ + 1);
+    let swapped = String::from_utf8(swapped).unwrap();
+    let mut changed = right.clone().into_bytes();
+    changed[0] = if changed[0] == b'0' { b'1' } else { b'0' };
+    let changed = String::from_utf8(changed).unwrap();
+    let prefix = &right[..right.len() - 1];
+
+    for (what, ver, password, status) in [
+        ("the right password under version 2", 2, right.as_str(), 0),
+        ("one character changed", 1, changed.as_str(), 1),
+        ("two characters swapped", 1, swapped.as_str(), 1),
+        ("all but the last character", 1, prefix, 1),
+    ] {
+        let (mut s, got) = authenticate(&proxy, ver, password).await;
+        assert_eq!(got, status, "{what}: the status");
+        let mut request = vec![5];
+        request.extend_from_slice(&by_addr(1, closed_port().await));
+        // A proxy that closed the connection may have reset it already.
+        let _ = s.write_all(&request).await;
+        let mut b = [0u8; 1];
+        let read = tokio::time::timeout(ANSWER_WITHIN, s.read(&mut b))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: the connection was left open"));
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "{what}: the request after it was answered",
+        );
+    }
+}
+
+/// A UDP header too short for its address form is refused rather than read
+/// past its end.
+#[test]
+fn a_udp_header_short_of_its_address_is_refused() {
+    assert_eq!(parse_udp(&[0, 0, 0]), None, "no address form");
+    assert_eq!(parse_udp(&[0, 0, 0, 1, 192, 0, 2, 1, 0]), None, "IPv4");
+    let mut v6 = vec![0, 0, 0, 4];
+    v6.extend_from_slice(&[0; 17]);
+    assert_eq!(parse_udp(&v6), None, "IPv6");
+}
+
+/// Counts the events logged while it is the default subscriber.
+#[derive(Clone, Default)]
+struct Logged(Arc<AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+    fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The device a socket is bound to, by `SO_BINDTODEVICE`; empty for none.
+fn bound_device(sock: &std::net::UdpSocket) -> String {
+    use std::os::fd::AsRawFd;
+    let mut name = [0u8; libc::IFNAMSIZ];
+    let mut len = name.len() as libc::socklen_t;
+    // SAFETY: `name` and `len` are live and writable, and `len` is the
+    // buffer's size.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    let name = &name[..len as usize];
+    String::from_utf8_lossy(name.split(|&b| b == 0).next().unwrap()).into_owned()
+}
+
+/// A tunnel socket is bound to the named device, silently; a device the
+/// kernel refuses is logged, and the socket left bound by address alone.
+#[test]
+fn a_socket_is_bound_to_the_tunnel_device_and_a_refusal_logged() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let logged = Logged::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(logged.clone()));
+
+    let sock = std::net::UdpSocket::bind((LOOPBACK, 0)).unwrap();
+    bind_device(&sock, Some("lo"));
+    assert_eq!(bound_device(&sock), "lo");
+    assert_eq!(
+        logged.0.load(Ordering::SeqCst),
+        0,
+        "a bind that took is not logged"
+    );
+
+    let sock = std::net::UdpSocket::bind((LOOPBACK, 0)).unwrap();
+    bind_device(&sock, Some("tdns-none0"));
+    assert_eq!(bound_device(&sock), "");
+    assert_eq!(logged.0.load(Ordering::SeqCst), 1, "the refusal is logged");
+
+    let sock = std::net::UdpSocket::bind((LOOPBACK, 0)).unwrap();
+    bind_device(&sock, None);
+    assert_eq!(bound_device(&sock), "");
+    assert_eq!(logged.0.load(Ordering::SeqCst), 1);
 }
