@@ -117,10 +117,9 @@ impl Reached {
 }
 
 /// Wait until `held` is reached, failing the test where it is not within
-/// thirty seconds. `HeldCall::wait_entered` waits for as long as the engine
-/// lives, so code that never makes the call (a fence that pauses nothing,
-/// or one that panicked) hung the test until the mutants run's time limit,
-/// which reports it as a timeout rather than a failure.
+/// `HeldCall::wait_entered`'s own bound. That wait runs on a thread of its
+/// own, whose panic would not fail the test, so the test waits for the
+/// thread's word, and fails where the thread gives none.
 fn reached(held: torrentd_engine::HeldCall) -> Reached {
     let (entered, was_entered) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -132,9 +131,7 @@ fn reached(held: torrentd_engine::HeldCall) -> Reached {
         let _ = released.recv();
         held.release();
     });
-    was_entered
-        .recv_timeout(Duration::from_secs(30))
-        .expect("the held call was reached");
+    was_entered.recv().expect("the held call was reached");
     Reached { release }
 }
 
