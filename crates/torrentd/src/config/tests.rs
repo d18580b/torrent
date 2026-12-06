@@ -327,16 +327,20 @@ fn the_retired_top_level_identity_keys_are_refused_naming_identity() {
 #[test]
 fn a_config_with_the_retired_keys_still_parses_for_net_cleanup() {
     // `net-cleanup` reads a config it does not validate, and runs after a
-    // daemon an upgrade may have left with its old file.
+    // daemon an upgrade may have left with its old file: here the top-level
+    // pair, and a vpn profile with the two keys and no identity, as every
+    // vpn profile written for the release before has them.
     let dir = tempdir().unwrap();
-    let p = write_cfg(
-        dir.path(),
-        &vpn_plus_host(
-            "peer_fingerprint = \"-qB5030-\"\nuser_agent = \"qBittorrent/5.0.3\"",
-            "",
-        ),
-    );
-    Config::load_for_net_cleanup(&p).expect("net-cleanup reads it");
+    let old = vpn_plus_host(
+        "peer_fingerprint = \"-qB5030-\"\nuser_agent = \"qBittorrent/5.0.3\"",
+        "",
+    )
+    .replace("identity             = \"custom\"\n", "");
+    let p = write_cfg(dir.path(), &old);
+    assert!(Config::load(&p).is_err(), "the daemon refuses it");
+    let cfg = Config::load_for_net_cleanup(&p).expect("net-cleanup reads it");
+    assert_eq!(cfg.profile[0].vpn_interface(), Some("wg0"));
+    assert_eq!(cfg.state_dir(), PathBuf::from("/var/lib/torrentd"));
 }
 
 #[test]

@@ -524,8 +524,27 @@ impl Config {
     /// after the daemon is gone. A config edited while the daemon ran into
     /// one any validation refuses must still let it remove that daemon's kill
     /// switch and tunnels. Only a file that does not parse refuses.
+    ///
+    /// Each profile's client identity is set aside before the file is read,
+    /// because nothing here reads it and its keys changed: every vpn profile
+    /// written for the release before `identity` sets `peer_fingerprint` and
+    /// `user_agent` on their own, which parsing refuses, and the binary an
+    /// upgrade installs is the one the unit stops the old daemon with.
     pub fn load_for_net_cleanup(path: &Path) -> anyhow::Result<Self> {
-        Self::parse(path)
+        let bytes = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let mut doc: toml::Table =
+            toml::from_str(&bytes).with_context(|| format!("parse {}", path.display()))?;
+        if let Some(toml::Value::Array(profiles)) = doc.get_mut("profile") {
+            for p in profiles.iter_mut().filter_map(toml::Value::as_table_mut) {
+                for key in ["identity", "peer_fingerprint", "user_agent"] {
+                    p.remove(key);
+                }
+                p.insert("identity".into(), "honest".into());
+            }
+        }
+        toml::Value::Table(doc)
+            .try_into()
+            .with_context(|| format!("parse {}", path.display()))
     }
 
     fn parse(path: &Path) -> anyhow::Result<Self> {
