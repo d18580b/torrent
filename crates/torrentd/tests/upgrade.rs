@@ -338,8 +338,10 @@ fn v0_2_0_sample_configs_pass_or_name_their_fix() {
             0 => assert!(out.contains("config OK"), "{sample}:\n{out}"),
             // v0.2.0's vpn profiles set peer_fingerprint and user_agent on
             // their own, which `identity` replaced: refused, naming it.
+            // The log line is JSON, so the quotes in the message are escaped.
             78 if out.contains("without identity") => assert!(
-                out.contains("identity = \"custom\"") && out.contains("identity = \"honest\""),
+                out.contains(r#"identity = \"custom\""#)
+                    && out.contains(r#"identity = \"honest\""#),
                 "{sample} is refused for its identity keys without naming the fix:\n{out}"
             ),
             78 => assert!(
