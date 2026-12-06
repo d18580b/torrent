@@ -1749,6 +1749,37 @@ fn a_50k_drain_with_dropped_answers_still_drains_the_pending_set() {
     assert_eq!(written, 50_000);
 }
 
+/// The drain pauses the session before it asks for any resume data, so the
+/// trackers' `stopped` announces go out while it runs (#843).
+#[test]
+fn the_shutdown_drain_pauses_the_session_before_its_saves() {
+    let engine = Arc::new(MockEngine::new().with_auto_save_resume(true));
+    let state = loaded(&engine, 2);
+    let (unsaved, _, _) = drain(Arc::clone(&engine), &state);
+    assert_eq!(unsaved, 0);
+    assert!(engine.session_paused().unwrap());
+    let calls = engine.calls();
+    let paused = calls
+        .iter()
+        .position(|c| matches!(c, crate::mock::RecordedCall::PauseSession))
+        .expect("the session is paused");
+    let saved = calls
+        .iter()
+        .position(|c| matches!(c, crate::mock::RecordedCall::SaveResumeData { .. }))
+        .expect("the drain asks for resume data");
+    assert!(paused < saved, "paused, then saved: {calls:?}");
+}
+
+/// A session that refuses the pause is still drained.
+#[test]
+fn a_refused_pause_does_not_stop_the_shutdown_drain() {
+    let engine = Arc::new(MockEngine::new().with_auto_save_resume(true));
+    engine.inject_error("pause_session", crate::engine::EngineError::Shutdown);
+    let state = loaded(&engine, 2);
+    let (unsaved, _, written) = drain(Arc::clone(&engine), &state);
+    assert_eq!((unsaved, written), (0, 2));
+}
+
 #[test]
 fn the_shutdown_drain_asks_only_for_modified_resume_data() {
     let engine = Arc::new(MockEngine::new().with_auto_save_resume(true));
