@@ -103,6 +103,41 @@ fn mock_entry(status: ProfileStatus) -> (ProfileEntry, Arc<torrentd_engine::Mock
     (entry, engine)
 }
 
+/// A held call, once [`reached`] has seen it reached.
+struct Reached {
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl Reached {
+    /// Let the held call go on.
+    fn release(self) {
+        // ignore-result: the waiting thread is gone only once it released.
+        let _ = self.release.send(());
+    }
+}
+
+/// Wait until `held` is reached, failing the test where it is not within
+/// thirty seconds. `HeldCall::wait_entered` waits for as long as the engine
+/// lives, so code that never makes the call (a fence that pauses nothing,
+/// or one that panicked) hung the test until the mutants run's time limit,
+/// which reports it as a timeout rather than a failure.
+fn reached(held: torrentd_engine::HeldCall) -> Reached {
+    let (entered, was_entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        held.wait_entered();
+        // ignore-result: a test that gave up waiting has failed already.
+        let _ = entered.send(());
+        // ignore-result: a dropped `Reached` releases the call as well.
+        let _ = released.recv();
+        held.release();
+    });
+    was_entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the held call was reached");
+    Reached { release }
+}
+
 fn pauses(engine: &torrentd_engine::MockEngine) -> Vec<TorrentHandle> {
     engine
         .calls()
@@ -133,7 +168,7 @@ fn the_fence_marks_the_profile_before_it_pauses_a_torrent() {
                 &PromSink::new(),
             )
         });
-        held.wait_entered();
+        let held = reached(held);
         let mid_walk = entry.health().status;
         // Released before asserting, so a failure fails rather than hangs.
         held.release();
@@ -347,7 +382,7 @@ async fn a_batch_resumed_as_the_profile_is_fenced_is_paused_again() {
         }
     });
     tokio::task::spawn_blocking(move || {
-        held.wait_entered();
+        let held = reached(held);
         profiles
             .iter()
             .next()
@@ -1237,7 +1272,7 @@ fn a_resume_pauses_its_torrent_again_only_when_the_profile_was_fenced_meanwhile(
             let resuming = s.spawn(|| {
                 resume_unless_fenced(&profiles, &id, engine.as_ref(), handle(1), &PromSink::new())
             });
-            held.wait_entered();
+            let held = reached(held);
             if fenced {
                 profiles
                     .iter()
@@ -1273,7 +1308,7 @@ fn a_resume_whose_re_pause_fails_is_still_fenced_and_counted() {
     let out = std::thread::scope(|s| {
         let resuming =
             s.spawn(|| resume_unless_fenced(&profiles, &id, engine.as_ref(), handle(1), &metrics));
-        held.wait_entered();
+        let held = reached(held);
         profiles
             .iter()
             .next()
