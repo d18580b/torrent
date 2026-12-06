@@ -194,6 +194,16 @@ mod tests {
         assert_eq!(fixed_c_str(&buf::<4>(b"")), "");
     }
 
+    /// A list with no array reads as no statuses whatever its count says:
+    /// a slice is never built from the null pointer.
+    #[test]
+    fn a_status_list_without_its_array_reads_as_none() {
+        assert!(StatusListGuard::new().statuses().is_empty());
+        let mut counted = StatusListGuard::new();
+        counted.0.count = 3;
+        assert!(counted.statuses().is_empty());
+    }
+
     /// A buffer with no NUL is read whole and no further.
     #[test]
     fn a_fixed_buffer_without_a_nul_is_read_whole() {

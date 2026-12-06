@@ -280,6 +280,12 @@ pub(crate) fn judge(iface: &str, answer: &str) -> RouteProbe {
 mod tests {
     use super::*;
 
+    /// The label the probe's metrics and logs carry.
+    #[test]
+    fn an_unavailable_probe_is_named() {
+        assert_eq!(RouteProbeUnavailable::NoTool.as_str(), "no_tool");
+    }
+
     #[test]
     fn a_route_by_the_tunnel_device_is_the_tunnels() {
         assert_eq!(

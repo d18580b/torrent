@@ -362,6 +362,27 @@ mod tests {
         assert!(s.send_buffer_low_watermark.unwrap() < s.send_buffer_watermark.unwrap());
     }
 
+    /// Every value the server overrides set, as its doc comment gives it:
+    /// none may fall back to the preset's by going missing.
+    #[test]
+    fn the_server_overrides_set_each_documented_value() {
+        let s = Settings::server_seed_overrides();
+        assert_eq!(s.connections_limit, Some(10_000));
+        assert_eq!(s.file_pool_size, Some(1_000));
+        assert_eq!(s.max_peerlist_size, Some(1_000));
+        assert_eq!(s.max_paused_peerlist_size, Some(200));
+        assert_eq!(s.enable_upnp, Some(false));
+        assert_eq!(s.enable_natpmp, Some(false));
+        assert_eq!(s.enable_lsd, Some(false));
+        assert_eq!(s.no_atime_storage, Some(true));
+        assert_eq!(s.announce_to_all_trackers, Some(false));
+        assert_eq!(s.announce_to_all_tiers, Some(false));
+        assert_eq!(s.prefer_udp_trackers, Some(true));
+        assert_eq!(s.max_concurrent_http_announces, Some(200));
+        assert_eq!(s.aio_threads, Some(8));
+        assert_eq!(s.alert_queue_size, Some(10_000));
+    }
+
     #[test]
     fn the_choker_keys_reach_the_shim_by_their_libtorrent_names() {
         // The shim looks each key up with `setting_by_name`; a misspelt field

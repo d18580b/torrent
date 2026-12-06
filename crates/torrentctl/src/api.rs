@@ -713,6 +713,25 @@ mod tests {
             !format!("{api:?}").contains("tdp_a"),
             "the token never prints"
         );
+        assert_eq!(
+            format!("{api:?}"),
+            r#"Api { base_url: "http://127.0.0.1:9" }"#,
+            "the URL does"
+        );
+    }
+
+    /// A detail that says nothing adds nothing to the title.
+    #[test]
+    fn a_failure_with_an_empty_detail_is_its_title() {
+        assert_eq!(
+            Failure::local("Gone", Some(String::new())).message(),
+            "Gone"
+        );
+        assert_eq!(Failure::local("Gone", None).message(), "Gone");
+        assert_eq!(
+            Failure::local("Gone", Some("for good".into())).message(),
+            "Gone: for good"
+        );
     }
 
     #[test]
