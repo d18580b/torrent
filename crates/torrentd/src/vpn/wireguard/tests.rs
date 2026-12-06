@@ -926,6 +926,39 @@ fn the_two_grounds_for_adoption_are_told_apart() {
     }
 }
 
+/// Why a `wg` probe gave no answer reaches the VPN monitor's log as the
+/// `reason` field, which an operator filters on: each cause has its own
+/// token, in the shape `Ground::as_str` above is held to.
+#[test]
+fn each_reason_a_probe_gave_no_answer_is_its_own_token() {
+    let tokens = [
+        (ProbeUnavailable::NoTool, "no_tool"),
+        (ProbeUnavailable::Refused, "refused"),
+        (ProbeUnavailable::Unparseable, "unparseable"),
+        (ProbeUnavailable::TimedOut, "timed_out"),
+        (ProbeUnavailable::TaskFailed, "task_failed"),
+    ];
+    for (why, token) in tokens {
+        assert_eq!(why.as_str(), token, "{why:?}");
+    }
+}
+
+/// The boot id scopes every record of a raised interface, so it is the
+/// kernel's own, read whole: a constant would carry a claim across a reboot,
+/// and `None` would make every raised link one the next boot fences.
+#[test]
+fn the_boot_id_is_the_kernels_for_this_boot() {
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .expect("Linux exposes the boot id");
+    let boot_id = current_boot_id().expect("a readable boot id is returned");
+    assert_eq!(boot_id, kernel.trim(), "the boot id, without its newline");
+    assert_eq!(
+        boot_id.len(),
+        36,
+        "a boot id is a UUID in its text form: {boot_id:?}"
+    );
+}
+
 /// The record is per interface, beside the OpenVPN pid file and named so
 /// the two cannot collide in the one directory they share.
 #[test]
