@@ -659,16 +659,33 @@ mod tests {
             "handle 0 is no torrent"
         );
         raw.handle = 7;
-        let none = TorrentStatusView::from_raw(&raw).expect("a torrent");
-        assert!(!none.is_finished && !none.is_seeding && !none.has_metadata);
+        let flags = |v: &TorrentStatusView| {
+            [
+                v.has_metadata,
+                v.needs_save_resume,
+                v.is_finished,
+                v.is_seeding,
+                v.has_error,
+            ]
+        };
+        let view = |raw: &ffi::lt_torrent_status_view| {
+            flags(&TorrentStatusView::from_raw(raw).expect("a torrent"))
+        };
+        assert_eq!(view(&raw), [false; 5]);
 
-        raw.is_finished = 2;
-        let finished = TorrentStatusView::from_raw(&raw).expect("a torrent");
-        assert!(finished.is_finished && !finished.is_seeding);
-
-        raw.is_finished = 0;
-        raw.is_seeding = 1;
-        let seeding = TorrentStatusView::from_raw(&raw).expect("a torrent");
-        assert!(seeding.is_seeding && !seeding.is_finished);
+        for i in 0..5 {
+            let mut one = raw;
+            let field = match i {
+                0 => &mut one.has_metadata,
+                1 => &mut one.needs_save_resume,
+                2 => &mut one.is_finished,
+                3 => &mut one.is_seeding,
+                _ => &mut one.has_error,
+            };
+            *field = 2;
+            let mut want = [false; 5];
+            want[i] = true;
+            assert_eq!(view(&one), want, "flag {i}");
+        }
     }
 }

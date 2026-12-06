@@ -194,11 +194,14 @@ mod tests {
         assert_eq!(fixed_c_str(&buf::<4>(b"")), "");
     }
 
-    /// A list the shim left empty (null, count 0) reads as no statuses,
-    /// without building a slice from the null pointer.
+    /// A list with no array reads as no statuses whatever its count says:
+    /// a slice is never built from the null pointer.
     #[test]
-    fn an_empty_status_list_reads_as_none() {
+    fn a_status_list_without_its_array_reads_as_none() {
         assert!(StatusListGuard::new().statuses().is_empty());
+        let mut counted = StatusListGuard::new();
+        counted.0.count = 3;
+        assert!(counted.statuses().is_empty());
     }
 
     /// A buffer with no NUL is read whole and no further.

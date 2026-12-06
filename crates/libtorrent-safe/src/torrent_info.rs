@@ -286,12 +286,18 @@ mod tests {
         }
     }
 
-    /// Lists the shim left empty (null, count 0) read as no entries, without
-    /// building a slice from the null pointer.
+    /// Lists with no array read as no entries whatever their counts say: a
+    /// slice is never built from the null pointer.
     #[test]
-    fn empty_file_and_tracker_lists_read_as_none() {
+    fn file_and_tracker_lists_without_their_arrays_read_as_none() {
         assert!(FileListGuard::new().entries().is_empty());
         assert!(TrackerListGuard::new().entries().is_empty());
+        let mut files = FileListGuard::new();
+        files.0.num_files = 3;
+        assert!(files.entries().is_empty());
+        let mut trackers = TrackerListGuard::new();
+        trackers.0.num_entries = 3;
+        assert!(trackers.entries().is_empty());
     }
 
     #[test]
