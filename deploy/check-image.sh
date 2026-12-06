@@ -117,8 +117,9 @@ vpn_config = "/etc/wireguard/$iface.conf"
 vpn_interface = "$iface"
 listen_port = 6881
 allowed_tracker_domains = ["tracker.example.com"]
-peer_fingerprint = "-qB5030-"
-user_agent = "qBittorrent/5.0.3"
+identity = "custom"
+peer_fingerprint = "-qB5310-"
+user_agent = "qBittorrent/5.3.1"
 EOF
 chmod 0644 "$tmp/torrentd.toml"
 

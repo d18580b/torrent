@@ -814,8 +814,8 @@ fn vpn_netns_e2e_two_natpmp_profiles() {
              vpn_type = \"wireguard\"\n\
              vpn_config = \"/etc/wireguard/{WG_TWO}.conf\"\n\
              vpn_interface = \"{WG_TWO}\"\n\
-             peer_fingerprint = \"-qB5040-\"\n\
-             user_agent = \"qBittorrent/5.0.4\"\n\
+             identity = \"custom\"\npeer_fingerprint = \"-qB5310-\"\n\
+             user_agent = \"qBittorrent/5.3.1\"\n\
              allowed_tracker_domains = [\"{TWO_PEER_TUNNEL}\"]\n\
              port_forward = \"natpmp\"\n\
              port_forward_gateway = \"{TWO_PEER_TUNNEL}\"",

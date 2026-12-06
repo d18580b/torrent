@@ -145,7 +145,7 @@ fn non_reloadable_consequence(field: &str) -> Option<&'static str> {
 /// Safety Rule 7: identity-critical profile fields cannot change under a live
 /// session, and the operator has to be told rather than left believing a
 /// reload took. This is also the line an alert rule watches for — an edited
-/// `peer_fingerprint` or `user_agent` under a live session is the privacy
+/// `identity` under a live session is the privacy
 /// event this warning exists for — so nothing that is not identity may emit
 /// it.
 const IDENTITY_WARNING: &str = "SIGHUP: profile identity change requires daemon restart; ignored";
@@ -561,8 +561,7 @@ mod tests {
                 listen_interfaces: "127.0.0.1:6881".into(),
                 dht: false,
             },
-            peer_fingerprint: None,
-            user_agent: None,
+            identity: torrentd_engine::ClientIdentity::Honest,
             resume_dir: None,
             torrent_dir: None,
             allowed_tracker_domains: vec![],
@@ -599,8 +598,10 @@ mod tests {
                 port_forward_gateway: None,
                 tracker_dns: torrentd_engine::TrackerDns::Host,
             },
-            peer_fingerprint: Some("-AA1000-".into()),
-            user_agent: Some("qB/5.0".into()),
+            identity: torrentd_engine::ClientIdentity::Custom {
+                peer_fingerprint: "-AA1000-".into(),
+                user_agent: "qB/5.0".into(),
+            },
             resume_dir: None,
             torrent_dir: None,
             allowed_tracker_domains: vec![],
@@ -883,7 +884,7 @@ mod tests {
         let mut boot = Config::minimal_for_tests(dir.path(), true);
         boot.profile = vec![vpn()];
         let mut file = boot.clone();
-        file.profile[0].peer_fingerprint = Some("-BB1000-".into());
+        file.profile[0].identity = torrentd_engine::ClientIdentity::Honest;
         let first = Config::diff(&boot, &file);
         assert!(!first.profile_changes.is_empty());
         let running = running_config(&boot, &file, &first, true, false);
@@ -1590,7 +1591,7 @@ listen_interfaces = "0.0.0.0:6881"
         // rule watches: it must keep its own text. Which fields are in this
         // class is `diff_profiles`' statement, pinned in `config.rs`; what
         // that class is told is this one.
-        let c = change("acct_a.peer_fingerprint", ProfileChangeKind::Identity);
+        let c = change("acct_a.identity", ProfileChangeKind::Identity);
         assert_eq!(warning_for(&c), IDENTITY_WARNING);
     }
 

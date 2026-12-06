@@ -17,8 +17,10 @@ fn cfg(id: &str, port: u16, iface: &str, fp: &str, ua: &str) -> ProfileConfig {
             port_forward_gateway: None,
             tracker_dns: crate::TrackerDns::Host,
         },
-        peer_fingerprint: Some(fp.to_string()),
-        user_agent: Some(ua.to_string()),
+        identity: ClientIdentity::Custom {
+            peer_fingerprint: fp.to_string(),
+            user_agent: ua.to_string(),
+        },
         resume_dir: Some(PathBuf::from(format!("/var/lib/torrentd/resume/{id}"))),
         torrent_dir: Some(PathBuf::from(format!("/var/lib/torrentd/torrents/{id}"))),
         // A tracker of its own, so that two of these are two accounts
@@ -29,7 +31,7 @@ fn cfg(id: &str, port: u16, iface: &str, fp: &str, ua: &str) -> ProfileConfig {
     }
 }
 
-/// A host profile, which needs none of the identity separation.
+/// A host profile, which needs none of the tracker separation.
 fn host(id: &str, listen: &str, dht: bool) -> ProfileConfig {
     ProfileConfig {
         id: ProfileId::new(id),
@@ -37,8 +39,7 @@ fn host(id: &str, listen: &str, dht: bool) -> ProfileConfig {
             listen_interfaces: listen.to_string(),
             dht,
         },
-        peer_fingerprint: None,
-        user_agent: None,
+        identity: ClientIdentity::Honest,
         resume_dir: None,
         torrent_dir: None,
         allowed_tracker_domains: vec![],
@@ -164,8 +165,11 @@ fn a_profile_survives_a_serialize_deserialize_round_trip() {
     // and the deserializer can drift apart silently — a field added to one
     // and not the other costs nothing until something finally does
     // serialize a config.
+    let mut honest_vpn = cfg("acct_b", 6882, "wg1", "-AA1000-", "qB/5.0");
+    honest_vpn.identity = ClientIdentity::Honest;
     for original in [
         cfg("acct_a", 6881, "wg0", "-AA1000-", "qB/5.0"),
+        honest_vpn,
         host("public", "0.0.0.0:6881,[::]:6881", true),
         host("public2", "0.0.0.0:6882", false),
     ] {
@@ -308,82 +312,205 @@ fn ordinary_profile_ids_are_accepted() {
     }
 }
 
-// Cross-posture identity uniqueness — a host profile wearing a vpn
-// profile's fingerprint or user agent, spelled explicitly or inherited
-// from the top-level default — is `Config::validate`'s rule now, because
-// the inherited spelling is not decidable from `&[ProfileConfig]` alone.
-// The tests live beside it, in `crates/torrentd/src/config/tests.rs`.
-
 #[test]
 fn a_host_profiles_fingerprint_is_shape_checked_like_any_other() {
     // A fingerprint that is not 8 bytes is not a fingerprint, and the
     // posture that set it makes no difference to that.
     let mut public = host("public", "0.0.0.0:6881", false);
-    public.peer_fingerprint = Some("abc".to_string());
+    public.identity = ClientIdentity::Custom {
+        peer_fingerprint: "abc".to_string(),
+        user_agent: "qBittorrent/5.3.1".to_string(),
+    };
     assert!(matches!(
         ProfileConfig::validate_set(&[public]),
-        Err(ProfileConfigError::BadFingerprint {
-            key: "peer_fingerprint",
-            ..
-        })
+        Err(ProfileConfigError::BadFingerprint { profile, .. }) if profile == "public"
     ));
 }
 
 #[test]
-fn a_host_profile_may_not_announce_the_libtorrent_default_fingerprint() {
-    // Setting the default explicitly is worse than leaving it unset: it
-    // reads as a deliberate identity while being the one every unmodified
-    // client already wears.
+fn a_custom_identity_may_not_wear_libtorrents_own_client_code() {
+    // Announcing the libtorrent that runs is what `honest` is for; a custom
+    // `-LT` prefix either spells that out or claims a libtorrent that does
+    // not run. The refusal sends the operator to `honest`.
     let mut public = host("public", "0.0.0.0:6881", false);
-    public.peer_fingerprint = Some("-LT20C0-".to_string());
-    assert!(matches!(
-        ProfileConfig::validate_set(&[public]),
-        Err(ProfileConfigError::DefaultFingerprintForbidden {
-            key: "peer_fingerprint",
-            ..
-        })
-    ));
+    public.identity = ClientIdentity::Custom {
+        peer_fingerprint: "-LT20C0-".to_string(),
+        user_agent: "libtorrent/2.0.12.0".to_string(),
+    };
+    let err = ProfileConfig::validate_set(&[public]).unwrap_err();
+    assert!(
+        matches!(err, ProfileConfigError::DefaultFingerprintForbidden { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("identity = \"honest\""), "{err}");
 }
 
 #[test]
-fn a_host_profile_that_sets_no_identity_is_still_accepted() {
-    // Uniqueness applies to a value that is set; requiredness stays
-    // VPN-only. Two host profiles are one host, and a config that names
-    // neither field has to keep validating.
+fn profiles_may_share_one_identity() {
+    // Identity uniqueness is gone: an identity unique to one account is
+    // what singles that account's client out. Two vpn profiles on one
+    // custom identity, two on the honest one, and a host profile beside
+    // them all load.
+    let mut honest_a = cfg("honest_a", 6883, "wg2", "-AA1000-", "ua");
+    honest_a.identity = ClientIdentity::Honest;
+    let mut honest_b = cfg("honest_b", 6884, "wg3", "-AA1000-", "ua");
+    honest_b.identity = ClientIdentity::Honest;
+    let mut public = host("public", "192.0.2.10:6885", false);
+    public.identity = ClientIdentity::Custom {
+        peer_fingerprint: "-qB5310-".to_string(),
+        user_agent: "qBittorrent/5.3.1".to_string(),
+    };
     let profiles = vec![
-        cfg("acct_a", 6881, "wg0", "-AA1000-", "qB/5.0"),
-        host("public", "192.0.2.10:6882", false),
-        host("public2", "eth0:6883", false),
+        cfg("acct_a", 6881, "wg0", "-qB5310-", "qBittorrent/5.3.1"),
+        cfg("acct_b", 6882, "wg1", "-qB5310-", "qBittorrent/5.3.1"),
+        honest_a,
+        honest_b,
+        public,
+        host("public2", "eth0:6886", false),
     ];
     ProfileConfig::validate_set(&profiles).unwrap();
 }
 
-#[test]
-fn a_vpn_profile_missing_only_its_fingerprint_is_refused() {
-    // The `peer_fingerprint` arm of `MissingIdentity`; only the
-    // `user_agent` arm was reached before.
-    let mut p = cfg("a", 6881, "wg0", "-AA1000-", "ua-a");
-    p.peer_fingerprint = None;
-    assert!(matches!(
-        ProfileConfig::validate_set(&[p]),
-        Err(ProfileConfigError::MissingIdentity {
-            field: "peer_fingerprint",
-            ..
-        })
-    ));
+/// A `[[profile]]` table as read from its on-disk shape: `base`'s keys,
+/// with `extra`'s added.
+fn parse_with(base: serde_json::Value, extra: serde_json::Value) -> Result<ProfileConfig, String> {
+    let mut v = base;
+    for (k, val) in extra.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+fn vpn_table() -> serde_json::Value {
+    serde_json::json!({
+        "id": "acct_a",
+        "network": "vpn",
+        "vpn_type": "wireguard",
+        "vpn_config": "/etc/wireguard/wg0.conf",
+        "vpn_interface": "wg0",
+        "listen_port": 6891,
+    })
+}
+
+fn host_table() -> serde_json::Value {
+    serde_json::json!({
+        "id": "public",
+        "network": "host",
+        "listen_interfaces": "192.0.2.10:6881",
+    })
 }
 
 #[test]
-fn a_vpn_profile_must_declare_its_identity() {
-    let mut p = cfg("a", 6881, "wg0", "-AA1000-", "ua-a");
-    p.user_agent = None;
-    assert!(matches!(
-        ProfileConfig::validate_set(&[p]),
-        Err(ProfileConfigError::MissingIdentity {
-            field: "user_agent",
-            ..
-        })
-    ));
+fn a_vpn_profile_must_state_its_identity() {
+    // No silent default: which client an account reports is the
+    // operator's choice, and the refusal says what each choice means.
+    let msg = parse_with(vpn_table(), serde_json::json!({})).unwrap_err();
+    assert!(msg.contains("must set identity"), "{msg}");
+    assert!(
+        msg.contains("\"honest\"") && msg.contains("\"custom\""),
+        "{msg}"
+    );
+    assert!(msg.contains("prohibit"), "{msg}");
+}
+
+#[test]
+fn identity_is_exactly_honest_or_custom() {
+    let p = parse_with(vpn_table(), serde_json::json!({"identity": "honest"})).unwrap();
+    assert_eq!(p.identity, ClientIdentity::Honest);
+    let p = parse_with(
+        vpn_table(),
+        serde_json::json!({
+            "identity": "custom",
+            "peer_fingerprint": "-qB5310-",
+            "user_agent": "qBittorrent/5.3.1",
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        p.identity,
+        ClientIdentity::Custom {
+            peer_fingerprint: "-qB5310-".to_owned(),
+            user_agent: "qBittorrent/5.3.1".to_owned(),
+        }
+    );
+    assert_eq!(p.identity.peer_fingerprint(), Some("-qB5310-"));
+    assert_eq!(p.identity.user_agent(), Some("qBittorrent/5.3.1"));
+    // A third value is not an identity.
+    let msg = parse_with(vpn_table(), serde_json::json!({"identity": "spoofed"})).unwrap_err();
+    assert!(msg.contains("honest") && msg.contains("custom"), "{msg}");
+}
+
+#[test]
+fn a_custom_identity_needs_both_labels() {
+    for (have, want) in [
+        (
+            serde_json::json!({"peer_fingerprint": "-qB5310-"}),
+            "user_agent",
+        ),
+        (
+            serde_json::json!({"user_agent": "qBittorrent/5.3.1"}),
+            "peer_fingerprint",
+        ),
+        (serde_json::json!({}), "peer_fingerprint"),
+    ] {
+        let mut extra = have.clone();
+        extra["identity"] = "custom".into();
+        let msg = parse_with(vpn_table(), extra).unwrap_err();
+        assert!(
+            msg.contains(&format!("identity = \"custom\" and must set {want}")),
+            "{have}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn an_honest_identity_refuses_custom_labels() {
+    for key in ["peer_fingerprint", "user_agent"] {
+        let mut extra = serde_json::json!({"identity": "honest"});
+        extra[key] = "-qB5310-".into();
+        let msg = parse_with(vpn_table(), extra).unwrap_err();
+        assert!(
+            msg.contains(&format!("identity = \"honest\" and {key}")),
+            "{key}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn the_keys_identity_replaced_are_refused_naming_it() {
+    // A config written for the release before `identity`: both labels on
+    // their own, on either posture. Taking them as a custom identity
+    // would decide the operator's choice for them; ignoring them would
+    // change what a tracker sees without a word.
+    for base in [vpn_table(), host_table()] {
+        for extra in [
+            serde_json::json!({"peer_fingerprint": "-qB5030-", "user_agent": "qBittorrent/5.0.3"}),
+            serde_json::json!({"user_agent": "qBittorrent/5.0.3"}),
+        ] {
+            let msg = parse_with(base.clone(), extra.clone()).unwrap_err();
+            assert!(msg.contains("without identity"), "{extra}: {msg}");
+            assert!(msg.contains("identity = \"custom\""), "{extra}: {msg}");
+            assert!(msg.contains("identity = \"honest\""), "{extra}: {msg}");
+        }
+    }
+}
+
+#[test]
+fn a_host_profile_that_states_no_identity_is_honest() {
+    // Requiredness is vpn-only: a host profile announces from the host's
+    // own address, and an unconfigured libtorrent is honest already.
+    let p = parse_with(host_table(), serde_json::json!({})).unwrap();
+    assert_eq!(p.identity, ClientIdentity::Honest);
+    let p = parse_with(
+        host_table(),
+        serde_json::json!({
+            "identity": "custom",
+            "peer_fingerprint": "-qB5310-",
+            "user_agent": "qBittorrent/5.3.1",
+        }),
+    )
+    .unwrap();
+    assert_eq!(p.identity.as_str(), "custom");
 }
 
 #[test]
@@ -405,7 +532,7 @@ fn a_vpn_profile_can_never_enable_dht() {
 #[test]
 fn validate_set_accepts_unique_profiles() {
     let profiles = vec![
-        cfg("a", 6881, "wg0", "-AA1000-", "qBittorrent/5.0.3"),
+        cfg("a", 6881, "wg0", "-AA1000-", "qBittorrent/5.3.1"),
         cfg("b", 6882, "wg1", "-CC1000-", "Transmission/4.0.6"),
     ];
     ProfileConfig::validate_set(&profiles).unwrap();
@@ -417,7 +544,7 @@ fn validate_set_accepts_unique_profiles() {
 #[test]
 fn two_profiles_with_one_id_are_refused() {
     let profiles = vec![
-        cfg("a", 6881, "wg0", "-AA1000-", "qBittorrent/5.0.3"),
+        cfg("a", 6881, "wg0", "-AA1000-", "qBittorrent/5.3.1"),
         cfg("a", 6882, "wg1", "-CC1000-", "Transmission/4.0.6"),
     ];
     match ProfileConfig::validate_set(&profiles) {
@@ -432,7 +559,7 @@ fn two_profiles_with_one_id_are_refused() {
 #[test]
 fn two_vpn_profiles_on_one_interface_are_refused() {
     let profiles = vec![
-        cfg("a", 6881, "wg0", "-AA1000-", "qBittorrent/5.0.3"),
+        cfg("a", 6881, "wg0", "-AA1000-", "qBittorrent/5.3.1"),
         cfg("b", 6882, "wg0", "-CC1000-", "Transmission/4.0.6"),
     ];
     match ProfileConfig::validate_set(&profiles) {
@@ -521,10 +648,7 @@ fn libtorrent_default_fingerprint_rejected() {
         assert!(
             matches!(
                 ProfileConfig::validate_set(&profiles),
-                Err(ProfileConfigError::DefaultFingerprintForbidden {
-                    key: "peer_fingerprint",
-                    ..
-                })
+                Err(ProfileConfigError::DefaultFingerprintForbidden { .. })
             ),
             "{fp}"
         );
@@ -537,7 +661,7 @@ fn libtorrent_default_fingerprint_rejected() {
 
 #[test]
 fn a_vpn_profile_must_name_its_tracker_domains() {
-    let mut p = cfg("acct_a", 6881, "wg0", "-qB5030-", "qBittorrent/5.0.3");
+    let mut p = cfg("acct_a", 6881, "wg0", "-qB5310-", "qBittorrent/5.3.1");
     p.allowed_tracker_domains.clear();
     assert!(matches!(
         ProfileConfig::validate_set(&[p.clone()]),
@@ -571,7 +695,7 @@ fn a_vpn_profile_must_name_its_tracker_domains() {
 /// Two accounts on one tracker: `acct_a` and `acct_b`, both listing
 /// `domain_a` / `domain_b`, which the caller makes overlap.
 fn same_tracker(domain_a: &str, domain_b: &str) -> [ProfileConfig; 2] {
-    let mut a = cfg("acct_a", 6881, "wg0", "-qB5030-", "qBittorrent/5.0.3");
+    let mut a = cfg("acct_a", 6881, "wg0", "-qB5310-", "qBittorrent/5.3.1");
     let mut b = cfg("acct_b", 6882, "wg1", "-DE211s-", "Deluge/2.1.1");
     a.allowed_tracker_domains = vec![domain_a.into()];
     b.allowed_tracker_domains = vec![domain_b.into()];
@@ -682,7 +806,7 @@ fn overlapping_domains_are_accepted_with_disjoint_account_bindings() {
 
 #[test]
 fn an_account_binding_must_be_a_prefix_on_the_profiles_own_domains() {
-    let mut p = cfg("acct_a", 6881, "wg0", "-qB5030-", "qBittorrent/5.0.3");
+    let mut p = cfg("acct_a", 6881, "wg0", "-qB5310-", "qBittorrent/5.3.1");
     p.allowed_tracker_domains = vec!["tracker.example.com".into()];
     for good in [
         "https://tracker.example.com/PASS/",
@@ -740,7 +864,7 @@ fn an_account_binding_must_be_a_prefix_on_the_profiles_own_domains() {
 
 #[test]
 fn a_wildcard_host_listen_is_refused_only_beside_a_vpn_profile() {
-    let vpn = cfg("acct_a", 6891, "wg0", "-qB5030-", "qBittorrent/5.0.3");
+    let vpn = cfg("acct_a", 6891, "wg0", "-qB5310-", "qBittorrent/5.3.1");
     for wildcard in [
         "0.0.0.0:6881",
         "[::]:6881",
@@ -792,14 +916,14 @@ fn a_fingerprint_must_be_eight_printable_ascii_characters() {
     ] {
         let profiles = vec![cfg("a", 6881, "wg0", bad, "ua-a")];
         match ProfileConfig::validate_set(&profiles) {
-            Err(ProfileConfigError::BadFingerprint { key, value }) => {
-                assert_eq!(key, "peer_fingerprint");
+            Err(ProfileConfigError::BadFingerprint { profile, value }) => {
+                assert_eq!(profile, "a");
                 assert_eq!(value, bad);
             }
             other => panic!("{bad:?} must be refused as BadFingerprint, got {other:?}"),
         }
     }
-    for good in ["-XX1234-", "-qB5030-", "M7-2-3--"] {
+    for good in ["-XX1234-", "-qB5310-", "M7-2-3--"] {
         assert!(ProfileConfig::is_valid_fingerprint(good), "{good:?}");
     }
 }
@@ -896,6 +1020,7 @@ fn parse_vpn(vpn_type: &str, extra: serde_json::Value) -> Result<ProfileConfig, 
         "vpn_config": "/etc/wireguard/wg0.conf",
         "vpn_interface": "wg0",
         "listen_port": 6891,
+        "identity": "honest",
     });
     for (k, val) in extra.as_object().unwrap() {
         v[k] = val.clone();

@@ -92,8 +92,9 @@ config:
     #   vpn_config: /etc/wireguard/wg-acct-a.conf
     #   vpn_interface: wg-acct-a
     #   listen_port: 6891
-    #   peer_fingerprint: "-qB5030-"
-    #   user_agent: qBittorrent/5.0.3
+    #   identity: custom
+    #   peer_fingerprint: "-qB5310-"
+    #   user_agent: qBittorrent/5.3.1
     #   allowed_tracker_domains: [tracker-a.example.com]
 
 vpn:

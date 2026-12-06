@@ -1,5 +1,5 @@
 ---
-source: crates/torrentctl/src/screens/profiles.rs
+source: crates/torrentctl/src/screens/profiles/tests.rs
 expression: screen
 ---
 ╭ profiles (4) ────────────────────────────────────────────────────────────────╮
@@ -21,7 +21,7 @@ expression: screen
 │   port forward  natpmp :51413                                                │
 │ forward health  ● ok                                                         │
 │ paused for vpn  0                                                            │
-│     user agent  qBittorrent/4.6.2                                            │
+│       identity  qBittorrent/5.3.1                                            │
 │       trackers  tracker.example.org, announce.example.net                    │
 │                                                                              │
 │                                                                              │

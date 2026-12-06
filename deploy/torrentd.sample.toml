@@ -96,34 +96,9 @@ upload_rate_limit             = 0    # bytes/sec; 0 = unlimited
 # ignored for `network = "vpn"` profiles, which disable it unconditionally.
 enable_lsd = false
 
-# Default peer identity for profiles that do not set their own. A `vpn`
-# profile must set its own — see below.
-#
-# These are defaults, not a shared identity: two profiles that both end up
-# with the same effective `peer_fingerprint` / `user_agent` — one inheriting
-# these, one spelling them out — are refused, because that is one peer-id
-# prefix on the wire from two postures.
-#
-# `peer_fingerprint` is the peer-id prefix itself: exactly 8 printable ASCII
-# characters, handed to libtorrent as written. A profile's own
-# `peer_fingerprint` below is the same field in the same form and overrides
-# this one. libtorrent's own client code is refused: any prefix starting
-# "-LT", such as "-LT20E0-", the default of the libtorrent this daemon is
-# built on.
-#
-# The two must agree with each other wherever they are written. A tracker
-# reads both, and one client's peer-id prefix beside another client's user
-# agent is a client that does not exist. Nothing checks the pairing; take both
-# from the one client a profile presents as, as every example in this file
-# does ("-qB4630-" is qBittorrent 4.6.3's prefix).
-#
-# Only the prefix and the strings change: the rest of the peer id, the
-# extension handshake and the announce parameters stay libtorrent's. Name a
-# client built on libtorrent 2.0, in a version that ships on it — qBittorrent
-# or Deluge, as every example here does — never Transmission or rTorrent,
-# whose identity a tracker can tell this daemon's wire behaviour from.
-# peer_fingerprint = "-qB4630-"
-# user_agent       = "qBittorrent/4.6.3"
+# There is no daemon-wide peer identity. Each [[profile]] states its own
+# `identity` (see below); the top-level `peer_fingerprint` and `user_agent` an
+# earlier release read are refused at load, with the replacement named.
 
 # Liveness: max age (seconds) of a WireGuard tunnel's latest handshake before
 # the health monitor declares the profile down and pauses it. Catches a tunnel
@@ -235,19 +210,18 @@ listen_interfaces = "0.0.0.0:6881,[::]:6881"
 # write it.
 dht               = true
 
-# Optional per-profile overrides. Every value below is distinct from every
-# other profile's in this file, and has to stay that way. `listen_port` shares
-# one namespace with the ports in a host profile's `listen_interfaces`, and two
-# profiles that end up on one port are refused. `peer_fingerprint` and
-# `user_agent` are refused the same way whenever either of the two profiles
-# wrote the value down; two that both omit the key and inherit the default
-# above are accepted, which is what makes it a default. `resume_dir` and
-# `torrent_dir` must not *equal* another profile's — one containing another's
-# is fine, since neither store descends into a subdirectory.
+# The client identity this profile announces: `identity = "honest"` or
+# `"custom"`, as described under the VPN profiles below. A host profile that
+# writes none is honest.
+# identity             = "honest"
+#
+# Optional per-profile overrides. `listen_port` shares one namespace with the
+# ports in a host profile's `listen_interfaces`, and two profiles that end up
+# on one port are refused. `resume_dir` and `torrent_dir` must not *equal*
+# another profile's — one containing another's is fine, since neither store
+# descends into a subdirectory.
 # resume_dir           = "/var/lib/torrentd/resume/public"
 # torrent_dir          = "/var/lib/torrentd/torrents/public"
-# peer_fingerprint     = "-qB4670-"
-# user_agent           = "qBittorrent/4.6.7"
 # Per-profile upload cap in bytes/sec, overriding the daemon-wide key above.
 # `0` here means *unlimited* for this profile, not "unset": writing it is how
 # you uncap one account while the daemon-wide key caps the rest. Omit the key
@@ -258,12 +232,32 @@ dht               = true
 # VPN profiles — multi-account private-tracker seeding
 # ---------------------------------------------------------------------------
 # Private trackers ban permanently for cross-contamination between accounts, so
-# each account gets its own profile, its own tunnel, and its own identity.
-# `peer_fingerprint` and `user_agent` are required here and must be unique
-# across profiles: they are what a tracker sees as the account's client.
-# `peer_fingerprint` takes the same 8-character raw form as the top-level key.
-# A profile that sets `peer_fingerprint_hex` is refused at load, with that key
-# named.
+# each account gets its own profile, its own tunnel, its own port and its own
+# tracker binding.
+#
+# Each vpn profile must state the client identity it announces, and there is
+# no default:
+#
+#   * identity = "honest" announces what runs: the peer-id prefix and user
+#     agent of the libtorrent this daemon is built on ("-LT20E0-" and
+#     "libtorrent/2.0.14.0").
+#   * identity = "custom" announces another client's, written beside it as
+#     `peer_fingerprint` (the 8-character peer-id prefix, handed to libtorrent
+#     as written) and `user_agent`, both required. It changes those labels
+#     and nothing else: the rest of the peer id, the extension handshake, the
+#     request pipeline and the announce parameters stay libtorrent's, so a
+#     tracker that compares behaviour with the label still sees libtorrent.
+#     Some trackers prohibit a client that reports itself as another; read
+#     the tracker's rules before choosing it. libtorrent's own "-LT" code is
+#     refused here: that is what "honest" is for.
+#
+# The identity is not unique per account, and need not be: the tunnel, the
+# port and the tracker binding keep accounts apart, while an identity no
+# other client uses would single the account out. Two profiles may share one.
+# The one custom identity this file shows is qBittorrent 5.3.1
+# ("-qB5310-", "qBittorrent/5.3.1"), built on libtorrent 2.0. A
+# `peer_fingerprint` or `user_agent` without `identity`, or a
+# `peer_fingerprint_hex`, is refused at load, with the replacement named.
 #
 # A wireguard profile's `vpn_config` must be
 # /etc/wireguard/<vpn_interface>.conf — the file root's `wg-quick up <iface>`
@@ -313,8 +307,9 @@ dht               = true
 # vpn_config               = "/etc/wireguard/wg-acct-a.conf"
 # vpn_interface            = "wg-acct-a"
 # listen_port              = 6891
-# peer_fingerprint         = "-qB5030-"
-# user_agent               = "qBittorrent/5.0.3"
+# identity                 = "custom"
+# peer_fingerprint         = "-qB5310-"
+# user_agent               = "qBittorrent/5.3.1"
 # resume_dir               = "/var/lib/torrentd/resume/acct_a"
 # torrent_dir              = "/var/lib/torrentd/torrents/acct_a"
 # allowed_tracker_domains  = ["tracker.example.com"]
@@ -348,8 +343,7 @@ dht               = true
 # vpn_interface            = "proton-a"
 # port_forward             = "natpmp"
 # port_forward_gateway     = "10.2.0.1"   # ProtonVPN WireGuard gateway (default)
-# peer_fingerprint         = "-DE211s-"
-# user_agent               = "Deluge/2.1.1 libtorrent/2.0.14.0"
+# identity                 = "honest"
 # resume_dir               = "/var/lib/torrentd/resume/proton_a"
 # torrent_dir              = "/var/lib/torrentd/torrents/proton_a"
 # allowed_tracker_domains  = ["tracker.example.com"]
@@ -386,8 +380,9 @@ dht               = true
 # vpn_config               = "/etc/openvpn/client/acct-c.ovpn"
 # vpn_interface            = "tun-acct-c"
 # listen_port              = 6893
-# peer_fingerprint         = "-qB4520-"
-# user_agent               = "qBittorrent/4.5.2"
+# identity                 = "custom"
+# peer_fingerprint         = "-qB5310-"
+# user_agent               = "qBittorrent/5.3.1"
 # resume_dir               = "/var/lib/torrentd/resume/acct_c"
 # torrent_dir              = "/var/lib/torrentd/torrents/acct_c"
 # allowed_tracker_domains  = ["tracker-c.example.org"]

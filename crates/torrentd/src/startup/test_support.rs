@@ -98,7 +98,7 @@ pub(super) fn vpn(id: &str, iface: &str, n: u8) -> String {
     format!(
         "[[profile]]\nid = \"{id}\"\nnetwork = \"vpn\"\nvpn_type = \"wireguard\"\n\
          vpn_config = \"/etc/wireguard/{iface}.conf\"\nvpn_interface = \"{iface}\"\n\
-         listen_port = {port}\npeer_fingerprint = \"-AA10{n:02x}-\"\n\
+         listen_port = {port}\nidentity = \"custom\"\npeer_fingerprint = \"-AA10{n:02x}-\"\n\
          user_agent = \"ua-{id}\"\n",
         port = 6890 + u16::from(n),
     )

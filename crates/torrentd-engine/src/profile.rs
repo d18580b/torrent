@@ -76,9 +76,10 @@
 //!    `.torrent`) disable all three whatever the posture, because its
 //!    `private` bit is not yet known.
 //! 7. **SIGHUP cannot change identity-critical fields.** The tunnel
-//!    interface, listen port, peer fingerprint and user agent are what a
-//!    tracker sees as an account's identity. Changes are detected, warned
-//!    about, and ignored; applying them means a restart.
+//!    interface, listen port and client identity (`identity`, and a custom
+//!    one's peer fingerprint and user agent) are what a tracker sees of an
+//!    account. Changes are detected, warned about, and ignored; applying
+//!    them means a restart.
 //!
 //!    The per-profile `resume_dir` and `torrent_dir` are equally unreloadable
 //!    — the stores are opened at startup — but they are not identity: no
@@ -110,8 +111,16 @@
 //! and its passkey from being announced from another account's session.
 //! Neither is an egress control. Beside them, two load-time rules: a host profile may not listen on
 //! the unspecified address while a `vpn` profile exists, since libtorrent
-//! expands it to the tunnels' addresses too; and no profile may wear
-//! libtorrent's own `-LT` peer-id code.
+//! expands it to the tunnels' addresses too; and every `vpn` profile states
+//! its client identity, `identity = "honest"` (the libtorrent that runs) or
+//! `"custom"` (another client's peer-id prefix and user agent, never
+//! libtorrent's own `-LT` code).
+//!
+//! The client identity is not kept unique across profiles. Two accounts are
+//! kept apart by the rules above; an identity unique to one account would
+//! instead single its client out from every other one running the same
+//! software. A custom identity changes those two labels and nothing else on
+//! the wire, and some trackers prohibit it.
 //!
 //! `id` holds [`ProfileId`]; `config` the `[[profile]]` shape and its
 //! accessors; `validate` the per-profile and cross-profile rules above.
@@ -123,6 +132,7 @@ mod tests;
 mod validate;
 
 pub use config::bind_endpoint;
+pub use config::ClientIdentity;
 pub use config::ProfileConfig;
 pub use config::ProfileNetwork;
 pub use config::TrackerDns;
@@ -150,15 +160,14 @@ mod props {
         SameInterface,
         NoPort,
         ConfigMismatch,
-        NoFingerprint,
+        LibtorrentFingerprint,
         NoTrackers,
         EmptyListen,
         HugeRateLimit,
     }
 
     /// The `i`th profile of a set: a valid vpn or host profile whose id,
-    /// port, interface and identity are its own, unless `flaw` says
-    /// otherwise.
+    /// port and interface are its own, unless `flaw` says otherwise.
     fn profile(i: usize, vpn: bool, flaw: Flaw) -> ProfileConfig {
         let id = match flaw {
             Flaw::BadId => "bad id".to_owned(),
@@ -206,9 +215,19 @@ mod props {
         ProfileConfig {
             id: ProfileId::new(id),
             network,
-            peer_fingerprint: (vpn && !matches!(flaw, Flaw::NoFingerprint))
-                .then(|| format!("-A{}1000-", (b'A' + i as u8) as char)),
-            user_agent: vpn.then(|| format!("qBittorrent/5.0.{i}")),
+            // Shared across the set where it is not honest: two profiles
+            // may announce one identity.
+            identity: match flaw {
+                Flaw::LibtorrentFingerprint => ClientIdentity::Custom {
+                    peer_fingerprint: "-LT20E0-".to_owned(),
+                    user_agent: "libtorrent/2.0.14.0".to_owned(),
+                },
+                _ if i.is_multiple_of(2) => ClientIdentity::Honest,
+                _ => ClientIdentity::Custom {
+                    peer_fingerprint: "-qB5310-".to_owned(),
+                    user_agent: "qBittorrent/5.3.1".to_owned(),
+                },
+            },
             resume_dir: None,
             torrent_dir: None,
             allowed_tracker_domains: if vpn && !matches!(flaw, Flaw::NoTrackers) {
@@ -230,7 +249,7 @@ mod props {
             1 => Just(Flaw::SameInterface),
             1 => Just(Flaw::NoPort),
             1 => Just(Flaw::ConfigMismatch),
-            1 => Just(Flaw::NoFingerprint),
+            1 => Just(Flaw::LibtorrentFingerprint),
             1 => Just(Flaw::NoTrackers),
             1 => Just(Flaw::EmptyListen),
             1 => Just(Flaw::HugeRateLimit),

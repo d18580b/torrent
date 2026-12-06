@@ -262,8 +262,10 @@ mod tests {
                 port_forward_gateway: None,
                 tracker_dns: crate::TrackerDns::Host,
             },
-            peer_fingerprint: Some("-AA1000-".into()),
-            user_agent: Some("qB/5.0".into()),
+            identity: crate::ClientIdentity::Custom {
+                peer_fingerprint: "-AA1000-".into(),
+                user_agent: "qB/5.0".into(),
+            },
             resume_dir: None,
             torrent_dir: None,
             allowed_tracker_domains: vec![],
@@ -279,8 +281,7 @@ mod tests {
                 listen_interfaces: "0.0.0.0:6881".into(),
                 dht: true,
             },
-            peer_fingerprint: None,
-            user_agent: None,
+            identity: crate::ClientIdentity::Honest,
             resume_dir: None,
             torrent_dir: None,
             allowed_tracker_domains: vec![],
@@ -321,8 +322,14 @@ mod tests {
                             p.allowed_tracker_domains = vec!["tracker.example".into()];
                             p.allowed_tracker_urls = vec!["https://tracker.example/PASS/".into()];
                         }
-                        p.peer_fingerprint = identity.then(|| "-AA1000-".into());
-                        p.user_agent = identity.then(|| "qB/5.0".into());
+                        p.identity = if identity {
+                            crate::ClientIdentity::Custom {
+                                peer_fingerprint: "-AA1000-".into(),
+                                user_agent: "qB/5.0".into(),
+                            }
+                        } else {
+                            crate::ClientIdentity::Honest
+                        };
                         p.upload_rate_limit = identity.then_some(1024);
                         out.push(p);
                     }

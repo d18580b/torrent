@@ -31,45 +31,32 @@ pub enum ProfileConfigError {
          `wg show` reads \"all\" and \"interfaces\" as keywords"
     )]
     BadInterface { profile: String, iface: String },
-    /// Two profiles announce one peer-id prefix.
-    ///
-    /// `key` is the key the *operator wrote*: the profile's own
-    /// `peer_fingerprint`, or the top-level one a profile that declares
-    /// nothing inherits. The two share a name, so the inherited case says
-    /// "top-level" rather than sending the operator to a `[[profile]]` table
-    /// that does not contain it.
-    #[error("{key} {value:?} appears more than once")]
-    DuplicateFingerprint { key: &'static str, value: String },
-    #[error("{key} {value:?} appears more than once")]
-    DuplicateUserAgent { key: &'static str, value: String },
     #[error("resume_dir {0:?} appears more than once (after symlink resolution)")]
     DuplicateResumeDir(PathBuf),
     #[error("torrent_dir {0:?} appears more than once (after symlink resolution)")]
     DuplicateTorrentDir(PathBuf),
-    /// The value equals libtorrent's own default peer-id prefix.
-    ///
-    /// `key` is the key the *operator wrote*, for the reason
-    /// [`ProfileConfigError::DuplicateFingerprint`] carries one: the same value
-    /// reaches a session from a profile's own `peer_fingerprint` and from the
-    /// top-level one it inherits.
+    /// A custom identity whose peer-id prefix is libtorrent's own client
+    /// code: the honest identity spelled as a custom one, or a libtorrent
+    /// other than the one that runs.
     #[error(
-        "{key} {value:?} uses libtorrent's own client code (\"-LT\"), the prefix every \
-         libtorrent session that configures nothing announces — {default} in the libtorrent \
-         this daemon is built on. Choose the peer-id prefix of the client this profile presents \
-         as, such as \"-qB5030-\" with user_agent \"qBittorrent/5.0.3\""
+        "profile {profile:?}: peer_fingerprint {value:?} uses libtorrent's own client code \
+         (\"-LT\"), which identity = \"honest\" announces in the version that runs — {default} \
+         in the libtorrent this daemon is built on. Write identity = \"honest\" to announce \
+         it, or give a custom identity the peer-id prefix of the client it presents as, such \
+         as \"-qB5310-\" with user_agent \"qBittorrent/5.3.1\""
     )]
     DefaultFingerprintForbidden {
-        key: &'static str,
+        profile: String,
         value: String,
         default: &'static str,
     },
-    /// The value is not a peer-id prefix. `key` as above.
+    /// The value is not a peer-id prefix.
     #[error(
-        "{key} {value:?} is not a peer-id prefix: it must be exactly 8 printable ASCII \
-         characters, such as \"-XX1234-\". The value is handed to libtorrent verbatim as the \
-         first 8 bytes of the peer id"
+        "profile {profile:?}: peer_fingerprint {value:?} is not a peer-id prefix: it must be \
+         exactly 8 printable ASCII characters, such as \"-qB5310-\". The value is handed to \
+         libtorrent verbatim as the first 8 bytes of the peer id"
     )]
-    BadFingerprint { key: &'static str, value: String },
+    BadFingerprint { profile: String, value: String },
     #[error(
         "no [[profile]] tables are configured. torrentd has no implicit profile: every \
          profile states how it reaches the network, because the alternative — defaulting \
@@ -77,11 +64,6 @@ pub enum ProfileConfigError {
          deploy/torrentd.sample.toml."
     )]
     NoProfiles,
-    #[error("profile {profile:?} is a vpn profile and must set {field}")]
-    MissingIdentity {
-        profile: String,
-        field: &'static str,
-    },
     /// A3: a tunnelled profile is an account, and the allow-list is what
     /// keeps another tracker's torrent — and its passkey — out of it.
     #[error(
@@ -201,8 +183,8 @@ impl ProfileConfig {
     /// Whether `fp` is a peer-id prefix libtorrent can put on the wire as
     /// written: exactly eight printable, non-space ASCII characters.
     ///
-    /// Both `peer_fingerprint` keys — the top-level default and a profile's
-    /// own — reach `libtorrent_safe::Settings::peer_fingerprint` verbatim, and
+    /// A custom identity's `peer_fingerprint` reaches
+    /// `libtorrent_safe::Settings::peer_fingerprint` verbatim, and
     /// libtorrent copies the string into the front of the 20-byte peer id. So
     /// the rule is about bytes: eight of them, and ASCII so that eight
     /// characters *are* eight bytes. Space is excluded because a prefix that
@@ -222,10 +204,11 @@ impl ProfileConfig {
     /// peer id nobody configured: `-LT20C0-` for 2.0.12, `-LT20E0-` for the
     /// 2.0.14 vendored here. Comparing against one version's spelling is what
     /// let the other through, and the version moves with every vendored
-    /// update, so the whole `-LT` client code is refused: it is the client
-    /// every unconfigured libtorrent announces as, which ties a profile to
-    /// all of them. Every key that supplies a fingerprint takes it in that
-    /// raw form and nothing decodes it; the sixteen-hex spelling the retired
+    /// update, so the whole `-LT` client code is refused in a custom
+    /// identity: announcing the libtorrent that runs is what
+    /// `identity = "honest"` is for, and any other `-LT` version claims a
+    /// libtorrent that does not run. `peer_fingerprint` takes the prefix in
+    /// that raw form and nothing decodes it; the sixteen-hex spelling the retired
     /// `peer_fingerprint_hex` key took is refused as a malformed prefix by
     /// [`ProfileConfig::is_valid_fingerprint`] before this is asked.
     pub fn is_libtorrent_default_fingerprint(fp: &str) -> bool {
@@ -296,38 +279,27 @@ impl ProfileConfig {
 
     /// Validate the whole configured set.
     ///
-    /// Called at startup and on SIGHUP. Most rules here are uniqueness rules:
-    /// two accounts on one tracker are distinguishable only by the things this
-    /// enforces are distinct.
+    /// Called at startup and on SIGHUP. Most rules here are uniqueness rules
+    /// over what keeps two profiles apart: the tunnel, the listen port and
+    /// the tracker binding.
     ///
-    /// Requiredness and uniqueness are separate questions, and they have
-    /// different answers. A host profile may *omit* `peer_fingerprint` and
-    /// `user_agent` — it is the host, and two host profiles are one host, so
-    /// requiring them to differ would be theatre. But a value a host profile
-    /// does set must still be distinct from every other profile's, because a
-    /// fingerprint shared with a tunnelled profile puts one peer-id prefix on
-    /// the wire from both the tunnel address and the host's real address,
-    /// which is exactly the cross-account correlation these rules exist to
-    /// prevent. So requiredness is checked per posture, below, and the shape
-    /// rule and the libtorrent-default ban run for any profile that sets the field,
-    /// whatever its posture.
+    /// The client identity is deliberately not one of them. Two profiles may
+    /// announce one identity, honest or custom: a tracker tells accounts
+    /// apart by passkey and address, which the other rules keep apart, and an
+    /// identity unique to one account is itself what would single that
+    /// account's client out from every other running the same software.
+    /// Whether a vpn profile states one is checked where `identity` is read;
+    /// here, only a custom identity's peer-id prefix.
     ///
-    /// Two rules are deliberately **not** here, because they are not decidable
-    /// from `&[ProfileConfig]` alone:
-    ///
-    /// - identity uniqueness, which has to compare each profile's *effective*
-    ///   `peer_fingerprint` / `user_agent` — its own value or the
-    ///   top-level default it inherits when it sets none; and
-    /// - store-directory uniqueness, which has to compare each profile's
-    ///   *effective* resume and `.torrent` directory — its own override or the
-    ///   `<base>/<id>` [`crate::resume_store::FsResumeStore::dir_for`] derives
-    ///   from the top-level root.
-    ///
-    /// Both need the top-level `Config`, so both live in `Config::validate`.
-    /// Checking only the explicit spellings here is what let a host profile
-    /// inherit a vpn profile's identity, and an explicit `resume_dir` equal
-    /// another profile's derived one, while `--check-config` printed
-    /// `config OK`.
+    /// One rule is deliberately **not** here, because it is not decidable
+    /// from `&[ProfileConfig]` alone: store-directory uniqueness, which has
+    /// to compare each profile's *effective* resume and `.torrent` directory —
+    /// its own override or the `<base>/<id>`
+    /// [`crate::resume_store::FsResumeStore::dir_for`] derives from the
+    /// top-level root. That needs the top-level `Config`, so it lives in
+    /// `Config::validate`. Checking only the explicit spellings here is what
+    /// let an explicit `resume_dir` equal another profile's derived one while
+    /// `--check-config` printed `config OK`.
     pub fn validate_set(profiles: &[ProfileConfig]) -> Result<(), ProfileConfigError> {
         if profiles.is_empty() {
             return Err(ProfileConfigError::NoProfiles);
@@ -485,22 +457,6 @@ impl ProfileConfig {
                         }
                     }
 
-                    // Identity is *required* here and only here. A tunnelled
-                    // profile with no fingerprint of its own announces under
-                    // the default one, which ties it to every other default
-                    // client the tracker sees.
-                    if p.peer_fingerprint.is_none() {
-                        return Err(ProfileConfigError::MissingIdentity {
-                            profile: p.id.as_str().to_string(),
-                            field: "peer_fingerprint",
-                        });
-                    }
-                    if p.user_agent.is_none() {
-                        return Err(ProfileConfigError::MissingIdentity {
-                            profile: p.id.as_str().to_string(),
-                            field: "user_agent",
-                        });
-                    }
                     // A tunnelled profile is an account, and the allow-list
                     // is the guard every add path runs
                     // (`policy::check_trackers`) to keep another tracker's
@@ -569,34 +525,19 @@ impl ProfileConfig {
                 }
             }
 
-            // Identity, for any profile that set one.
-            //
-            // Outside the match on purpose. `startup.rs` applies
-            // `peer_fingerprint` to every session with no posture guard,
-            // so a host profile that copies a VPN profile's table and edits
-            // only `id`, `network` and `listen_interfaces` — which is how the
-            // second profile in a config usually gets written — puts the same
-            // 8-byte peer-id prefix on the wire from the tunnel and from the
-            // host's real address. Keeping these checks inside the `Vpn` arm
-            // made that configuration validate clean.
-            //
-            // Shape only. *Uniqueness* is not decidable here: a profile that
-            // sets neither key inherits the top-level `peer_fingerprint` /
-            // `user_agent`, which this function cannot see, so a set of
-            // `ProfileConfig`s that looks distinct here can still put one
-            // peer-id prefix on the wire from two postures. `Config::validate`
-            // resolves each profile's effective identity and owns the
-            // uniqueness rule.
-            if let Some(fp) = p.peer_fingerprint.as_deref() {
+            // A custom identity's prefix, whatever the posture: `startup`
+            // applies it to every session. Shape only; two profiles may
+            // share it (see above).
+            if let Some(fp) = p.identity.peer_fingerprint() {
                 if !Self::is_valid_fingerprint(fp) {
                     return Err(ProfileConfigError::BadFingerprint {
-                        key: "peer_fingerprint",
+                        profile: p.id.as_str().to_string(),
                         value: fp.to_string(),
                     });
                 }
                 if Self::is_libtorrent_default_fingerprint(fp) {
                     return Err(ProfileConfigError::DefaultFingerprintForbidden {
-                        key: "peer_fingerprint",
+                        profile: p.id.as_str().to_string(),
                         value: fp.to_string(),
                         default: Self::LIBTORRENT_DEFAULT_FINGERPRINT,
                     });

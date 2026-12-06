@@ -296,7 +296,7 @@ mod tests {
             {"profile_id": "acct_a", "status": "active", "tunnel_ip": "10.2.0.2",
              "desired_state": "online", "effective_state": "online",
              "torrent_count": 12, "listen_port": 51413, "port_forward": "static",
-             "forwarded_port": null, "user_agent": null, "failure_reason": null},
+             "forwarded_port": null, "identity": "honest", "user_agent": null, "failure_reason": null},
         ]));
         app::update(
             &mut m,

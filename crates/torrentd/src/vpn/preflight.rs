@@ -610,8 +610,7 @@ mod tests {
         ProfileConfig {
             id: torrentd_engine::ProfileId::new(id),
             network,
-            peer_fingerprint: None,
-            user_agent: None,
+            identity: torrentd_engine::ClientIdentity::Honest,
             resume_dir: None,
             torrent_dir: None,
             allowed_tracker_domains: vec![],

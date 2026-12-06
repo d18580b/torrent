@@ -130,6 +130,7 @@ pub(crate) async fn scenarios(cov: &Arc<Coverage>) {
         items[0]["forwarded_port"], 6881,
         "static: the configured port"
     );
+    assert_eq!(items[0]["identity"], "custom");
     assert_eq!(items[0]["user_agent"], "ua-acct_a");
     assert_eq!(
         items[0]["failure_reason"],
@@ -1082,6 +1083,7 @@ async fn a_profile_with_nothing_loaded_reports_zero_and_a_natpmp_one_its_negotia
     let detail: Value = h.read("/v1/profiles/host").await.json();
     assert_eq!(detail["tunnel_ip"], Value::Null);
     assert_eq!(detail["vpn_interface"], Value::Null);
+    assert_eq!(detail["identity"], "honest");
     assert_eq!(detail["user_agent"], Value::Null);
     assert_eq!(detail["port_forward_ok"], true);
 

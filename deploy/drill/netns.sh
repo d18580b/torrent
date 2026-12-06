@@ -237,8 +237,9 @@ vpn_type = "wireguard"
 vpn_config = "/etc/wireguard/$WG_IF.conf"
 vpn_interface = "$WG_IF"
 listen_port = 6881
-peer_fingerprint = "-qB5030-"
-user_agent = "qBittorrent/5.0.3"
+identity = "custom"
+peer_fingerprint = "-qB5310-"
+user_agent = "qBittorrent/5.3.1"
 allowed_tracker_domains = ["tracker.example"]
 EOF
   # Its stderr holds its log lines and a summary of the failures that are

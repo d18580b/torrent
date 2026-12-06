@@ -43,18 +43,10 @@ upload_rate_limit             = 0
 # Ignored for `network = "vpn"` profiles, which disable LSD unconditionally.
 enable_lsd = false
 
-# No top-level `peer_fingerprint` / `user_agent` here on purpose. Every `vpn`
-# profile below states its own and has to: the validator refuses a tunnelled
-# profile that leaves either key unwritten, with or without a top-level default
-# to fall back on. So no account behind a tunnel can end up announcing another
-# one's identity, whatever is added above.
-#
-# The `public` profile states neither and takes libtorrent's own defaults. That
-# is allowed because two host profiles announcing alike are one host — they
-# share an address, so there is nothing to correlate that the address does not
-# already give away. Note what follows: the refusal of libtorrent's default
-# peer-id prefix binds to the value a profile *writes down*, so a profile that
-# writes nothing announces exactly that prefix.
+# There is no daemon-wide peer identity: every `vpn` profile below states its
+# own `identity`, and the validator refuses one that does not. The top-level
+# `peer_fingerprint` and `user_agent` an earlier release read are refused at
+# load, with the replacement named.
 
 # Max age (seconds) of a WireGuard tunnel's latest handshake before the health
 # monitor declares the profile down and pauses it.
@@ -78,39 +70,31 @@ network_kill_switch = false
 # written after a `[[table]]` header to that table, so a daemon-wide key added
 # down here is rejected as an unknown `[[profile]]` field.
 #
-# Three uniqueness rules decide most of what follows, and all three are
-# enforced across every profile whatever its posture:
+# `listen_port` and the ports inside a host profile's `listen_interfaces`
+# share one namespace across every profile, whatever its posture. An
+# announced port two profiles share correlates them to a tracker operator
+# whichever address each announced from.
 #
-#   * `listen_port` and the ports inside a host profile's `listen_interfaces`
-#     share one namespace. An announced port two profiles share correlates them
-#     to a tracker operator whichever address each announced from.
-#   * `peer_fingerprint` and `user_agent` are what a tracker reads as the
-#     account's client. `peer_fingerprint` is the 8-character peer-id prefix
-#     itself, the same form the top-level key of that name takes. Two profiles that end up announcing one of them are
-#     refused where either of them wrote it down — one profile declaring the
-#     value another takes from a top-level default is the cross-account
-#     correlation whose stated consequence is a permanent ban. A pair that both
-#     leave the key unwritten and inherit the same default is accepted: nothing
-#     is hidden from whoever reads the file, and a `vpn` profile must state its
-#     own identity, so such a pair is always two host profiles — which are one
-#     host. (This file sets no top-level identity at all, and the one profile
-#     below that writes neither key is the host profile.)
+# `identity` is what a tracker reads as the account's client, and every `vpn`
+# profile states it; there is no default:
 #
-#     The two keys must also agree with each other: a tracker reads both, and
-#     a peer-id prefix of one client beside the user agent of another is a
-#     client that does not exist. Nothing checks the pairing; it is on the
-#     operator. What is checked is that no profile writes libtorrent's own
-#     `-LT` code.
+#   * `identity = "honest"` announces what runs: the peer-id prefix and user
+#     agent of the libtorrent this daemon is built on.
+#   * `identity = "custom"` announces another client's, as `peer_fingerprint`
+#     (the 8-character peer-id prefix) and `user_agent`, both required and
+#     taken from the one client presented as. It changes those labels and
+#     nothing else: the rest of the peer id, the extension handshake, the
+#     announce parameters and every other protocol detail stay libtorrent's,
+#     and a tracker that compares them with the claimed client sees a
+#     libtorrent client. Some trackers prohibit a client that reports itself
+#     as another; read the tracker's rules first. The one example here is
+#     qBittorrent 5.3.1, a client built on libtorrent 2.0. libtorrent's own
+#     `-LT` code is refused in a custom identity: that is "honest".
 #
-#     Only the prefix and the strings change. The rest of the peer id, the
-#     extension handshake, the announce parameters and every other protocol
-#     detail stay libtorrent's, and a tracker that compares them with the
-#     claimed client sees a libtorrent client. So name a client that is built
-#     on libtorrent 2.0, in a version that ships on it: qBittorrent or Deluge,
-#     as below — `-qB5030-` is qBittorrent 5.0.3's prefix, `-DE211s-` Deluge
-#     2.1.1's, whose user agent also names the libtorrent it runs on. A
-#     Transmission or rTorrent identity is one this daemon cannot keep up on
-#     the wire.
+# Identity is not unique per account, and two profiles may share one: the
+# tunnel, the port and the tracker binding keep accounts apart, while an
+# identity no other client uses would single an account out. A host profile
+# that states none, like `public` below, is honest.
 #
 # These account-isolation rules apply to the `vpn` profiles in particular:
 #
@@ -157,8 +141,9 @@ vpn_type                = "wireguard"
 vpn_config              = "/etc/wireguard/wg-acct-a.conf"
 vpn_interface           = "wg-acct-a"
 listen_port             = 6891
-peer_fingerprint        = "-qB5030-"
-user_agent              = "qBittorrent/5.0.3"
+identity                = "custom"
+peer_fingerprint        = "-qB5310-"
+user_agent              = "qBittorrent/5.3.1"
 allowed_tracker_domains = ["tracker-a.example.com"]
 
 # Second account, on a provider that hands out an ephemeral forwarded port over
@@ -174,8 +159,7 @@ vpn_config              = "/etc/wireguard/proton-b.conf"
 vpn_interface           = "proton-b"
 port_forward            = "natpmp"
 port_forward_gateway    = "10.2.0.1"
-peer_fingerprint        = "-DE211s-"
-user_agent              = "Deluge/2.1.1 libtorrent/2.0.14.0"
+identity                = "honest"
 allowed_tracker_domains = ["tracker-b.example.com"]
 
 # An account behind OpenVPN is a third `[[profile]]` of the same shape, with
