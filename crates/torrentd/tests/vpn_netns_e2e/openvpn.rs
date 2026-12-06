@@ -258,8 +258,9 @@ fn openvpn_config(dir: &std::path::Path, kill_switch: bool) -> std::path::PathBu
              vpn_config = \"{d}/client.ovpn\"\n\
              vpn_interface = \"{OVPN}\"\n\
              listen_port = {LISTEN_PORT}\n\
-             peer_fingerprint = \"-qB5030-\"\n\
-             user_agent = \"qBittorrent/5.0.3\"\n\
+             identity = \"custom\"\n\
+             peer_fingerprint = \"-qB5310-\"\n\
+             user_agent = \"qBittorrent/5.3.1\"\n\
              allowed_tracker_domains = [\"{OVPN_SERVER}\"]\n",
             d = dir.display(),
             max_age = MAX_AGE.as_secs(),
