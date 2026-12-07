@@ -927,10 +927,12 @@ fn a_rebind_onto_the_wrong_device_is_not_reverted() {
             &out,
             crate::port_forward::RenewOutcome::RebindFailed {
                 reason: crate::port_forward::RebindFailure::ListenFailed(_),
+                revert_skipped: true,
                 ..
             }
         ),
-        "got {out:?}",
+        "the skipped revert is reported, so the monitor does not claim it asked \
+         for the old port: got {out:?}",
     );
     assert_eq!(
         applied_binds(&engine),

@@ -312,8 +312,13 @@ pub enum RenewOutcome {
         detected: Instant,
     },
     /// Renewed with a new port but the session was not confirmed listening
-    /// on it. The listen interface is put back on the old port wherever it
-    /// was changed, and nothing is to be reannounced. Where `new` is
+    /// on it, and nothing is to be reannounced. Where the listen interface
+    /// was changed, the session is asked to go back to the old port, unless
+    /// the alert loop closed the stream first ([`ListenEvents::close`]): the
+    /// daemon is then stopping, and the old port is never asked for
+    /// (`revert_skipped`). The stream is shared by every profile, so the
+    /// profile whose sockets the alert loop found on the wrong device, and
+    /// closed, need not be this one. Where `new` is
     /// `previous`, the session was not confirmed listening on the port it
     /// already had.
     ///
@@ -327,6 +332,11 @@ pub enum RenewOutcome {
         rebooted: bool,
         lifetime_secs: u32,
         reason: RebindFailure,
+        /// The new port was applied and not confirmed, and the revert to
+        /// `previous` was not applied because the stream had been closed,
+        /// on any profile's account: the daemon is stopping.
+        /// `false` wherever a revert was asked for or nothing was changed.
+        revert_skipped: bool,
     },
     /// Renewed onto a port that another profile already listens on. When
     /// `new` differs from `previous` the session was **not** rebound to it:
@@ -808,7 +818,11 @@ pub struct Reannounce {
 ///   renewal, whichever port it is handed, finds that and reopens the
 ///   sockets.
 /// - Once the alert loop has closed `target.listen` ([`ListenEvents::close`]),
-///   neither the new port, the reopen nor the revert is applied.
+///   neither the new port, the reopen nor the revert is applied. A rebind
+///   whose new port was applied before the close returns `RebindFailed` with
+///   `revert_skipped` set: the daemon is stopping and the old port is never
+///   asked for. The close may be on another profile's account, since every
+///   profile shares the stream, so this profile's sockets need not be closed.
 ///
 /// A gateway reboot ([`gateway_rebooted`] against `previous_epoch`) needs no special
 /// recovery here: the `map` call that observed it already re-created the
@@ -847,14 +861,16 @@ pub fn renew_and_rebind(
                     lifetime_secs,
                 };
             }
-            let failed = |reason| RenewOutcome::RebindFailed {
+            let failed_with = |reason, revert_skipped| RenewOutcome::RebindFailed {
                 previous: previous_port,
                 new: port,
                 epoch,
                 rebooted,
                 lifetime_secs,
                 reason,
+                revert_skipped,
             };
+            let failed = |reason| failed_with(reason, false);
             let listening = target
                 .listen
                 .listening(SocketAddr::new(tunnel_ip, previous_port), iface);
@@ -928,9 +944,12 @@ pub fn renew_and_rebind(
                 }
                 // Best effort: were this refused too, the next renewal finds
                 // no listener on the previous port and reopens the sockets.
-                // A closed stream refuses it, and the sockets stay closed.
+                // A closed stream refuses it, since the daemon is stopping:
+                // reported as `revert_skipped`, since the old port was then
+                // never asked for.
                 let cursor = target.listen.cursor();
-                if listen_on(previous_port).is_ok() {
+                let revert = listen_on(previous_port);
+                if revert.is_ok() {
                     // The rebind stays in progress until the revert's own
                     // outcome arrives, bounded like the rebind's. libtorrent
                     // posts every outcome of the reopen onto the new port
@@ -948,7 +967,7 @@ pub fn renew_and_rebind(
                         target.timeout,
                     );
                 }
-                return failed(reason);
+                return failed_with(reason, matches!(revert, Err(RebindFailure::Fenced)));
             }
             if port == previous_port {
                 return RenewOutcome::Relistened {
