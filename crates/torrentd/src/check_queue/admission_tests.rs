@@ -510,6 +510,56 @@ fn a_rehash_paused_mid_check_keeps_its_slot() {
     assert_eq!((q.in_flight(), q.depth()), (1, 0));
 }
 
+/// Issue #851: a re-hash asked for while the torrent still holds a slot for
+/// a check that has already read its payload is started once that slot is
+/// freed, not folded into that check. The case the daemon test met: a
+/// `.torrent` add a restart held, loaded paused from its resume file, whose
+/// `torrent_checked` came before the queue resumed it, so its slot is kept
+/// until the settle. The payload was corrupted and a recheck asked for in
+/// that window, answered `202`, and never run: the torrent went on seeding
+/// a piece it no longer held.
+#[test]
+fn a_rehash_asked_for_while_an_ended_check_holds_the_slot_runs_after_it() {
+    use super::CheckSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_with(dir.path(), InfoHash([0x01; 20]), None);
+    pool.verify = Arc::new(super::VerifyQueue::new(4));
+    let w = Worker::new(dir.path());
+    let ih = InfoHash([0xE5; 20]);
+    w.load(ih, 1, "p", TorrentPhase::Seeding);
+    // Checked while paused, then resumed into a slot.
+    w.finish_check(ih);
+    let q = pool.verify_queue();
+    assert!(q.try_take(ih, CheckSource::Restart));
+
+    q.enqueue_recheck(ih.to_hex(), false);
+    w.tick(&pool);
+    assert_eq!(
+        w.rechecked(),
+        [],
+        "the slot of the torrent's earlier check is still held"
+    );
+    assert_eq!((q.in_flight(), q.depth()), (1, 1));
+
+    assert_eq!(q.age_checks(super::CHECK_SETTLE), [CheckSource::Restart]);
+    w.tick(&pool);
+    assert_eq!(
+        w.rechecked(),
+        [ih],
+        "the re-hash asked for after the earlier check read the payload never ran"
+    );
+    assert_eq!((q.in_flight(), q.depth()), (1, 0));
+
+    // Asked for again while that re-hash's own check has ended but its slot
+    // is not yet retired: it runs again, after it.
+    q.enqueue_recheck(ih.to_hex(), false);
+    w.finish_check(ih);
+    w.tick(&pool);
+    assert_eq!(w.rechecked(), [ih, ih]);
+    assert_eq!((q.in_flight(), q.depth()), (1, 0));
+}
+
 /// Issue #383: a slot taken outside the queue's own admission, as the
 /// disk-error retry takes one, counts against the same limit: none is
 /// handed out past it, or while an admission pass holds the queue, and

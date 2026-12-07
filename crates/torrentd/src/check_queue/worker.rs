@@ -351,6 +351,19 @@ pub(super) fn admit_recheck(
     // every tick, so at INFO this would be a span per held torrent per tick.
     let _job = tracing::debug_span!("check_queue.admit", kind = "recheck", infohash = %r.infohash)
         .entered();
+    // A check of the same torrent still holds a slot: it may have read the
+    // payload before this re-hash was asked for, or ended already with its
+    // slot not yet retired. This one waits for that slot to be freed, so
+    // its check starts after the request; started beside it, the torrent
+    // would hold two slots, and its one check be counted twice.
+    if q.checking
+        .lock()
+        .iter()
+        .any(|(c, _)| c.infohash == r.infohash)
+    {
+        q.pending_rechecks.lock().push_back(r);
+        return Admission::Skipped;
+    }
     let Some(st) = libtorrent_safe::InfoHash::from_hex(&r.infohash).and_then(|h| state.get(&h))
     else {
         info!(
