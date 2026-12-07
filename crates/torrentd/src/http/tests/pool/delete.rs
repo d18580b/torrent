@@ -1,5 +1,6 @@
 //! Deleting a torrent the pool index knows: the owner record it releases, and
-//! payload deletes that answer while a scan holds the writer.
+//! payload deletes that answer while a scan holds the writer, and a delete
+//! plan whose end the index refuses to record.
 
 use super::*;
 
@@ -333,4 +334,56 @@ async fn a_provable_payload_delete_answers_while_a_scan_holds_the_writer() {
     );
     release.send(()).unwrap();
     holder.join().unwrap();
+}
+
+/// Issue #846: a delete plan's run whose outcomes and whose end the index
+/// both refuse to record leaves the plan `applying`, so the answer is
+/// `plan-not-draft` carrying the refusal, not `apply-failed` and not `200`.
+#[tokio::test]
+async fn a_delete_plan_whose_end_cannot_be_recorded_answers_plan_not_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, root_id) = fixture(dir.path(), true);
+    let h = Harness::authed(&Coverage::new(), |s| s.pool = Some(pool));
+    let w = h.tokens.write.clone();
+    let plan: Value = h
+        .send(
+            "POST",
+            "/v1/pool/plans",
+            Some(&w),
+            Some(json!({"kind": "delete_orphans", "root_id": root_id, "prefix": "junk"})),
+        )
+        .await
+        .json();
+    let id = plan["id"].as_i64().unwrap();
+    rusqlite::Connection::open(dir.path().join("pool.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER outcome_refuses BEFORE UPDATE OF status ON plan_step
+                 WHEN OLD.status = 'in_progress'
+                 BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;
+             CREATE TRIGGER plan_refuses BEFORE UPDATE OF status ON plan
+                 WHEN OLD.status = 'applying'
+                 BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;",
+        )
+        .unwrap();
+
+    let resp = h
+        .send(
+            "POST",
+            &format!("/v1/pool/plans/{id}/apply"),
+            Some(&w),
+            Some(json!({"confirm_token": plan["confirm_token"]})),
+        )
+        .await;
+    assert_problem(&resp, 409, "plan-not-draft");
+    assert!(
+        resp.problem()
+            .detail
+            .unwrap()
+            .contains("journal unavailable"),
+        "{}",
+        resp.text()
+    );
+    let after: Value = h.read(&format!("/v1/pool/plans/{id}")).await.json();
+    assert_eq!(after["status"], "applying");
 }

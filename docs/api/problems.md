@@ -325,6 +325,15 @@ the steps that did not complete, unless a step is still `in_progress`. That
 plan is accepted here but refused on every apply with
 [`apply-failed`](#apply-failed).
 
+It is also the answer to an apply that ran but whose end the index refused to
+record: the write marking the plan `failed` or `applied` was refused, so the
+plan is still `applying`, and `detail` names the refusal. The next boot
+re-drives the plan where every step's outcome was recorded. A relocate step
+still `in_progress` it first settles by where the payload is, so that plan
+can still end `applied`; it parks the plan `failed` where a delete step is
+still `in_progress`, or a relocate it cannot settle, such as one whose payload
+is not whole in exactly one of its source and its destination.
+
 ## `apply-failed`
 
 **409**, from `POST /v1/pool/plans/{plan_id}/apply`. The plan could not be
@@ -341,7 +350,9 @@ discard the plan and build a new one.
 A run that starts and then stops, on a failing step or because the index
 refused to record a batch's outcomes, is **not** this problem. It answers `200` with an `ApplyOutcome` whose `status` is `failed`, and the
 plan's steps show how far it got. Apply it again to retry, unless a step is
-still `in_progress`, as above.
+still `in_progress`, as above. The exception is a run whose end the index
+refuses to record too, which answers
+[`plan-not-draft`](#plan-not-draft) (see there).
 
 ## `confirm-token-required`
 
