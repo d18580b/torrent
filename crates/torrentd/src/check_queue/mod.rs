@@ -763,18 +763,18 @@ impl VerifyQueue {
 
     /// Queue a re-hash of the loaded torrent `infohash`, to start once a slot
     /// is free. `record` says whether its verdict is written to the pool
-    /// index. One already waiting or checking is not queued twice: the check
-    /// it gets has not ended, so it reads the payload as it is now.
+    /// index. One already waiting is not queued twice: the check it gets has
+    /// not started, so it reads the payload as it is now.
+    ///
+    /// One whose torrent holds a slot for a check already started is queued
+    /// all the same, and admitted once that check's slot is freed
+    /// ([`worker::admit_recheck`]). That check may have hashed the payload
+    /// before this request, or ended already: a slot outlives its check until
+    /// a tick retires it, and the slot of a held add whose `torrent_checked`
+    /// came before its resume outlives it until [`CHECK_SETTLE`]. Folded into
+    /// it, the request was answered `202` and no check read what it asked to
+    /// be read (issue #851).
     pub fn enqueue_recheck(&self, infohash: String, record: bool) {
-        if let Some((r, _)) = self
-            .checking
-            .lock()
-            .iter_mut()
-            .find(|(r, _)| r.infohash == infohash)
-        {
-            r.record |= record;
-            return;
-        }
         let mut pending = self.pending_rechecks.lock();
         if let Some(r) = pending.iter_mut().find(|r| r.infohash == infohash) {
             r.record |= record;

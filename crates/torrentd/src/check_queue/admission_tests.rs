@@ -510,6 +510,117 @@ fn a_rehash_paused_mid_check_keeps_its_slot() {
     assert_eq!((q.in_flight(), q.depth()), (1, 0));
 }
 
+/// Issue #851: a re-hash asked for while the torrent still holds a slot for
+/// a check that has already read its payload is started once that slot is
+/// freed, not folded into that check. The case the daemon test met: a
+/// `.torrent` add a restart held, loaded paused from its resume file, whose
+/// `torrent_checked` came before the queue resumed it, so its slot is kept
+/// until the settle. The payload was corrupted and a recheck asked for in
+/// that window, answered `202`, and never run: the torrent went on seeding
+/// a piece it no longer held.
+#[test]
+fn a_rehash_asked_for_while_an_ended_check_holds_the_slot_runs_after_it() {
+    use super::CheckSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_with(dir.path(), InfoHash([0x01; 20]), None);
+    pool.verify = Arc::new(super::VerifyQueue::new(4));
+    let w = Worker::new(dir.path());
+    let ih = InfoHash([0xE5; 20]);
+    w.load(ih, 1, "p", TorrentPhase::Seeding);
+    // Checked while paused, then resumed into a slot.
+    w.finish_check(ih);
+    let q = pool.verify_queue();
+    assert!(q.try_take(ih, CheckSource::Restart));
+
+    q.enqueue_recheck(ih.to_hex(), false);
+    w.tick(&pool);
+    assert_eq!(
+        w.rechecked(),
+        [],
+        "the slot of the torrent's earlier check is still held"
+    );
+    assert_eq!((q.in_flight(), q.depth()), (1, 1));
+
+    assert_eq!(q.age_checks(super::CHECK_SETTLE), [CheckSource::Restart]);
+    w.tick(&pool);
+    assert_eq!(
+        w.rechecked(),
+        [ih],
+        "the re-hash asked for after the earlier check read the payload never ran"
+    );
+    assert_eq!((q.in_flight(), q.depth()), (1, 0));
+
+    // Asked for again while that re-hash's own check has ended but its slot
+    // is not yet retired: it runs again, after it.
+    q.enqueue_recheck(ih.to_hex(), false);
+    w.finish_check(ih);
+    w.tick(&pool);
+    assert_eq!(w.rechecked(), [ih, ih]);
+    assert_eq!((q.in_flight(), q.depth()), (1, 0));
+}
+
+/// Issue #851: a re-hash queued behind a recorded one starts in the tick that
+/// frees the recorded one's slot, while that one's verdict still waits for
+/// its phase report. The report that lands next shows the later check
+/// running, with the ended check's `checked_at` already past the settle:
+/// read as a verdict, the healthy torrent was recorded failed and paused.
+/// The verdict waits for the later check, and is the one that check reads.
+#[test]
+fn a_recorded_rehash_is_not_failed_by_the_rehash_queued_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ih = InfoHash([0x01; 20]);
+    let hex = ih.to_hex();
+    let mut pool = pool_with(dir.path(), ih, None);
+    pool.verify = Arc::new(super::VerifyQueue::new(4));
+    let w = Worker::new(dir.path());
+    w.load(ih, 1, "p", TorrentPhase::Seeding);
+    let q = pool.verify_queue();
+    let retire = || {
+        super::worker::retire_rechecks_for_tests(&pool, &*w.source, &w.state, &w.profiles);
+    };
+    let paused = || {
+        w.engine
+            .calls()
+            .iter()
+            .any(|c| matches!(c, torrentd_engine::RecordedCall::PauseTorrent(_)))
+    };
+
+    q.enqueue_recheck(hex.clone(), true);
+    w.tick(&pool);
+    q.enqueue_recheck(hex.clone(), false);
+    w.finish_check(ih);
+    // The recorded check's slot is freed, and the one behind it starts.
+    w.tick(&pool);
+    assert_eq!(w.rechecked(), [ih, ih]);
+    assert!(q.tracks_recheck(&hex));
+
+    // The next report shows the later check running; the ended check's
+    // stamp is past the settle by now.
+    q.rechecks.lock()[0].1 = Instant::now() - Duration::from_secs(120);
+    w.state.update(&ih, |st| {
+        st.phase = TorrentPhase::Checking;
+        st.phase_since_check = true;
+        st.checked_at = Some(Instant::now() - Duration::from_secs(60));
+    });
+    retire();
+    assert!(
+        q.tracks_recheck(&hex),
+        "the verdict was read from the phase of the check queued behind it"
+    );
+    assert!(!paused(), "a healthy torrent was paused as failed");
+
+    // The later check ends seeding: that verdict is recorded.
+    w.state.update(&ih, |st| {
+        st.checked_at = Some(Instant::now());
+        st.phase = TorrentPhase::Seeding;
+    });
+    w.tick(&pool);
+    retire();
+    assert!(!q.tracks_recheck(&hex));
+    assert!(!paused());
+}
+
 /// Issue #383: a slot taken outside the queue's own admission, as the
 /// disk-error retry takes one, counts against the same limit: none is
 /// handed out past it, or while an admission pass holds the queue, and
