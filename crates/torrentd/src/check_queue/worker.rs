@@ -1329,6 +1329,16 @@ pub(super) fn lost_check_outcome(
 /// reading its `Seeding` as a pass would record `adopted`, clear drift and
 /// leave seeding a payload that just failed. So nothing is decided until a
 /// phase report has been seen since the check.
+///
+/// Nor is anything decided while the torrent reads `Checking`. A check that
+/// has ended leaves it seeding, or, failed, in libtorrent's `downloading`
+/// (`Incomplete`); `Checking` after its `torrent_checked` is a later check
+/// running - a re-hash queued behind this one, a disk-error retry's - whose
+/// phase says nothing of this verdict. Read as one, the `checked_at` of the
+/// check that ended is past `settle` long before the later check is, and a
+/// healthy torrent was recorded failed, paused and marked drifted
+/// (issue #851). The later check's own `torrent_checked` brings the verdict
+/// that stands for both: it read the payload after this request did.
 pub(super) fn recheck_outcome(
     st: &torrentd_engine::TorrentState,
     started: std::time::Instant,
@@ -1337,7 +1347,7 @@ pub(super) fn recheck_outcome(
     if st.checked_at.is_none_or(|t| t <= started) {
         return None;
     }
-    if !st.phase_since_check {
+    if !st.phase_since_check || st.phase == TorrentPhase::Checking {
         return Some(VerifyOutcome::Waiting);
     }
     Some(verify_outcome(Some(st), settle))
