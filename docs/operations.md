@@ -686,14 +686,17 @@ curl -s "localhost:8080/v1/pool/plans?status=applying" -H "Authorization: Bearer
   discard the plan, and build a new one: the rescan finds which files are
   still there, and the new plan deletes only those.
 - A relocate the boot cannot settle is parked the same way, and the journal
-  line `could not settle an interrupted relocate` says why: its payload is
-  not whole in exactly one of the source and the destination, its torrent's
-  profile did not load, or the session holds it somewhere else. Look at both
-  and find which holds the complete payload before removing anything: the
-  destination may hold the only whole copy, or a partial one. A new plan
-  refuses to move onto a file already there (`destination … already
-  contains`), so once you know which copy is complete, remove only the other
-  before building it.
+  line `could not settle an interrupted relocate` says why. For example, its
+  payload is not whole in exactly one of the source and the destination, or
+  there is another torrent based at the source, a destination outside
+  every managed root, a torrent file list that could not be read, a torrent
+  whose profile did not load, a session that holds it somewhere else, a
+  `move_storage` or part-file carry that failed, or an fsync that failed
+  after the payload landed. Look at both and find which holds the complete
+  payload before removing anything: the destination may hold the only whole
+  copy, or a partial one. A new plan refuses to move onto a file already
+  there (`destination … already contains`), so once you know which copy is
+  complete, remove only the other before building it.
 - There is no time limit on a move. One libtorrent has not reported on is
   waited for until it lands, a stop, or the torrent's removal, and every 10
   minutes the journal warns `libtorrent has reported no outcome of the
