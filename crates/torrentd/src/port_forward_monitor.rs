@@ -955,6 +955,7 @@ pub(crate) fn record_outcome(
             previous,
             new,
             reason,
+            revert_skipped,
             ..
         } => {
             metrics.inc_counter(
@@ -979,6 +980,15 @@ pub(crate) fn record_outcome(
                     error.cause = %reason,
                     "NAT-PMP renewed the port but the session was not confirmed listening on \
                      it; it accepts no incoming connections until a retry reopens it",
+                );
+            } else if revert_skipped {
+                warn!(
+                    target: "torrentd::port_forward_monitor",
+                    profile_id = %profile_id, previous_port = previous, new_port = new,
+                    error.cause = %reason,
+                    "NAT-PMP renewed with a new port but the session was not confirmed \
+                     listening on it, and the daemon had already closed the profile's sockets \
+                     and paused its session; the old port was not asked for again, not seeding",
                 );
             } else {
                 warn!(
@@ -2011,6 +2021,7 @@ mod tests {
                     rebooted: true,
                     lifetime_secs: LEASE_SECS,
                     reason,
+                    revert_skipped: false,
                 },
             ));
             assert_eq!(entry.health().forwarded_epoch.map(|e| e.secs), Some(7));
@@ -2082,14 +2093,7 @@ mod tests {
         assert!(!record_outcome(
             &entry,
             &sink,
-            RenewOutcome::RebindFailed {
-                previous: 6881,
-                new: 40001,
-                epoch: GatewayEpoch::now(1),
-                rebooted: false,
-                lifetime_secs: LEASE_SECS,
-                reason: RebindFailure::Apply,
-            },
+            rebind_failed(RebindFailure::Apply, false),
         ));
 
         assert_eq!(sink.count_for("profile_port_forward_failures_total"), 2);
@@ -2222,21 +2226,43 @@ mod tests {
 
         let (entry, _) = natpmp_entry("acct_a", 6881);
         let (log, guard) = captured_log();
-        record_outcome(
-            &entry,
-            &RecordingSink::new(),
-            RenewOutcome::RebindFailed {
-                previous: 6881,
-                new: 40001,
-                epoch: GatewayEpoch::now(1),
-                rebooted: false,
-                lifetime_secs: LEASE_SECS,
-                reason: RebindFailure::Fenced,
-            },
-        );
+        let outcome = rebind_failed(RebindFailure::Fenced, false);
+        record_outcome(&entry, &RecordingSink::new(), outcome);
         drop(guard);
         let log = log.text();
         assert!(log.contains(&held), "{held:?} is not in {log}");
+    }
+
+    /// A rebind from 6881 onto 40001 that failed for `reason`.
+    fn rebind_failed(reason: RebindFailure, revert_skipped: bool) -> RenewOutcome {
+        RenewOutcome::RebindFailed {
+            previous: 6881,
+            new: 40001,
+            epoch: GatewayEpoch::now(1),
+            rebooted: false,
+            lifetime_secs: LEASE_SECS,
+            reason,
+            revert_skipped,
+        }
+    }
+
+    /// A revert the closed stream refused is not logged as asked for: the
+    /// profile's sockets are closed. Still a counted rebind failure.
+    #[test]
+    fn a_skipped_revert_is_not_logged_as_asking_for_the_old_port() {
+        for (skipped, says, not) in [
+            (true, "old port was not asked for", "still seeding"),
+            (false, "asked for the old port again", "not asked for"),
+        ] {
+            let (entry, sink) = (natpmp_entry("acct_a", 6881).0, RecordingSink::new());
+            let (log, guard) = captured_log();
+            let outcome = rebind_failed(RebindFailure::TimedOut, skipped);
+            assert!(!record_outcome(&entry, &sink, outcome));
+            drop(guard);
+            let log = log.text();
+            assert!(log.contains(says) && !log.contains(not), "{log}");
+            assert_eq!(failure_stages(&sink), ["rebind"]);
+        }
     }
 
     /// Sockets that cannot be read may hold the listener, so nothing is closed

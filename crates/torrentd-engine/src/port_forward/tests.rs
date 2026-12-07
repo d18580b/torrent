@@ -682,6 +682,7 @@ fn a_rebind_with_no_listen_outcome_times_out_and_is_reverted() {
         out,
         RenewOutcome::RebindFailed {
             reason: RebindFailure::TimedOut,
+            revert_skipped: false,
             ..
         }
     ));
