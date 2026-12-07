@@ -353,9 +353,18 @@ fn a_plan_whose_failure_cannot_be_recorded_is_parked_by_the_redrive() {
         .unwrap();
 
     let (source, state) = engine_and_state();
-    let e = apply(&pool, &source, &state, plan_id, &|| false).unwrap_err();
+    let (e, log) = logged(|| apply(&pool, &source, &state, plan_id, &|| false).unwrap_err());
     assert!(e.contains("journal unavailable"), "{e}");
     assert_eq!(plan_status_of(&pool, plan_id), "applying");
+    // The log names the fate the plan gets, not the one its refused status
+    // write would have given it.
+    assert!(!log.contains("will not resume it"), "{log}");
+    assert!(
+        log.contains(
+            "nor its failure, so the plan stays `applying` and the next boot parks it `failed`"
+        ),
+        "{log}"
+    );
 
     other
         .execute_batch("DROP TRIGGER outcome_refuses; DROP TRIGGER plan_refuses;")
@@ -363,6 +372,39 @@ fn a_plan_whose_failure_cannot_be_recorded_is_parked_by_the_redrive() {
     let e = apply_inner(&pool, &source, &state, plan_id, true, &|| false).unwrap_err();
     assert!(e.contains("2 more of its steps"), "{e}");
     assert_eq!(plan_status_of(&pool, plan_id), "failed");
+}
+
+/// Where every outcome lands one at a time but the plan's failure cannot be
+/// recorded, the plan stays `applying` and the boot re-drive finishes it,
+/// which is what the log says.
+#[test]
+fn a_plan_whose_outcomes_land_but_whose_failure_does_not_is_redriven() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, plan_id, _, other) = three_orphan_plan(dir.path());
+    refuse_first_outcome_write(&other);
+    other
+        .execute_batch(
+            "CREATE TRIGGER plan_refuses BEFORE UPDATE OF status ON plan
+                 WHEN OLD.status = 'applying'
+                 BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;",
+        )
+        .unwrap();
+
+    let (source, state) = engine_and_state();
+    let (e, log) = logged(|| apply(&pool, &source, &state, plan_id, &|| false).unwrap_err());
+    assert!(e.contains("journal unavailable"), "{e}");
+    assert_eq!(plan_status_of(&pool, plan_id), "applying");
+    assert!(!log.contains("will not resume it"), "{log}");
+    assert!(
+        log.contains(
+            "nor its failure, so the plan stays `applying` and the next boot re-drives it"
+        ),
+        "{log}"
+    );
+
+    other.execute_batch("DROP TRIGGER plan_refuses;").unwrap();
+    let out = apply_inner(&pool, &source, &state, plan_id, true, &|| false).unwrap();
+    assert_eq!(out.status, "applied", "{out:?}");
 }
 
 /// A delete plan over 2,000 files journals in batches: the writer commits

@@ -205,6 +205,9 @@ pub(super) fn apply_inner(
         }
     }
     let mut rest = todo.as_slice();
+    // A batch whose outcomes the journal refused, ending the run: its size,
+    // how many outcomes stayed unrecorded, and the refusal.
+    let mut unrecorded_batch: Option<(usize, usize, String)> = None;
     while let Some(first) = rest.first() {
         let (batch, after) = rest.split_at(journal_batch_len(rest));
         rest = after;
@@ -419,25 +422,21 @@ pub(super) fn apply_inner(
             // and stop: where every outcome lands the plan resumes from
             // there, and where one does not it is refused as unknown.
             let unrecorded = record_one_at_a_time(pool, plan_id, &recorded);
-            let resumes = stopping && unrecorded == 0;
             // A stop has already logged that the plan resumes at the next
             // boot, before its outcomes were written.
-            let next = if resumes {
-                "the plan resumes at the next boot"
-            } else {
-                "the plan is failed, and the next boot will not resume it"
-            };
-            error!(
-                target: "torrentd::pool::apply",
-                plan_id,
-                steps = recorded.len(),
-                unrecorded,
-                error.cause = %e,
-                "stopping: the plan journal could not record a batch's outcomes; {next}",
-            );
-            if resumes {
+            if stopping && unrecorded == 0 {
+                log_unrecorded_batch(
+                    plan_id,
+                    recorded.len(),
+                    unrecorded,
+                    &e.to_string(),
+                    "the plan resumes at the next boot",
+                );
                 return Ok(out);
             }
+            // The plan's fate is logged once its status write below has
+            // answered: that write can be refused too.
+            unrecorded_batch = Some((recorded.len(), unrecorded, e.to_string()));
             // A step that failed on its own account is already counted.
             if !halted {
                 out.failed += 1;
@@ -455,8 +454,22 @@ pub(super) fn apply_inner(
     }
 
     let now = crate::pool_service::now_secs();
-    pool.with_store(|s| s.set_plan_status(plan_id, &out.status, Some(now)))
-        .map_err(|e| e.to_string())?;
+    let written = pool
+        .with_store(|s| s.set_plan_status(plan_id, &out.status, Some(now)))
+        .map_err(|e| e.to_string());
+    if let Some((steps, unrecorded, e)) = &unrecorded_batch {
+        let next = match (&written, unrecorded) {
+            (Ok(_), _) => "the plan is failed, and the next boot will not resume it",
+            (Err(_), 0) => {
+                "nor its failure, so the plan stays `applying` and the next boot re-drives it"
+            }
+            (Err(_), _) => {
+                "nor its failure, so the plan stays `applying` and the next boot parks it `failed`"
+            }
+        };
+        log_unrecorded_batch(plan_id, *steps, *unrecorded, e, next);
+    }
+    written?;
     info!(
         target: "torrentd::pool::apply",
         plan_id,
@@ -540,6 +553,19 @@ fn record_one_at_a_time(
         }
     }
     0
+}
+
+/// Log that the journal refused a batch's outcomes, ending with `next`: what
+/// becomes of the plan, known only once its own status write has answered.
+fn log_unrecorded_batch(plan_id: i64, steps: usize, unrecorded: usize, cause: &str, next: &str) {
+    error!(
+        target: "torrentd::pool::apply",
+        plan_id,
+        steps,
+        unrecorded,
+        error.cause = %cause,
+        "stopping: the plan journal could not record a batch's outcomes; {next}",
+    );
 }
 
 /// The most delete steps one journal batch holds.
