@@ -987,8 +987,8 @@ pub(crate) fn record_outcome(
                     profile_id = %profile_id, previous_port = previous, new_port = new,
                     error.cause = %reason,
                     "NAT-PMP renewed with a new port but the session was not confirmed \
-                     listening on it, and the daemon had already closed the profile's sockets \
-                     and paused its session; the old port was not asked for again, not seeding",
+                     listening on it, and the daemon had already closed the listen stream and \
+                     is stopping; the old port was not asked for again",
                 );
             } else {
                 warn!(
@@ -2246,12 +2246,12 @@ mod tests {
         }
     }
 
-    /// A revert the closed stream refused is not logged as asked for: the
-    /// profile's sockets are closed. Still a counted rebind failure.
+    /// A skipped revert is not logged as asked for, nor as this profile's
+    /// sockets closed: any profile's close shuts the shared stream. Counted.
     #[test]
     fn a_skipped_revert_is_not_logged_as_asking_for_the_old_port() {
         for (skipped, says, not) in [
-            (true, "old port was not asked for", "still seeding"),
+            (true, "stopping; the old port was not asked for", "sockets"),
             (false, "asked for the old port again", "not asked for"),
         ] {
             let (entry, sink) = (natpmp_entry("acct_a", 6881).0, RecordingSink::new());

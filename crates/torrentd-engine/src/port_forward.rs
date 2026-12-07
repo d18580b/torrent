@@ -314,9 +314,11 @@ pub enum RenewOutcome {
     /// Renewed with a new port but the session was not confirmed listening
     /// on it, and nothing is to be reannounced. Where the listen interface
     /// was changed, the session is asked to go back to the old port, unless
-    /// the alert loop closed the stream first ([`ListenEvents::close`]): it
-    /// has then closed the profile's sockets and paused its session, and the
-    /// old port is never asked for (`revert_skipped`). Where `new` is
+    /// the alert loop closed the stream first ([`ListenEvents::close`]): the
+    /// daemon is then stopping, and the old port is never asked for
+    /// (`revert_skipped`). The stream is shared by every profile, so the
+    /// profile whose sockets the alert loop found on the wrong device, and
+    /// closed, need not be this one. Where `new` is
     /// `previous`, the session was not confirmed listening on the port it
     /// already had.
     ///
@@ -331,7 +333,8 @@ pub enum RenewOutcome {
         lifetime_secs: u32,
         reason: RebindFailure,
         /// The new port was applied and not confirmed, and the revert to
-        /// `previous` was not applied because the stream had been closed.
+        /// `previous` was not applied because the stream had been closed,
+        /// on any profile's account: the daemon is stopping.
         /// `false` wherever a revert was asked for or nothing was changed.
         revert_skipped: bool,
     },
@@ -817,8 +820,9 @@ pub struct Reannounce {
 /// - Once the alert loop has closed `target.listen` ([`ListenEvents::close`]),
 ///   neither the new port, the reopen nor the revert is applied. A rebind
 ///   whose new port was applied before the close returns `RebindFailed` with
-///   `revert_skipped` set: the sockets stay closed and the old port is never
-///   asked for.
+///   `revert_skipped` set: the daemon is stopping and the old port is never
+///   asked for. The close may be on another profile's account, since every
+///   profile shares the stream, so this profile's sockets need not be closed.
 ///
 /// A gateway reboot ([`gateway_rebooted`] against `previous_epoch`) needs no special
 /// recovery here: the `map` call that observed it already re-created the
@@ -940,7 +944,7 @@ pub fn renew_and_rebind(
                 }
                 // Best effort: were this refused too, the next renewal finds
                 // no listener on the previous port and reopens the sockets.
-                // A closed stream refuses it, and the sockets stay closed:
+                // A closed stream refuses it, since the daemon is stopping:
                 // reported as `revert_skipped`, since the old port was then
                 // never asked for.
                 let cursor = target.listen.cursor();
