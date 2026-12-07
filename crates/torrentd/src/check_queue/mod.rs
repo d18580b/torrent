@@ -770,10 +770,10 @@ impl VerifyQueue {
     /// all the same, and admitted once that check's slot is freed
     /// ([`worker::admit_recheck`]). That check may have hashed the payload
     /// before this request, or ended already: a slot outlives its check until
-    /// a tick retires it, and a held add's whose `torrent_checked` came
-    /// before its resume until [`CHECK_SETTLE`]. Folded into it, the request
-    /// was answered `202` and no check read what it asked to be read
-    /// (issue #851).
+    /// a tick retires it, and the slot of a held add whose `torrent_checked`
+    /// came before its resume outlives it until [`CHECK_SETTLE`]. Folded into
+    /// it, the request was answered `202` and no check read what it asked to
+    /// be read (issue #851).
     pub fn enqueue_recheck(&self, infohash: String, record: bool) {
         let mut pending = self.pending_rechecks.lock();
         if let Some(r) = pending.iter_mut().find(|r| r.infohash == infohash) {
