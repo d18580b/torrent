@@ -145,6 +145,14 @@ impl RetryState {
 pub enum StorageMove {
     /// Dispatched to libtorrent; no alert yet.
     Pending,
+    /// Still [`StorageMove::Pending`] when the session's alert queue
+    /// overflowed and dropped a `storage_moved_alert` or
+    /// `storage_moved_failed_alert`, which may have been this move's.
+    /// libtorrent names the lost types and never the torrents, so nothing
+    /// here says the move ended: whoever waits on it asks the session
+    /// whether it is still moving the storage, and where it holds the
+    /// torrent. A report that was only late still lands over this.
+    ReportMaybeDropped,
     /// `storage_moved_alert`: the session now serves from `path`.
     Moved { path: String },
     /// `storage_moved_failed_alert`. The torrent keeps seeding from its

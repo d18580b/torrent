@@ -263,6 +263,10 @@ bool translate_alert(lt_session* s, const lt::alert* a, lt_alert_union& out) {
     // leaving that handler testing the wrong bits.
     static_assert(lt::torrent_removed_alert::alert_type == 4,
                   "dropped.rs TORRENT_REMOVED_TYPE");
+    static_assert(lt::storage_moved_alert::alert_type == 33,
+                  "dropped.rs STORAGE_MOVED_TYPE");
+    static_assert(lt::storage_moved_failed_alert::alert_type == 34,
+                  "dropped.rs STORAGE_MOVED_FAILED_TYPE");
     static_assert(lt::save_resume_data_alert::alert_type == 37,
                   "dropped.rs SAVE_RESUME_DATA_TYPE");
     static_assert(lt::save_resume_data_failed_alert::alert_type == 38,

@@ -117,6 +117,13 @@ pub trait TorrentEngine: Send + Sync + std::fmt::Debug {
     /// Name, size, save path, upload limit and added time of one torrent.
     /// Synchronous query; an unknown handle is `Safe(TorrentNotFound)`.
     fn torrent_details(&self, h: TorrentHandle) -> Result<TorrentDetails, EngineError>;
+    /// Whether libtorrent is moving the torrent's storage now. Read after
+    /// [`TorrentEngine::move_storage`] returned, `false` with the save path
+    /// not at the move's destination is a move that ended without landing,
+    /// whether or not its alert arrives: libtorrent clears it in the step
+    /// that commits a successful move's save path, before either alert is
+    /// posted. No default, so a wrapping engine cannot forget to forward it.
+    fn moving_storage(&self, h: TorrentHandle) -> Result<bool, EngineError>;
     /// The torrent's files in index order, or `None` while its metadata has
     /// not arrived yet.
     fn torrent_files(&self, h: TorrentHandle) -> Result<Option<Vec<TorrentFile>>, EngineError>;
@@ -249,6 +256,9 @@ impl<T: TorrentEngine + ?Sized> TorrentEngine for Arc<T> {
     }
     fn torrent_details(&self, h: TorrentHandle) -> Result<TorrentDetails, EngineError> {
         (**self).torrent_details(h)
+    }
+    fn moving_storage(&self, h: TorrentHandle) -> Result<bool, EngineError> {
+        (**self).moving_storage(h)
     }
     fn torrent_files(&self, h: TorrentHandle) -> Result<Option<Vec<TorrentFile>>, EngineError> {
         (**self).torrent_files(h)
