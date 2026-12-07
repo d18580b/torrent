@@ -328,8 +328,11 @@ plan is accepted here but refused on every apply with
 It is also the answer to an apply that ran but whose end the index refused to
 record: the write marking the plan `failed` or `applied` was refused, so the
 plan is still `applying`, and `detail` names the refusal. The next boot
-re-drives the plan where every step's outcome was recorded, and parks it
-`failed` where a step is still `in_progress`.
+re-drives the plan where every step's outcome was recorded. A relocate step
+still `in_progress` it first settles by where the payload is, so that plan
+can still end `applied`; it parks the plan `failed` where a delete step is
+still `in_progress`, or a relocate it cannot settle, such as one whose payload
+is not whole in exactly one of its source and its destination.
 
 ## `apply-failed`
 

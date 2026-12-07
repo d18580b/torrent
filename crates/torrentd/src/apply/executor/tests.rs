@@ -4,8 +4,11 @@
 
 use std::path::PathBuf;
 
+use torrentd_pool::plan::PlanSpec;
+
 use super::*;
 use crate::apply::apply;
+use crate::apply::test_support::add_and_rematch;
 use crate::apply::test_support::delete_plan;
 use crate::apply::test_support::engine_and_state;
 use crate::apply::test_support::one_orphan_delete_plan;
@@ -372,6 +375,59 @@ fn a_plan_whose_failure_cannot_be_recorded_is_parked_by_the_redrive() {
     let e = apply_inner(&pool, &source, &state, plan_id, true, &|| false).unwrap_err();
     assert!(e.contains("2 more of its steps"), "{e}");
     assert_eq!(plan_status_of(&pool, plan_id), "failed");
+}
+
+/// A relocate whose outcome and plan failure both go unrecorded is not
+/// parked: the boot re-drive settles its move by where the payload is, and
+/// the plan ends `applied`, which is what the log says.
+#[test]
+fn a_relocate_whose_failure_cannot_be_recorded_is_settled_by_the_redrive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    write(&root, "old/T/a.bin", 100);
+    let pool = service(dir.path(), true);
+    pool.scan().unwrap();
+    let ih = "ab".repeat(20);
+    add_and_rematch(
+        &pool,
+        &ih,
+        "T",
+        Some(&root.join("old")),
+        &[("T/a.bin", 100)],
+    );
+    let spec = PlanSpec::Relocate {
+        infohash: ih,
+        dest_root_id: pool.roots()[0].0,
+        dest_rel: "new".into(),
+    };
+    let plan_id = pool.create_plan(&spec).unwrap().expect("plan builds");
+    let other = index_connection(dir.path());
+    refuse_outcomes(&other, "1");
+    other
+        .execute_batch(
+            "CREATE TRIGGER plan_refuses BEFORE UPDATE OF status ON plan
+                 WHEN OLD.status = 'applying'
+                 BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;",
+        )
+        .unwrap();
+
+    let (source, state) = engine_and_state();
+    let (e, log) = logged(|| apply(&pool, &source, &state, plan_id, &|| false).unwrap_err());
+    assert!(e.contains("journal unavailable"), "{e}");
+    assert_eq!(plan_status_of(&pool, plan_id), "applying");
+    assert_eq!(statuses(&pool, plan_id), ["in_progress"]);
+    assert!(!log.contains("parks it `failed`"), "{log}");
+    assert!(
+        log.contains("the next boot settles the relocate by where its payload is"),
+        "{log}"
+    );
+
+    other
+        .execute_batch("DROP TRIGGER outcome_refuses; DROP TRIGGER plan_refuses;")
+        .unwrap();
+    let out = apply_inner(&pool, &source, &state, plan_id, true, &|| false).unwrap();
+    assert_eq!(out.status, "applied", "{out:?}");
+    assert!(root.join("new/T/a.bin").exists());
 }
 
 /// Where every outcome lands one at a time but the plan's failure cannot be

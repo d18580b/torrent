@@ -206,8 +206,10 @@ pub(super) fn apply_inner(
     }
     let mut rest = todo.as_slice();
     // A batch whose outcomes the journal refused, ending the run: its size,
-    // how many outcomes stayed unrecorded, and the refusal.
-    let mut unrecorded_batch: Option<(usize, usize, String)> = None;
+    // how many outcomes stayed unrecorded, the refusal, and whether the batch
+    // was a relocate, which the boot re-drive can settle where a delete's
+    // unknown outcome it cannot.
+    let mut unrecorded_batch: Option<(usize, usize, String, bool)> = None;
     while let Some(first) = rest.first() {
         let (batch, after) = rest.split_at(journal_batch_len(rest));
         rest = after;
@@ -436,7 +438,9 @@ pub(super) fn apply_inner(
             }
             // The plan's fate is logged once its status write below has
             // answered: that write can be refused too.
-            unrecorded_batch = Some((recorded.len(), unrecorded, e.to_string()));
+            // A batch is every delete it can hold, or one step of another op.
+            let moves = first.op == ops::MOVE_TORRENT;
+            unrecorded_batch = Some((recorded.len(), unrecorded, e.to_string(), moves));
             // A step that failed on its own account is already counted.
             if !halted {
                 out.failed += 1;
@@ -457,13 +461,21 @@ pub(super) fn apply_inner(
     let written = pool
         .with_store(|s| s.set_plan_status(plan_id, &out.status, Some(now)))
         .map_err(|e| e.to_string());
-    if let Some((steps, unrecorded, e)) = &unrecorded_batch {
-        let next = match (&written, unrecorded) {
-            (Ok(_), _) => "the plan is failed, and the next boot will not resume it",
-            (Err(_), 0) => {
+    if let Some((steps, unrecorded, e, moves)) = &unrecorded_batch {
+        // A relocate left `in_progress` is settled by the re-drive by where
+        // its payload is, so its plan can still end `applied`; an unknown
+        // delete, or a move it cannot tell, parks the plan.
+        let next = match (&written, unrecorded, moves) {
+            (Ok(_), _, _) => "the plan is failed, and the next boot will not resume it",
+            (Err(_), 0, _) => {
                 "nor its failure, so the plan stays `applying` and the next boot re-drives it"
             }
-            (Err(_), _) => {
+            (Err(_), _, true) => {
+                "nor its failure, so the plan stays `applying` and the next boot settles the \
+                 relocate by where its payload is, parking the plan `failed` only where it \
+                 cannot tell"
+            }
+            (Err(_), _, false) => {
                 "nor its failure, so the plan stays `applying` and the next boot parks it `failed`"
             }
         };
