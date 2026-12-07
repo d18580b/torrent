@@ -8,15 +8,20 @@
 //!   [`JOURNAL_BATCH`](executor::JOURNAL_BATCH) delete steps per commit. A stop between batches leaves
 //!   a plan in `applying` with a known last-completed step, which startup
 //!   re-drives; a crash inside a batch, or a journal that refuses its
-//!   outcomes, leaves its steps `in_progress`.
+//!   outcomes, leaves its steps `in_progress`. A relocate is a batch of its
+//!   own, and one a crash or a stop left `in_progress` is settled by that
+//!   re-drive by where its payload is: done where it landed, run again where
+//!   it never moved, and left `in_progress` for a human otherwise.
 //! * **Adopted payload moves through libtorrent.** `move_storage` keeps the
 //!   session's view of where the data lives consistent with reality; moving the
 //!   files underneath a seeding torrent does not. The step is attempted only
 //!   when the session holds the torrent at the plan's source, and succeeds
 //!   only once libtorrent reports the move done, none of the torrent's files
 //!   is left at the source, and every one that was there is at the
-//!   destination; across devices that move is libtorrent's own copy, whose
-//!   contents torrentd does not verify.
+//!   destination. Across devices libtorrent copies each file and then
+//!   unlinks the sources, with the copy made by the shim's own `copy_file`,
+//!   which returns only once the file and its directories are fsynced; its
+//!   contents are not hashed.
 //! * **torrentd never moves a directory across devices itself.** An
 //!   unadopted directory is moved with a `rename`, and an `EXDEV` refuses the
 //!   step rather than copying, so the payload is never half in two places
@@ -98,10 +103,11 @@ const SHUTTING_DOWN: &str = "the daemon is shutting down; apply the plan again o
 pub(crate) enum StepFailure {
     /// It did not happen, or was undone; the journal says `failed`.
     Failed(String),
-    /// It was started and its verdict is not known — a storage move libtorrent
-    /// has not reported on by the deadline, or a rename that happened but
-    /// whose fsync failed. Recording that as `failed` invited a retry of a
-    /// move that may still land, or already has.
+    /// It was started and its verdict is not known — a storage move whose
+    /// torrent was removed before libtorrent reported on it, one that left
+    /// the payload split between source and destination, or a move or rename
+    /// that happened but whose fsync failed. Recording that as `failed`
+    /// invited a retry of a move that may still land, or already has.
     Unknown(String),
 }
 

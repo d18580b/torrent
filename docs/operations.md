@@ -472,14 +472,13 @@ A stop runs four stages, each with its own bound:
    boundary and stays `applying`, and the next boot re-drives it from that
    step. A relocate whose move libtorrent is still copying is not at a
    boundary: it gets 15 s more to land, and one still copying then is cut
-   off. Its step stays `in_progress`, the plan is parked `failed`, and the
+   off. Its step stays `in_progress`, the plan stays `applying`, and the
    journal line `shutting down while libtorrent is still moving the payload`
    names the torrent and its destination. The cut-off ends only the wait:
    libtorrent goes on moving the payload through the resume drain, so the move
    may still finish and delete the source before the sessions close, or stop
-   part way with a partial copy at the destination. Before removing anything,
-   find which of the source and the destination holds the complete payload,
-   then recover it as for a plan killed inside a step
+   part way with a partial copy at the destination. Leave both as they are:
+   the next boot settles the step by where the payload is
    ([After a crash](#after-a-crash)). A scan or
    drift check still running at the bound is cut off: run it again after the
    boot.
@@ -667,8 +666,17 @@ curl -s "localhost:8080/v1/pool/plans?status=applying" -H "Authorization: Bearer
 
 - A plan stopped between steps resumes from its next step and ends
   `applied`, or `failed` at a step that fails.
-- A plan killed inside a step cannot be resumed. Whether that step happened is
-  unknown, so the boot parks it as `failed` with that step still
+- A relocate killed inside its step, or cut off by a stop, is settled by
+  where its payload is, and the journal line `settled an interrupted
+  relocate by where its payload is` names it. Where every file is at the
+  destination at its full size and none is at the source, the move landed:
+  the step is recorded `done`, the payload fsynced, and a session still
+  holding the torrent at the source is moved onto the destination, where it
+  rechecks the files. Where the source is whole and nothing is at the
+  destination, the move never started, and the step runs again. The plan
+  then resumes as one stopped between steps.
+- Any other plan killed inside a step cannot be resumed. Whether that step
+  happened is unknown, so the boot parks it as `failed` with that step still
   `in_progress`. A delete plan is journalled up to 64 steps at a time, so a
   kill anywhere in a batch leaves all of its steps `in_progress`, those that
   ran and those that had not started alike. The journal line `resume failed`
@@ -677,14 +685,24 @@ curl -s "localhost:8080/v1/pool/plans?status=applying" -H "Authorization: Bearer
   way, since nothing marks a step resolved. Look at those paths, rescan,
   discard the plan, and build a new one: the rescan finds which files are
   still there, and the new plan deletes only those.
-  For a relocate, look at its destination too, and find which of the two
-  holds the complete payload before removing anything: a move whose wait was
-  cut off can still finish and delete the source, so the destination may hold
-  the only whole copy, or the destination may hold a partial one. A new plan
-  refuses to move onto a file already there (`destination … already
-  contains`), so once you know which copy is complete, remove only the other
-  before building it. A relocate libtorrent never reported on within 600 s,
-  or one a stop cut off, is parked the same way.
+- A relocate the boot cannot settle is parked the same way, and the journal
+  line `could not settle an interrupted relocate` says why. For example, its
+  payload is not whole in exactly one of the source and the destination, or
+  there is another torrent based at the source, a destination outside
+  every managed root, a torrent file list that could not be read, a torrent
+  whose profile did not load, a session that holds it somewhere else, a
+  `move_storage` or part-file carry that failed, or an fsync that failed
+  after the payload landed. Look at both and find which holds the complete
+  payload before removing anything: the destination may hold the only whole
+  copy, or a partial one. A new plan refuses to move onto a file already
+  there (`destination … already contains`), so once you know which copy is
+  complete, remove only the other before building it.
+- There is no time limit on a move. One libtorrent has not reported on is
+  waited for until it lands, a stop, or the torrent's removal, and every 10
+  minutes the journal warns `libtorrent has reported no outcome of the
+  move`. If nothing is being written to the destination by then, restart
+  the daemon, and the boot settles the step as above. A move whose torrent
+  is removed while it runs is parked at once, with its step `in_progress`.
 - With `[pool] allow_mutations` off, nothing is re-driven. The plan stays
   `applying` until a boot that allows mutations.
 
