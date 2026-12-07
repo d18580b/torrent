@@ -178,6 +178,22 @@ extern "C" int lt_torrent_download_counters(lt_session* s, lt_handle h,
     LT_SHIM_CATCH_HANDLE(err_out, err_len, LT_ERR)
 }
 
+extern "C" int lt_torrent_moving_storage(lt_session* s, lt_handle h,
+                                         std::uint8_t* moving_out,
+                                         char* err_out, int err_len)
+{
+    if (!s || !moving_out) { set_err(err_out, err_len, "null arg"); return LT_ERR; }
+    LT_SHIM_TRY
+    auto th = s->lookup(h);
+    if (!th.is_valid()) { set_err(err_out, err_len, LT_ERR_UNKNOWN_HANDLE_MSG); return LT_ERR; }
+    // No query flag: moving_storage is filled on every status, and the
+    // optional parts would only cost the session's thread more.
+    auto const st = th.status(lt::status_flags_t{});
+    *moving_out = st.moving_storage ? 1 : 0;
+    return LT_OK;
+    LT_SHIM_CATCH_HANDLE(err_out, err_len, LT_ERR)
+}
+
 extern "C" int lt_torrent_files(lt_session* s, lt_handle h,
                                 std::size_t start, std::size_t limit,
                                 struct lt_torrent_file_list* out,

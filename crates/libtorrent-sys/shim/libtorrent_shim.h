@@ -651,6 +651,20 @@ int         lt_torrent_download_counters(lt_session* s, lt_handle h,
                                          struct lt_download_counters* out,
                                          char* err_out, int err_len);
 
+/* Set *moving_out to 1 while libtorrent is moving torrent `h`'s storage, and
+ * to 0 otherwise: torrent_status::moving_storage. libtorrent sets it as it
+ * hands a move to its disk thread and clears it, in the same step that sets
+ * the new save path on success, before it posts storage_moved_alert or
+ * storage_moved_failed_alert. A 0 once a move was asked for and the save path
+ * not moved to its destination is therefore a move that ended without
+ * landing, whether or not its alert ever arrives. Blocks on the session's
+ * thread. Returns LT_OK / LT_ERR (err_out populated; LT_ERR_UNKNOWN_HANDLE_MSG
+ * for an unknown handle). On LT_ERR *moving_out is untouched. Nothing to
+ * free. */
+int         lt_torrent_moving_storage(lt_session* s, lt_handle h,
+                                      uint8_t* moving_out,
+                                      char* err_out, int err_len);
+
 /* One file of a torrent in a session, in file-index order.
  *
  * `path` is torrent-relative and '/'-separated, at its full length:
