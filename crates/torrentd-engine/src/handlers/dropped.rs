@@ -22,6 +22,11 @@
 //! When they include `state_update_alert`, every tracked torrent's status is
 //! read from the session and folded into the state map, since libtorrent
 //! never posts a paused or idle torrent's lost update again.
+//!
+//! When they include `storage_moved_alert` or `storage_moved_failed_alert`,
+//! every move of the profile's still waiting for its report is marked as one
+//! whose report may be lost, so the relocate waiting on it asks the session
+//! whether it ended rather than waiting for a report that may never come.
 
 use std::collections::HashSet;
 
@@ -34,6 +39,7 @@ use tracing::warn;
 use crate::handlers::add;
 use crate::handlers::state_update;
 use crate::handlers::HandlerCtx;
+use crate::state::StorageMove;
 
 /// `save_resume_data_alert::alert_type` and
 /// `save_resume_data_failed_alert::alert_type` in libtorrent 2.0
@@ -41,7 +47,7 @@ use crate::handlers::HandlerCtx;
 /// `dropped_alerts` bitset bit for bit, so bit *n* of the pair is alert type
 /// *n*.
 ///
-/// The shim `static_assert`s each of these five numbers against libtorrent's
+/// The shim `static_assert`s each of these seven numbers against libtorrent's
 /// own `alert_type` (`shim_alerts.cpp`, beside the `alerts_dropped`
 /// translation), so a libtorrent that renumbers one fails the build.
 const SAVE_RESUME_DATA_TYPE: u32 = 37;
@@ -53,6 +59,11 @@ const ADD_TORRENT_TYPE: u32 = 67;
 const TORRENT_REMOVED_TYPE: u32 = 4;
 /// `state_update_alert::alert_type` in libtorrent 2.0.
 const STATE_UPDATE_TYPE: u32 = 68;
+/// `storage_moved_alert::alert_type` and
+/// `storage_moved_failed_alert::alert_type` in libtorrent 2.0. Critical
+/// priority, and droppable for the same reason as the removal.
+const STORAGE_MOVED_TYPE: u32 = 33;
+const STORAGE_MOVED_FAILED_TYPE: u32 = 34;
 
 /// Whether alert type `ty` is set in a `dropped_alerts` bitset.
 fn dropped(bits: &[u64; 2], ty: u32) -> bool {
@@ -106,6 +117,9 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
     if dropped(bits, STATE_UPDATE_TYPE) {
         refresh_statuses(ctx);
     }
+    if dropped(bits, STORAGE_MOVED_TYPE) || dropped(bits, STORAGE_MOVED_FAILED_TYPE) {
+        flag_pending_moves(ctx);
+    }
     // One per overflow. libtorrent reports *which alert types* it dropped, as
     // a bitset, and never how many alerts; this used to add the bitset's
     // popcount to `alerts_dropped_total`, which is a count of neither. The
@@ -114,6 +128,34 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
     ctx.metrics.inc_counter(
         "alert_queue_overflows_total",
         &[("profile_id", ctx.profile_id.as_str())],
+    );
+}
+
+/// Mark every move of the profile's torrents still waiting for its report
+/// [`StorageMove::ReportMaybeDropped`], for an overflow that dropped a
+/// `storage_moved_alert` or `storage_moved_failed_alert`.
+///
+/// The relocate step waiting on such a move would otherwise learn of a lost
+/// report only when it next asks the session, ten minutes on, and a lost
+/// failure it could not learn of at all. The session is not asked here: a
+/// relocate marks its move pending before it asks libtorrent for it, so a
+/// session read now could predate the move it would be taken to judge. The
+/// waiter, which has asked for its move, asks instead.
+fn flag_pending_moves(ctx: &HandlerCtx<'_>) {
+    let mut flagged = 0u64;
+    for h in ctx.state.handles_for_profile(&ctx.profile_id) {
+        ctx.state.update(&h.infohash, |st| {
+            if st.handle == h && st.storage_move == Some(StorageMove::Pending) {
+                st.storage_move = Some(StorageMove::ReportMaybeDropped);
+                flagged += 1;
+            }
+        });
+    }
+    warn!(
+        target: "torrentd_engine::handler::dropped",
+        torrent_count = flagged,
+        "storage-move reports were among the dropped alerts; every move still waiting for its \
+         report asks the session whether it ended",
     );
 }
 
@@ -1159,5 +1201,125 @@ mod tests {
         handle(&alert, &mut ctx);
         assert_eq!(metrics.count_for("alert_queue_overflows_total"), 1);
         assert_eq!(metrics.count_for("alerts_dropped_total"), 0);
+    }
+
+    /// Four entries, one per byte of `base`: profile `p`'s move waiting for
+    /// its report, `p`'s reported move, `p`'s torrent never moved, and
+    /// profile `q`'s move waiting for its report. Returns them in that order.
+    fn moves(state: &StateMap, base: u8) -> [InfoHash; 4] {
+        let now = std::time::Instant::now();
+        let hashes = [0, 1, 2, 3].map(|i| InfoHash([base + i; 20]));
+        for (i, ih) in hashes.iter().enumerate() {
+            let profile = ProfileId::new(if i == 3 { "q" } else { "p" });
+            let h = TorrentHandle {
+                id: u64::from(base) + i as u64,
+                infohash: *ih,
+            };
+            assert!(state.track_added(h, &profile, true, now));
+        }
+        let set = |ih: &InfoHash, to: Option<StorageMove>| {
+            state.update(ih, |st| st.storage_move = to);
+        };
+        set(&hashes[0], Some(StorageMove::Pending));
+        set(
+            &hashes[1],
+            Some(StorageMove::Moved {
+                path: "/pool/new".into(),
+            }),
+        );
+        set(&hashes[3], Some(StorageMove::Pending));
+        hashes
+    }
+
+    fn move_of(state: &StateMap, ih: &InfoHash) -> Option<StorageMove> {
+        state.get(ih).and_then(|st| st.storage_move)
+    }
+
+    /// Either storage-move report lost marks the profile's moves still
+    /// waiting for one, and only those: a reported move keeps its verdict,
+    /// and another profile's session has a queue of its own.
+    #[test]
+    fn a_dropped_storage_move_report_flags_the_profiles_pending_moves() {
+        for (n, ty) in [STORAGE_MOVED_TYPE, STORAGE_MOVED_FAILED_TYPE]
+            .into_iter()
+            .enumerate()
+        {
+            let state = StateMap::new();
+            let [pending, moved, never, other] = moves(&state, 20 + 4 * n as u8);
+            let mut bits = [0u64; 2];
+            bits[(ty / 64) as usize] |= 1 << (ty % 64);
+            run(&state, &RecordingSink::new(), bits);
+            assert_eq!(
+                move_of(&state, &pending),
+                Some(StorageMove::ReportMaybeDropped),
+                "type {ty}"
+            );
+            assert_eq!(
+                move_of(&state, &moved),
+                Some(StorageMove::Moved {
+                    path: "/pool/new".into()
+                })
+            );
+            assert_eq!(move_of(&state, &never), None);
+            assert_eq!(move_of(&state, &other), Some(StorageMove::Pending));
+        }
+    }
+
+    #[test]
+    fn an_overflow_that_spared_the_storage_move_reports_flags_no_move() {
+        let state = StateMap::new();
+        let [pending, ..] = moves(&state, 40);
+        let mut bits = [u64::MAX, u64::MAX];
+        bits[0] &= !(1 << STORAGE_MOVED_TYPE | 1 << STORAGE_MOVED_FAILED_TYPE);
+        run(&state, &RecordingSink::new(), bits);
+        assert_eq!(move_of(&state, &pending), Some(StorageMove::Pending));
+    }
+
+    /// The report that was only late lands over the mark, as any report
+    /// lands over a pending move.
+    #[test]
+    fn a_late_storage_move_report_lands_over_the_mark() {
+        let state = StateMap::new();
+        let [pending, ..] = moves(&state, 50);
+        run(&state, &RecordingSink::new(), [1 << STORAGE_MOVED_TYPE, 0]);
+        assert_eq!(
+            move_of(&state, &pending),
+            Some(StorageMove::ReportMaybeDropped)
+        );
+        let resume = MemoryResumeStore::new();
+        let torrents = MemoryTorrentStore::new();
+        let clock = MockClock::new();
+        let engine: Arc<dyn TorrentEngine> = Arc::new(MockEngine::new());
+        let mut ctx = HandlerCtx {
+            state: &state,
+            resume: &resume,
+            torrents: &torrents,
+            metrics: &RecordingSink::new(),
+            clock: &clock,
+            engine: &engine,
+            profile_fenced: None,
+            fence_hold: None,
+            profile_id: ProfileId::new("p"),
+            span: tracing::info_span!("test"),
+        };
+        let h = state.get(&pending).unwrap().handle;
+        crate::handlers::storage::handle(
+            &Alert::StorageMoved {
+                hdr: AlertHeader {
+                    kind: AlertKind::StorageMoved,
+                    infohash: Some(pending),
+                    handle: Some(h),
+                    timestamp_us: 0,
+                },
+                path: "/pool/new".into(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(
+            move_of(&state, &pending),
+            Some(StorageMove::Moved {
+                path: "/pool/new".into()
+            })
+        );
     }
 }

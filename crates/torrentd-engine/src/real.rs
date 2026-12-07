@@ -252,6 +252,11 @@ impl TorrentEngine for RealEngine {
         Ok(self.session()?.torrent_details(h)?)
     }
 
+    #[instrument(skip_all, fields(op = "moving_storage", infohash = %h.infohash))]
+    fn moving_storage(&self, h: TorrentHandle) -> Result<bool, EngineError> {
+        Ok(self.session()?.moving_storage(h)?)
+    }
+
     #[instrument(skip_all, fields(op = "torrent_files", infohash = %h.infohash))]
     fn torrent_files(&self, h: TorrentHandle) -> Result<Option<Vec<TorrentFile>>, EngineError> {
         // The session lock covers the shim call only. Converting the list

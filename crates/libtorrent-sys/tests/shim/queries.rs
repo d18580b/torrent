@@ -1,4 +1,4 @@
-//! Per-torrent queries: lt_torrent_details / _files / _trackers.
+//! Per-torrent queries: lt_torrent_details / _files / _trackers / _moving_storage.
 
 use super::*;
 
@@ -236,6 +236,52 @@ fn storage_moved_reports_a_destination_past_the_old_buffer_whole() {
     });
     assert_eq!(moved, Some((dst.len(), dst.clone())));
     // The session serves from the whole path too.
+    assert_eq!(details(s, h).save_path, dst);
+    unsafe { lt_session_destroy(s) };
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `lt_torrent_moving_storage`, asserted to answer.
+fn moving_storage(s: *mut lt_session, h: lt_handle) -> bool {
+    // Neither 0 nor 1, so a call that leaves it alone is seen.
+    let mut moving = 7u8;
+    let mut err = [0 as c_char; 512];
+    let rc = unsafe { lt_torrent_moving_storage(s, h, &mut moving, err.as_mut_ptr(), 512) };
+    assert_eq!(
+        rc,
+        LT_OK as i32,
+        "lt_torrent_moving_storage: {}",
+        c_buf(&err)
+    );
+    assert!(moving <= 1, "moving_storage answered {moving}");
+    moving == 1
+}
+
+/// A torrent no move was asked for is not moving, and neither is one whose
+/// move libtorrent reported done: the flag is cleared before the alert is
+/// posted, so a relocate that finds it clear knows the move ended.
+#[test]
+fn moving_storage_is_clear_before_a_move_and_once_it_is_reported() {
+    let base = std::env::temp_dir().join(format!("lt-shim-moving-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (src, dst) = (base.join("src"), base.join("dst"));
+    std::fs::create_dir_all(&src).unwrap();
+    let dst = dst.to_str().unwrap().to_owned();
+
+    let s = make_session();
+    let h = add_file_at(s, &multi_file_tracker_torrent(), src.to_str().unwrap());
+    assert!(!moving_storage(s, h));
+    let want = CString::new(dst.clone()).unwrap();
+    let rc = unsafe { lt_torrent_move_storage(s, h, want.as_ptr(), LT_MOVE_DONT_REPLACE) };
+    assert_eq!(rc, LT_OK as i32);
+    let moved = wait_for(s, |u| {
+        (u.handle == h
+            && (u.kind == lt_alert_kind_LT_ALERT_STORAGE_MOVED
+                || u.kind == lt_alert_kind_LT_ALERT_STORAGE_MOVED_FAILED))
+            .then_some(u.kind)
+    });
+    assert_eq!(moved, Some(lt_alert_kind_LT_ALERT_STORAGE_MOVED));
+    assert!(!moving_storage(s, h));
     assert_eq!(details(s, h).save_path, dst);
     unsafe { lt_session_destroy(s) };
     let _ = std::fs::remove_dir_all(&base);
@@ -918,6 +964,15 @@ fn queries_on_unknown_or_removed_handles_fail_with_the_marker() {
         );
         assert_eq!(c_buf(&err), marker);
         assert!(trackers.entries.is_null(), "no allocation on failure");
+
+        let mut err = [0 as c_char; 512];
+        let mut moving = 7u8;
+        assert_eq!(
+            unsafe { lt_torrent_moving_storage(s, h, &mut moving, err.as_mut_ptr(), 512) },
+            LT_ERR
+        );
+        assert_eq!(c_buf(&err), marker);
+        assert_eq!(moving, 7, "left alone on failure");
     }
 
     // Null session / out pointers must not dereference.
@@ -932,6 +987,10 @@ fn queries_on_unknown_or_removed_handles_fail_with_the_marker() {
     );
     assert_eq!(
         unsafe { lt_torrent_trackers(s, 1, ptr::null_mut(), err.as_mut_ptr(), 512) },
+        LT_ERR
+    );
+    assert_eq!(
+        unsafe { lt_torrent_moving_storage(s, 1, ptr::null_mut(), err.as_mut_ptr(), 512) },
         LT_ERR
     );
     unsafe { lt_session_destroy(s) };

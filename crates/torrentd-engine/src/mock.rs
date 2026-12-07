@@ -300,6 +300,8 @@ pub struct MockEngine {
     /// infohash → the status `torrent_statuses` reports for it. Unset: the
     /// torrent is left out.
     statuses: DashMap<InfoHash, TorrentStatusView>,
+    /// infohash → what `moving_storage` returns. Unset: `false`, no move.
+    moving: DashMap<InfoHash, bool>,
     /// Whether `pause_session` is in force.
     session_paused: AtomicBool,
     /// What `alert_translate_errors` returns. See
@@ -335,6 +337,7 @@ impl MockEngine {
             largest_files_copy: AtomicUsize::new(0),
             trackers: DashMap::new(),
             statuses: DashMap::new(),
+            moving: DashMap::new(),
             session_paused: AtomicBool::new(false),
             translate_errors: AtomicU64::new(0),
         }
@@ -471,6 +474,12 @@ impl MockEngine {
     /// What `torrent_details(h)` returns from now on.
     pub fn set_torrent_details(&self, h: TorrentHandle, details: TorrentDetails) {
         self.details.insert(h.infohash, details);
+    }
+
+    /// What `moving_storage(h)` returns from now on: whether libtorrent is
+    /// still moving the torrent's storage.
+    pub fn set_moving_storage(&self, h: TorrentHandle, moving: bool) {
+        self.moving.insert(h.infohash, moving);
     }
 
     /// What `torrent_files(h)` returns from now on; `None` models a torrent
@@ -779,6 +788,13 @@ impl TorrentEngine for MockEngine {
             .get(&h.infohash)
             .map(|d| d.clone())
             .unwrap_or_else(Self::default_details))
+    }
+
+    /// What `set_moving_storage` last said for `h`, `false` where nothing
+    /// did. Not recorded: it is a query.
+    fn moving_storage(&self, h: TorrentHandle) -> Result<bool, EngineError> {
+        self.check_error("moving_storage")?;
+        Ok(self.moving.get(&h.infohash).is_some_and(|m| *m))
     }
 
     fn torrent_files(&self, h: TorrentHandle) -> Result<Option<Vec<TorrentFile>>, EngineError> {

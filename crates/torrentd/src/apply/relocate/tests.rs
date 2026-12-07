@@ -1431,7 +1431,7 @@ fn a_storage_move_that_lands_after_the_deadline_is_confirmed() {
             std::time::Duration::ZERO,
             STORAGE_MOVE_STOP_GRACE,
             // Still where it was, as a session mid-move says.
-            &|| Some("/pool/old/T".to_owned()),
+            &|| held("/pool/old/T", Some(true)),
             &|| false,
         );
         assert!(
@@ -1454,7 +1454,7 @@ fn a_storage_move_whose_report_was_dropped_is_confirmed_by_the_session() {
         "/pool/new/T",
         std::time::Duration::ZERO,
         STORAGE_MOVE_STOP_GRACE,
-        &|| Some("/pool/new/T/".to_owned()),
+        &|| held("/pool/new/T/", Some(false)),
         &|| false,
     );
     assert!(
@@ -1463,15 +1463,23 @@ fn a_storage_move_whose_report_was_dropped_is_confirmed_by_the_session() {
     );
 }
 
-/// What asking the session cannot find: a failure whose report was dropped
-/// leaves the torrent at the source, as a move still copying does. The wait
-/// goes on past any number of asks, and a shutdown is what ends it.
+/// What a session asked about a move says: held at `save_path`, and moving
+/// the storage still where `moving` says so.
+fn held(save_path: &str, moving: Option<bool>) -> Option<Held> {
+    Some(Held {
+        save_path: save_path.to_owned(),
+        moving,
+    })
+}
+
+/// A failure whose report was dropped leaves the torrent at the source, as
+/// a move still copying does; the session's flag says the move ended. The
+/// wait ends at that ask as a move that did not land.
 #[test]
-fn a_storage_move_whose_failure_report_was_dropped_is_waited_for_until_a_stop() {
+fn a_storage_move_whose_failure_report_was_dropped_ends_as_one_that_did_not_land() {
     let hash = libtorrent_safe::InfoHash([9; 20]);
     let state = state_with(hash);
     let asked = std::sync::atomic::AtomicUsize::new(0);
-    let asks = || asked.load(std::sync::atomic::Ordering::SeqCst);
     let ended = await_storage_move_within(
         &state,
         &hash,
@@ -1481,12 +1489,142 @@ fn a_storage_move_whose_failure_report_was_dropped_is_waited_for_until_a_stop() 
         std::time::Duration::ZERO,
         &|| {
             asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Some("/pool/old/T".to_owned())
+            held("/pool/old/T", Some(false))
         },
-        &|| asks() >= 3,
+        &|| false,
     );
-    assert!(matches!(ended, Err(MoveFailure::CutOff(_))), "{ended:?}");
-    assert_eq!(asks(), 3);
+    match ended {
+        Err(MoveFailure::Step(StepFailure::Failed(why))) => {
+            assert!(
+                why.contains("/pool/new/T") && why.contains("/pool/old/T"),
+                "{why}"
+            );
+            assert!(why.contains("lost to an alert queue overflow"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A move the session says it is still making, or cannot say of, is never
+/// taken for one that ended: the wait goes on past any number of asks, a
+/// lost report's mark included, and a shutdown is what ends it.
+#[test]
+fn a_storage_move_still_copying_is_never_taken_for_one_that_ended() {
+    for moving in [Some(true), None] {
+        let hash = libtorrent_safe::InfoHash([10; 20]);
+        let state = state_with(hash);
+        state.update(&hash, |s| {
+            s.storage_move = Some(StorageMove::ReportMaybeDropped)
+        });
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let asks = || asked.load(std::sync::atomic::Ordering::SeqCst);
+        let ended = await_storage_move_within(
+            &state,
+            &hash,
+            "/pool/old/T",
+            "/pool/new/T",
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            &|| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held("/pool/old/T", moving)
+            },
+            &|| asks() >= 3,
+        );
+        assert!(
+            matches!(ended, Err(MoveFailure::CutOff(_))),
+            "{moving:?}: {ended:?}"
+        );
+        assert_eq!(asks(), 3, "{moving:?}");
+        // The mark was taken back, so a later overflow can set it again.
+        assert_eq!(
+            state.get(&hash).and_then(|t| t.storage_move),
+            Some(StorageMove::Pending),
+            "{moving:?}"
+        );
+    }
+}
+
+/// A move whose report an overflow may have dropped is asked about at once,
+/// not at the next of the ten-minute asks.
+#[test]
+fn a_move_whose_report_may_be_lost_asks_the_session_at_once() {
+    for (at, moving) in [("/pool/new/T", Some(false)), ("/pool/old/T", Some(false))] {
+        let hash = libtorrent_safe::InfoHash([11; 20]);
+        let state = state_with(hash);
+        state.update(&hash, |s| {
+            s.storage_move = Some(StorageMove::ReportMaybeDropped)
+        });
+        let started = std::time::Instant::now();
+        let ended = await_storage_move_within(
+            &state,
+            &hash,
+            "/pool/old/T",
+            "/pool/new/T",
+            STORAGE_MOVE_DEADLINE,
+            STORAGE_MOVE_STOP_GRACE,
+            &|| held(at, moving),
+            &|| false,
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        if at == "/pool/new/T" {
+            assert!(matches!(ended, Ok(ref p) if p == at), "{ended:?}");
+        } else {
+            assert!(
+                matches!(ended, Err(MoveFailure::Step(StepFailure::Failed(_)))),
+                "{ended:?}"
+            );
+        }
+    }
+}
+
+/// The move as the step makes it: the overflow's mark, read from a session
+/// that ended the move at the source, fails the step without a restart, and
+/// what the move copied is removed as for any failed move.
+#[test]
+fn a_relocate_whose_failure_report_was_dropped_fails_and_removes_its_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    write(&root, "old/T/a.bin", 100);
+    let pool = service(dir.path(), true);
+    pool.scan().unwrap();
+    let ih = "ab".repeat(20);
+    let (plan_id, mock, source, state) = loaded_session(&pool, &root, &ih, &root.join("old"));
+    let hash = libtorrent_safe::InfoHash::from_hex(&ih).unwrap();
+    let handle = state.get(&hash).unwrap().handle;
+    mock.set_moving_storage(handle, true);
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !matches!(
+                state.get(&hash).and_then(|t| t.storage_move),
+                Some(StorageMove::Pending)
+            ) {
+                assert!(
+                    std::time::Instant::now() < give_up,
+                    "the move was never asked for"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // libtorrent copied the file, then failed, and its report was
+            // dropped: the session ends the move where it began.
+            std::fs::create_dir_all(root.join("new/T")).unwrap();
+            std::fs::copy(root.join("old/T/a.bin"), root.join("new/T/a.bin")).unwrap();
+            mock.set_moving_storage(handle, false);
+            state.update(&hash, |t| {
+                t.storage_move = Some(StorageMove::ReportMaybeDropped)
+            });
+        });
+        apply(&pool, &source, &state, plan_id, &|| false).unwrap()
+    });
+    let step = pool.with_store(|st| st.plan_steps(plan_id)).unwrap()[0].clone();
+    assert_eq!(out.status, "failed");
+    assert_eq!(step.status, step_status::FAILED);
+    let why = step.error.unwrap_or_default();
+    assert!(why.contains("lost to an alert queue overflow"), "{why}");
+    assert!(root.join("old/T/a.bin").exists());
+    assert!(!root.join("new/T/a.bin").exists(), "the copy is removed");
 }
 
 /// A state map holding one torrent, at `hash`, with no move reported.

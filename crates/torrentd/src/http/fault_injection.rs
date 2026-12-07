@@ -206,6 +206,9 @@ impl TorrentEngine for FaultEngine {
     fn torrent_details(&self, h: TorrentHandle) -> Result<TorrentDetails, EngineError> {
         self.inner.torrent_details(h)
     }
+    fn moving_storage(&self, h: TorrentHandle) -> Result<bool, EngineError> {
+        self.inner.moving_storage(h)
+    }
     fn torrent_files(&self, h: TorrentHandle) -> Result<Option<Vec<TorrentFile>>, EngineError> {
         self.inner.torrent_files(h)
     }

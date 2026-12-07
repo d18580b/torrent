@@ -601,6 +601,35 @@ impl Session {
         Ok(DownloadCounters::from_raw(&raw))
     }
 
+    /// Whether libtorrent is moving the torrent's storage now
+    /// (`torrent_status::moving_storage`). Synchronous: libtorrent answers
+    /// from its network thread, after every call this session made before.
+    ///
+    /// libtorrent clears it in the step that sets the new save path on
+    /// success, before it posts `Alert::StorageMoved` or
+    /// `Alert::StorageMovedFailed`. Once [`Session::move_storage`] returned,
+    /// `false` with the save path not at its destination is a move that
+    /// ended without landing, whether its alert comes or was dropped.
+    #[tracing::instrument(name = "ffi.torrent_moving_storage", level = "debug", skip_all, fields(infohash = %h.infohash, duration_us = tracing::field::Empty), err(level = "debug"))]
+    pub fn moving_storage(&self, h: TorrentHandle) -> Result<bool> {
+        let _timed = Timed::start();
+        let mut moving = 0u8;
+        let mut err = ErrBuf::new();
+        let rc = unsafe {
+            ffi::lt_torrent_moving_storage(
+                self.ptr,
+                h.id as ffi::lt_handle,
+                &mut moving,
+                err.ptr(),
+                err.len() as i32,
+            )
+        };
+        if rc != ffi::LT_OK as i32 {
+            return Err(query_error(h, err));
+        }
+        Ok(moving != 0)
+    }
+
     /// Relocate the torrent's payload, letting libtorrent perform the move so
     /// its storage state stays consistent. Asynchronous — completion arrives
     /// as `Alert::StorageMoved` or `Alert::StorageMovedFailed`.
@@ -1452,6 +1481,31 @@ pub(crate) mod tests {
             Err(Error::TorrentNotFound(ih)) if ih == h.infohash
         ));
         assert!(s.set_download(gone, false).is_err());
+    }
+
+    /// `moving_storage` as the safe API gives it: clear on a torrent no move
+    /// was asked for, and a handle the session does not hold is not found.
+    #[test]
+    fn moving_storage_answers_for_a_held_torrent_only() {
+        let dir = Scratch::new("moving");
+        let s = Session::new(&loopback_settings()).expect("session");
+        let h = s
+            .add_torrent(AddParams::File {
+                bytes: single_file_torrent("moving", 64 * 1024, 16 * 1024),
+                save_path: dir.path(),
+                flags: TorrentFlags::PAUSED,
+                trackers: Vec::new(),
+            })
+            .expect("add");
+        assert!(!s.moving_storage(h).expect("moving_storage"));
+        let gone = TorrentHandle {
+            id: 999_999,
+            infohash: h.infohash,
+        };
+        assert!(matches!(
+            s.moving_storage(gone),
+            Err(Error::TorrentNotFound(ih)) if ih == h.infohash
+        ));
     }
 
     /// A magnet whose torrent is removed after its metadata arrived but before
