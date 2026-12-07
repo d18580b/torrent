@@ -106,6 +106,27 @@ fn a_recheck_does_not_take_the_phase_from_before_the_check_as_its_verdict() {
     );
 }
 
+/// Issue #851: a torrent reading `Checking` after the re-hash's check ended
+/// is running a later check. Its `checked_at` is that ended check's, past
+/// the settle long before the later check is done, and its phase is no
+/// verdict: read as one, a healthy torrent was recorded failed.
+#[test]
+fn a_recheck_waits_while_a_later_check_of_the_torrent_runs() {
+    let started = Instant::now() - Duration::from_secs(120);
+    let mut s = st(TorrentPhase::Checking, Some(Duration::from_secs(60)));
+    s.phase_since_check = true;
+    assert_eq!(
+        super::worker::recheck_outcome(&s, started, SETTLE),
+        Some(VerifyOutcome::Waiting),
+    );
+    // The later check ends, and its verdict is the one recorded.
+    s.phase = TorrentPhase::Seeding;
+    assert_eq!(
+        super::worker::recheck_outcome(&s, started, SETTLE),
+        Some(VerifyOutcome::Verified),
+    );
+}
+
 /// A check that finished before the request is the previous one.
 #[test]
 fn a_recheck_ignores_a_check_from_before_the_request() {

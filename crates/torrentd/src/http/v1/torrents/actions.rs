@@ -169,8 +169,10 @@ pub async fn resume_torrent(
 /// verifications, `POST /v1/pool/verifications`' re-hashes, the first checks
 /// of `.torrent`s added and the disk-error retry's checks. `GET /v1/pool`
 /// counts it in `verify_queue_depth` while it waits and `verify_in_flight`
-/// while it hashes. Asking again for a torrent already waiting or checking
-/// queues nothing more. For a paused torrent or one still without metadata
+/// while it hashes. Asking again for a torrent already waiting queues nothing
+/// more; asked for while a check of the torrent is under way, the check runs
+/// again once that one ends, so it reads the payload as it is when asked.
+/// For a paused torrent or one still without metadata
 /// (which libtorrent does not hash until it is resumed or its metadata
 /// arrives), libtorrent is asked at once. A recheck drops seed mode, which is
 /// safe because the no-download invariant rests on upload mode, and that
