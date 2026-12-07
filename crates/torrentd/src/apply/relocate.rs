@@ -160,7 +160,7 @@ pub(super) fn move_torrent(
     // `move_storage` returns as soon as the move is queued. Treating that as
     // success reported a *failed* move as a completed plan step, and the
     // resume path then never retried it because the step said done.
-    let held_at = || session_save_path(&*engine, &st);
+    let held_at = || session_held(&*engine, &st);
     let moved_to = match await_storage_move(state, &hash, &step.src, dst, &held_at, stop) {
         Ok(moved_to) => moved_to,
         Err(MoveFailure::Step(StepFailure::Failed(why))) => {
@@ -368,6 +368,29 @@ fn session_save_path(
     engine.torrent_details(st.handle).ok().map(|d| d.save_path)
 }
 
+/// What the session says of a torrent whose move it was asked for.
+#[derive(Debug)]
+pub(super) struct Held {
+    /// Where it holds the torrent.
+    pub(super) save_path: String,
+    /// Whether it is still moving the storage; `None` where it could not
+    /// say.
+    pub(super) moving: Option<bool>,
+}
+
+/// [`Held`] for `st`, if the session can say where it holds the torrent.
+///
+/// Whether the move goes on is read first. libtorrent commits a successful
+/// move's save path in the step that clears the flag, so a save path read
+/// after a clear flag is that of the ended move, never one from before it.
+fn session_held(
+    engine: &dyn torrentd_engine::TorrentEngine,
+    st: &torrentd_engine::TorrentState,
+) -> Option<Held> {
+    let moving = engine.moving_storage(st.handle).ok();
+    session_save_path(engine, st).map(|save_path| Held { save_path, moving })
+}
+
 /// Record `dir` as where `infohash`'s payload now is: its adoption base, and
 /// the save path beside its `.torrent`, where the boot scan re-adds a torrent
 /// whose resume file is lost.
@@ -520,7 +543,7 @@ fn settle(
         engine
             .move_storage(st.handle, dst, MoveFlags::DontReplace)
             .map_err(|e| e.to_string())?;
-        let held_at = || session_save_path(&*engine, &st);
+        let held_at = || session_held(&*engine, &st);
         await_storage_move(state, &hash, &step.src, dst, &held_at, stop)?;
     }
     record_moved(pool, &st.profile_id, &infohash, dst);
@@ -805,14 +828,16 @@ fn record_new_base(pool: &PoolService, infohash: &str, dir: &Path) {
 /// Not a limit on the move. One inside one filesystem is a rename and lands
 /// almost immediately; across filesystems libtorrent copies, for as long as
 /// the payload takes, and a wait that gave up on it left a move that then
-/// landed with nothing recorded. Asking the session is for a success whose
-/// report was dropped: its save path changes only once the move is done.
+/// landed with nothing recorded. Asking the session is for a report that
+/// was dropped: its save path changes only once a move is done, and its
+/// `moving_storage` clears only once the move ended, landed or not. A save
+/// path still away from the destination with the flag clear is a move that
+/// failed, whose report was lost.
 ///
-/// It cannot find a *failure* whose report was dropped. The save path stays
-/// at the source then, exactly as while libtorrent is copying, and nothing
-/// the engine reports tells the two apart, so that wait ends only at a
-/// shutdown or the torrent's removal. Each time it asks in vain it warns,
-/// naming the restart that settles the step.
+/// An overflow that dropped a storage-move report marks the move
+/// ([`StorageMove::ReportMaybeDropped`]), and the session is asked at once
+/// rather than at the next of these. This cadence is for a report lost
+/// where nothing marked it, and to warn of a move still copying.
 const STORAGE_MOVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 const STORAGE_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -826,16 +851,21 @@ const STORAGE_MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(
 const STORAGE_MOVE_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Block until libtorrent reports the move from `src` done or failed, the
-/// session says it holds the torrent at `dst` (`held_at`, asked every
-/// [`STORAGE_MOVE_DEADLINE`]), the torrent is removed, or a shutdown latched
-/// in `stop` outlasts [`STORAGE_MOVE_STOP_GRACE`]. `Ok` carries the save path
-/// libtorrent reported.
+/// session says the move ended (`held_at`, asked every
+/// [`STORAGE_MOVE_DEADLINE`] and whenever the move's report may have been
+/// dropped), the torrent is removed, or a shutdown latched in `stop`
+/// outlasts [`STORAGE_MOVE_STOP_GRACE`]. `Ok` carries the save path
+/// libtorrent reported, or the session gave.
+///
+/// A move the session says ended away from `dst` is a failure, as its
+/// report would have said. One it says goes on, or cannot say of, is never
+/// taken for one that ended.
 fn await_storage_move(
     state: &StateMap,
     hash: &libtorrent_safe::InfoHash,
     src: &str,
     dst: &str,
-    held_at: &dyn Fn() -> Option<String>,
+    held_at: &dyn Fn() -> Option<Held>,
     stop: StopCheck<'_>,
 ) -> Result<String, MoveFailure> {
     await_storage_move_within(
@@ -858,7 +888,7 @@ fn await_storage_move_within(
     dst: &str,
     within: std::time::Duration,
     stop_grace: std::time::Duration,
-    held_at: &dyn Fn() -> Option<String>,
+    held_at: &dyn Fn() -> Option<Held>,
     stop: StopCheck<'_>,
 ) -> Result<String, MoveFailure> {
     let started = std::time::Instant::now();
@@ -891,6 +921,17 @@ fn await_storage_move_within(
                     "libtorrent could not move the payload to {dst}: {message}"
                 ))
                 .into());
+            }
+            // Back to pending before the session is asked, so an overflow
+            // after the ask marks it again; a report landing meanwhile is
+            // kept.
+            Some(StorageMove::ReportMaybeDropped) => {
+                state.update(hash, |s| {
+                    if s.storage_move == Some(StorageMove::ReportMaybeDropped) {
+                        s.storage_move = Some(StorageMove::Pending);
+                    }
+                });
+                ask_at = started;
             }
             _ => {}
         }
@@ -929,24 +970,55 @@ fn await_storage_move_within(
         }
         if std::time::Instant::now() >= ask_at {
             match held_at() {
-                Some(path) if same_directory(Path::new(&path), Path::new(dst)) => {
+                Some(Held { save_path, .. })
+                    if same_directory(Path::new(&save_path), Path::new(dst)) =>
+                {
                     info!(
                         target: "torrentd::pool::apply",
                         infohash = %hash,
-                        save_path = %path,
+                        save_path = %save_path,
                         "storage move confirmed by the session; its report never came",
                     );
-                    return Ok(path);
+                    return Ok(save_path);
                 }
+                Some(Held {
+                    save_path,
+                    moving: Some(false),
+                }) => {
+                    warn!(
+                        target: "torrentd::pool::apply",
+                        infohash = %hash,
+                        save_path = %save_path,
+                        dst,
+                        "the session ended the storage move without landing it; the report \
+                         of its failure never came",
+                    );
+                    return Err(StepFailure::Failed(format!(
+                        "libtorrent could not move the payload to {dst}: the move ended with \
+                         the torrent still held at {save_path}, and the report of why was lost \
+                         to an alert queue overflow"
+                    ))
+                    .into());
+                }
+                Some(Held {
+                    moving: Some(true), ..
+                }) => warn!(
+                    target: "torrentd::pool::apply",
+                    infohash = %hash,
+                    src,
+                    dst,
+                    waited_secs = started.elapsed().as_secs(),
+                    "libtorrent is still moving the payload; waiting on",
+                ),
                 _ => warn!(
                     target: "torrentd::pool::apply",
                     infohash = %hash,
                     src,
                     dst,
                     waited_secs = started.elapsed().as_secs(),
-                    "libtorrent has reported no outcome of the move: it is still copying, or \
-                     the report of its failure was dropped. If nothing is being written to \
-                     the destination, restart the daemon, and the boot settles the step by \
+                    "libtorrent has reported no outcome of the move, and the session could not \
+                     say whether it is still moving the payload. If nothing is being written \
+                     to the destination, restart the daemon, and the boot settles the step by \
                      where the payload is",
                 ),
             }
