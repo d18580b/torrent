@@ -422,6 +422,13 @@ description = "promtool: check deploy/prometheus's alert rules and run their fix
 # elsewhere. The image, tag and digest are read from deploy/drill/compose.yaml,
 # the one place they are written, so the release promtool checks the rules
 # with is the release the drill's Prometheus evaluates them with.
+#
+# `--user 0` runs promtool as the container's root rather than the image's
+# `nobody`: where the container store sits beneath a default ACL of
+# `other::---`, the unpacked layers inherit it, and a non-root user cannot
+# traverse the container's `/` to exec /bin/promtool at all. Rootless podman
+# maps container root to the invoking user; under docker it is the daemon's
+# root, which the read-only mount keeps from writing anything back.
 run = '''
 set -eu
 engine=$(command -v podman || command -v docker)
@@ -439,7 +446,7 @@ case "$image" in
     ;;
 esac
 promtool() {
-  "$engine" run --rm -v "$PWD/deploy/prometheus:/w:ro,Z" -w /w \
+  "$engine" run --rm --user 0 -v "$PWD/deploy/prometheus:/w:ro,Z" -w /w \
     --entrypoint promtool "$image" "$@"
 }
 promtool check rules torrentd.rules.yml
