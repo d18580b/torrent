@@ -27,7 +27,9 @@ use super::*;
 /// under CPU load: the budget is wider only for a host already slow before
 /// the scan. A page slowed only while the scan runs still fails, whether the
 /// scan or the host slowed it. The 464 and 477 ms pages issue #857 reports
-/// were of that kind, and what slowed them is not known (issue #886).
+/// would still fail unless the slowest page before the scan took a tenth as
+/// long, which no run measured came near (23.8 ms at most), and what slowed
+/// them is not known (issue #886).
 ///
 /// `TORRENTD_SCALE_FILES` sets the file count; a million when unset.
 #[test]
