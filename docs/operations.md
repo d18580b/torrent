@@ -203,6 +203,24 @@ touches nothing until it is applied.
   `.<info-hash>.parts` file, directly in the directory being moved, is the
   torrent's own and moves with it. The plan is refused where the destination
   already has one.
+
+  An adopted torrent's move that libtorrent reports it could not make, onto
+  a full target for one, fails the step. libtorrent renames back what it had
+  renamed, and the step removes from the destination each file shown to be
+  what libtorrent copied there: a regular file other than the source's, no
+  longer than it, whose bytes are the source's up to some point and zero past
+  it. With every copy gone and the payload still at the source, the plan can
+  be applied again. A file there that is not shown to be a copy, or that a
+  stop cut off before it was compared, is kept: the step's error counts the
+  files kept, names the first 20 with why each was kept, and the log names
+  every one. Remove them before applying the plan again, which otherwise
+  refuses a destination that already contains them. Where a file that was at
+  the source before the move is missing from it afterwards, nothing is
+  removed and the outcome is unknown: the step stays `in_progress`, its
+  error names the file, and the plan cannot be applied again. Find which of
+  the source and the destination holds the complete payload, as for
+  [a relocate the boot cannot settle](#after-a-crash), then rescan, discard
+  the plan, and build a new one.
 - **`delete_orphans`** moves every unclaimed file under a root, or a subtree of
   one, into the trash. The `.<info-hash>.parts` file of a torrent in the
   library is not one of them: it is kept, wherever it is. Applying it is refused while a torrent the daemon owns
