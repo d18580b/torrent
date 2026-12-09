@@ -270,7 +270,8 @@ impl Library {
         self.start_holding(log, None)
     }
 
-    /// Start the daemon, to be held once it writes to, or removes, `at`.
+    /// Start the daemon, to be held once it writes to, removes, or renames a
+    /// file to, `at`, as [`HOLD_C`] says.
     fn start_holding(&self, log: &DaemonLog, at: Option<&Path>) -> Running {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_torrentd"));
         cmd.arg("--config")
