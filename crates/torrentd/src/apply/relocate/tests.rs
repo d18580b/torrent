@@ -1543,8 +1543,10 @@ fn a_shutdown_keeps_what_a_failed_move_left() {
 /// alone lets the copy go.
 #[test]
 fn a_copy_is_kept_when_its_source_changes_before_the_unlink() {
+    /// What is done to the source, how, and why the copy is kept for it.
+    type Change = (&'static str, fn(&Path), &'static str);
     let changed = "the source's changed while it was being compared";
-    let changes: [(&str, fn(&Path), &str); 6] = [
+    let changes: [Change; 6] = [
         ("left alone", |_| {}, ""),
         (
             "removed",
