@@ -232,7 +232,8 @@ jobs:
           path: ${{ env.LIBTORRENT_SYS_CACHE_DIR }}
 
       # The same host setup as ci.yml's vpn-netns job, which says why each
-      # line is needed.
+      # line is needed. The daemon suite's full-target relocate test needs the
+      # first too, as ci.yml's integration job says.
       - name: Allow unprivileged user namespaces, and load wireguard
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -246,11 +247,15 @@ jobs:
       - name: mutants-verdict tells a finished run from an unfinished one
         run: mise run mutants-verdict-test
 
+      # TORRENTD_REQUIRE_USERNS makes a test that cannot make its user
+      # namespace fail the unmutated baseline, so the run fails rather than
+      # testing every mutant against a test that skipped and passed.
       - name: cargo mutants with the suite
         timeout-minutes: 320
         env:
           SUITE: ${{ matrix.suite }}
           SHARD: ${{ matrix.shard }}
+          TORRENTD_REQUIRE_USERNS: '1'
         run: mise run mutants-suite "$SUITE" -- --shard "$SHARD" --sharding round-robin
 
       - if: always()
