@@ -1311,6 +1311,52 @@ fn a_failed_move_cut_short_accounts_for_every_file_it_keeps() {
     assert!(names.iter().all(|rel| new.join(rel).exists()));
 }
 
+/// Past [`KEPT_NAMED`] the error sends the operator to the log, so the log is
+/// the only place the rest are named: each kept file is a warning of its own,
+/// naming it at the destination and why it was kept. The part file, which
+/// comes after every payload file, is among them.
+#[test]
+fn a_failed_move_logs_every_file_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let names: Vec<String> = (0..KEPT_NAMED + 3).map(|n| format!("T/{n:03}")).collect();
+    for rel in names.iter().chain([&part_name()]) {
+        write(&old, rel, 10);
+        write(&new, rel, 10);
+    }
+    let log = crate::tracing_init::Buf::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let after = torrentd_engine::testing::with_subscriber(subscriber, || {
+        after_failed_move(&names, &[part_name()], &old, &new, "no".into(), &|| true)
+    });
+    let StepFailure::Failed(why) = after else {
+        panic!("{after:?}")
+    };
+    assert!(why.contains(", and 4 more, each named in the log"), "{why}");
+
+    let text = log.text();
+    let warned: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("could not remove what a failed move left at the destination"))
+        .collect();
+    assert_eq!(warned.len(), names.len() + 1, "{text}");
+    for (n, rel) in names.iter().chain([&part_name()]).enumerate() {
+        let path = format!("path={}", new.join(rel).display());
+        let line = warned
+            .iter()
+            .find(|l| l.split_whitespace().any(|w| w == path))
+            .unwrap_or_else(|| panic!("no warning names {rel}: {text}"));
+        assert!(line.contains(" WARN "), "{line}");
+        let cause = "error.cause=the daemon shut down before it was shown to be a copy";
+        assert!(line.contains(cause), "{line}");
+        assert_eq!(why.contains(rel.as_str()), n < KEPT_NAMED, "{rel}: {why}");
+    }
+}
+
 /// A copy is told from another file wherever in it the two differ: past the
 /// first read, at its edge, and in the zeros after the cut.
 #[test]
