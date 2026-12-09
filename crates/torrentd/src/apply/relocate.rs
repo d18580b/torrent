@@ -164,7 +164,9 @@ pub(super) fn move_torrent(
     let moved_to = match await_storage_move(state, &hash, &step.src, dst, &held_at, stop) {
         Ok(moved_to) => moved_to,
         Err(MoveFailure::Step(StepFailure::Failed(why))) => {
-            return Err(after_failed_move(&present, &parts, src, Path::new(dst), why, stop).into())
+            let claimant = |copy: &Path| other_claimant(pool, &infohash, copy);
+            let dst = Path::new(dst);
+            return Err(after_failed_move(&present, &parts, src, dst, why, &claimant, stop).into());
         }
         Err(e) => return Err(e),
     };
@@ -221,15 +223,17 @@ impl From<&str> for MoveFailure {
 /// the move. Left there, they hold the space a full target lacks, and refuse
 /// every retry as a destination that already contains them.
 ///
-/// Only a file shown to be such a copy is removed ([`remove_copy`]). One that
-/// is not is kept, and the error counts them all and names the first
-/// [`KEPT_NAMED`]; the log names every one.
+/// Only a file shown to be such a copy, and that no other torrent claims
+/// (`claimant`), is removed ([`remove_copy`]). One that is not is kept, and
+/// the error counts them all and names the first [`KEPT_NAMED`]; the log
+/// names every one.
 fn after_failed_move(
     present: &[String],
     parts: &[String],
     src: &Path,
     dst: &Path,
     why: String,
+    claimant: Claimant<'_>,
     stop: StopCheck<'_>,
 ) -> StepFailure {
     if let Some(rel) = present
@@ -245,7 +249,7 @@ fn after_failed_move(
     }
     let mut kept = Vec::new();
     for rel in present.iter().chain(parts) {
-        if let Err(e) = remove_copy(&src.join(rel), &dst.join(rel), stop) {
+        if let Err(e) = remove_copy(&src.join(rel), &dst.join(rel), claimant, stop) {
             warn!(
                 target: "torrentd::pool::apply",
                 path = %dst.join(rel).display(),
@@ -276,6 +280,10 @@ fn after_failed_move(
 /// files than a stored error should hold.
 const KEPT_NAMED: usize = 20;
 
+/// Which torrent other than the one moving the index has claiming the file
+/// at a path, if any: [`other_claimant`], or a stand-in for it.
+type Claimant<'a> = &'a dyn Fn(&Path) -> Result<Option<String>, String>;
+
 /// Remove `copy` where it is a copy of `of`, whole or cut short: another file
 /// than `of`, no longer, whose bytes are those of `of` up to some point and
 /// zero past it, as the shim's copy gives a file its size before its bytes.
@@ -284,7 +292,36 @@ const KEPT_NAMED: usize = 20;
 ///
 /// The bytes are compared because nothing else tells libtorrent's copy from a
 /// file someone put there while it ran, which it skips without a word.
-fn remove_copy(of: &Path, copy: &Path, stop: StopCheck<'_>) -> std::io::Result<()> {
+///
+/// A copy is also kept where it is more than a copy: a file with another
+/// name, whose other name would still hold the bytes but not where its owner
+/// looks for them, and one another torrent claims (`claimant`, asked once the
+/// bytes are compared). A scan while the move ran may have placed another
+/// torrent over it, and the bytes left at `of` are then the only ones that
+/// torrent has, under a claim that is not its own.
+///
+/// The comparison holds only while `of` does, and reading both files can
+/// take as long as the payload takes to read twice. So `of` is looked at
+/// again last, just before the unlink: still at its path, the same file, its
+/// size and its modification and change times what they were when the
+/// comparison began. A source removed, replaced, written, truncated or
+/// touched since then keeps the copy, whose bytes may be the only ones left
+/// of what was compared. The times are as fine as the kernel keeps them: one
+/// without fine-grained timestamps can stamp a write within a clock tick of
+/// the comparison's start with the times it already had, and a write that
+/// also keeps the size then goes unseen.
+///
+/// What remains is the instants between that look and the unlink. A check by
+/// path followed by an unlink by path cannot be made atomic, and `unlink(2)`
+/// removes a name, not a file it was shown: a change to the source in those
+/// instants, or a file swapped in at the copy's name after its own look, is
+/// not seen.
+fn remove_copy(
+    of: &Path,
+    copy: &Path,
+    claimant: Claimant<'_>,
+    stop: StopCheck<'_>,
+) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let kept = |why: &str| Err(std::io::Error::other(why.to_owned()));
     let there = match copy.symlink_metadata() {
@@ -307,16 +344,99 @@ fn remove_copy(of: &Path, copy: &Path, stop: StopCheck<'_>) -> std::io::Result<(
     if id(&of_md) == id(&copy_md) {
         return kept("it is the source's own file");
     }
+    let linked = "it has another name, a hard link elsewhere";
+    if copy_md.nlink() > 1 {
+        return kept(linked);
+    }
     if copy_md.len() > of_md.len() {
         return kept("it is longer than the source's");
     }
     if !is_cut_short_copy(&source, &found, copy_md.len(), stop)? {
         return kept("it holds something the source's does not");
     }
-    if id(&copy.symlink_metadata()?) != id(&copy_md) {
+    match claimant(copy) {
+        Ok(None) => {}
+        Ok(Some(other)) => return kept(&format!("torrent {other} claims it")),
+        Err(e) => return kept(&e),
+    }
+    let now = copy.symlink_metadata()?;
+    if id(&now) != id(&copy_md) {
         return kept("it was replaced while it was being compared");
     }
+    if now.nlink() > 1 {
+        return kept(linked);
+    }
+    let stamp = |md: &std::fs::Metadata| {
+        let times = (md.mtime(), md.mtime_nsec(), md.ctime(), md.ctime_nsec());
+        (id(md), md.len(), times)
+    };
+    match of.symlink_metadata() {
+        Ok(now) if stamp(&now) == stamp(&of_md) => {}
+        Ok(_) => return kept("the source's changed while it was being compared"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return kept("the source's is no longer at its path")
+        }
+        Err(e) => return kept(&format!("the source's could not be looked at again ({e})")),
+    }
     std::fs::remove_file(copy)
+}
+
+/// A torrent other than `infohash` that the index has claiming the file at
+/// `path`, if any.
+///
+/// Claims are by path, in the index's spelling of it: under the root as
+/// configured, and with the directories above the file resolved, since the
+/// scan indexes a file under the directories it is really in and a
+/// destination may reach them through a symlink. Every root a spelling is
+/// under is asked: roots do not nest, but a path reached through a symlink
+/// can be under one root as configured and under another once resolved, and
+/// the scan, which follows no symlink, indexes the file only under the
+/// second. `infohash`'s own claims are not counted: they place its payload
+/// at the source until the rescan that follows a relocate, and one placing it
+/// at the destination would hold no byte the source does not.
+fn other_claimant(
+    pool: &PoolService,
+    infohash: &str,
+    path: &Path,
+) -> Result<Option<String>, String> {
+    let resolved = path
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok())
+        .zip(path.file_name())
+        .map(|(dir, name)| dir.join(name));
+    let mut spellings = Vec::new();
+    for (root_id, root) in pool.roots() {
+        let roots = [Some(root.clone()), root.canonicalize().ok()];
+        for root in roots.iter().flatten() {
+            for path in [Some(path), resolved.as_deref()].into_iter().flatten() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    spellings.push((*root_id, rel.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+    spellings.sort_unstable();
+    spellings.dedup();
+    if spellings.is_empty() {
+        return Err(
+            "it is under no managed root, so whether a torrent claims it is unknown".into(),
+        );
+    }
+    pool.with_store(|s| {
+        for (root_id, rel) in &spellings {
+            if let Some(other) = s
+                .claimants(*root_id, rel)?
+                .into_iter()
+                .find(|c| c != infohash)
+            {
+                return Ok(Some(other));
+            }
+        }
+        Ok(None)
+    })
+    .map_err(|e: torrentd_pool::model::PoolError| {
+        format!("whether another torrent claims it could not be read ({e})")
+    })
 }
 
 /// Whether the first `len` bytes of `copy` are those of `of` up to some point
