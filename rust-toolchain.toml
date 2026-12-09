@@ -3,8 +3,7 @@
 # backwards compatible, so a new release only adds syntax, lints and compiler
 # speed, and anything it does break (usually a new clippy lint) is fixed here
 # when it lands rather than avoided by pinning. Nothing needs bumping by hand.
-# `rust-version` in Cargo.toml is only the floor the workspace must still
-# compile on, which `mise run msrv` checks.
+# No `rust-version` is declared: an older compiler is not supported.
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy", "rust-src"]

@@ -2,7 +2,6 @@
 name = "torrentd-bench"
 version = "0.2.0"
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Layer 4 load harness for torrentd (alert throughput, memory scaling, startup time, pool scan/match/adopt preview at scale), held to budgets.toml."
