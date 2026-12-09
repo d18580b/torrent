@@ -1538,15 +1538,17 @@ fn a_shutdown_keeps_what_a_failed_move_left() {
 /// The source is looked at again just before the copy's unlink: one removed,
 /// replaced, truncated, written or touched once the comparison began keeps
 /// the copy, whose bytes may then be the only ones left of what was
-/// compared. Each change is made inside that window, from the claim lookup,
-/// which runs after the comparison and before the last looks. A source left
-/// alone lets the copy go.
+/// compared. So does one that cannot be looked at again at all, as when its
+/// directory is replaced by a file (ENOTDIR) or its disk fails (EIO): what
+/// the source now is, is unknown. Each change is made inside that window,
+/// from the claim lookup, which runs after the comparison and before the last
+/// looks. A source left alone lets the copy go.
 #[test]
 fn a_copy_is_kept_when_its_source_changes_before_the_unlink() {
     /// What is done to the source, how, and why the copy is kept for it.
     type Change = (&'static str, fn(&Path), &'static str);
     let changed = "the source's changed while it was being compared";
-    let changes: [Change; 6] = [
+    let changes: [Change; 7] = [
         ("left alone", |_| {}, ""),
         (
             "removed",
@@ -1594,10 +1596,22 @@ fn a_copy_is_kept_when_its_source_changes_before_the_unlink() {
             },
             changed,
         ),
+        // Its directory moved aside and a file put at its name: the source's
+        // path now leads through a file, and lstat(2) fails with ENOTDIR,
+        // an error other than its absence.
+        (
+            "its directory replaced by a file",
+            |of| {
+                let parent = of.parent().unwrap();
+                std::fs::rename(parent, parent.with_extension("aside")).unwrap();
+                std::fs::write(parent, [9; 10]).unwrap();
+            },
+            "the source's could not be looked at again (Not a directory (os error 20))",
+        ),
     ];
     for (what, change, why) in changes {
         let dir = tempfile::tempdir().unwrap();
-        let of = write(dir.path(), "of", 100);
+        let of = write(dir.path(), "source/of", 100);
         let copy = write(dir.path(), "copy", 100);
         let changing = |at: &Path| -> Result<Option<String>, String> {
             assert_eq!(at, copy);
