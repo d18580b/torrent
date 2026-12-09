@@ -4,25 +4,58 @@ use super::*;
 
 /// Issue #76's acceptance: a scan of a million files leaves the daemon
 /// responsive. While it runs, `/healthz` keeps answering 200, the systemd
-/// watchdog keeps being pinged, and every page of `/v1/pool/torrents` answers
-/// in under 200 ms.
+/// watchdog keeps being pinged, and no page of `/v1/pool/torrents` waits for
+/// the scan.
 ///
 /// Before, every pool read waited on the one index mutex the scan holds for
 /// its whole run, so a page answered only when the scan ended. The library
 /// is indexed by a first scan before the files exist, so the pages read
 /// during the second are a real library's, from the last committed index.
 ///
+/// What a page may take during the scan is measured in the same run rather
+/// than fixed, because a page's latency is the host's as much as the
+/// daemon's: a fixed 200 ms failed on a loaded host, though the scan adds
+/// next to nothing to a page on an idle host or under a steady CPU load
+/// (issue #857). Every page of the library is read the same way just before
+/// the scan, and each page during it must answer within `STALL_FACTOR` times
+/// the slowest of those, or within 200 ms where that is longer. A page that
+/// waits for the scan waits for nearly all of it, which is many times any
+/// page read before it.
+///
+/// The 200 ms floor keeps the old fixed check wherever the pages before the
+/// scan answer in under 20 ms, as they did in 19 of the 20 runs measured
+/// under CPU load: the budget is wider only for a host already slow before
+/// the scan. A page slowed only while the scan runs still fails, whether the
+/// scan or the host slowed it. The 464 and 477 ms pages issue #857 reports
+/// would still fail unless the slowest page before the scan took a tenth as
+/// long, which no run measured came near (23.8 ms at most), and what slowed
+/// them is not known (issue #886).
+///
 /// `TORRENTD_SCALE_FILES` sets the file count; a million when unset.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent and writes a million files; run with --ignored"]
 fn a_million_file_scan_leaves_the_daemon_responsive() {
+    // The tightest budget a page is held to, however quick the pages before
+    // the scan were.
     const PAGE_BUDGET: Duration = Duration::from_millis(200);
+    // How many times the slowest page before the scan a page during it may
+    // take.
+    const STALL_FACTOR: u32 = 10;
     const LIBRARY: usize = 2_000;
+    // Pages read before the scan: each page of the library once, at the pace
+    // of those read during it.
+    const BASELINE_PAGES: usize = LIBRARY / 100;
+    const PACE: Duration = Duration::from_millis(250);
     const WATCHDOG_USEC: u64 = 2_000_000;
     let files: usize = std::env::var("TORRENTD_SCALE_FILES")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1_000_000);
+    fn median(of: &[Duration]) -> Duration {
+        let mut sorted = of.to_vec();
+        sorted.sort_unstable();
+        sorted.get(sorted.len() / 2).copied().unwrap_or_default()
+    }
 
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path();
@@ -92,6 +125,10 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
             .env("NOTIFY_SOCKET", &sock_path)
             .env("WATCHDOG_USEC", WATCHDOG_USEC.to_string())
             .env_remove("WATCHDOG_PID")
+            // One runtime worker, as tokio gives a pod limited to one CPU: a
+            // scan run on the runtime then stalls every request, where on a
+            // worker per core here the others would answer for it.
+            .env("TOKIO_WORKER_THREADS", "1")
             .stdout(log.stdio())
             .stderr(log.stdio())
             .spawn()
@@ -116,6 +153,42 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
         std::fs::File::create(dir.join(format!("f{i}"))).unwrap();
     }
 
+    // One sample: `/healthz` answers 200, then the next page of the library
+    // is read, and how long it took is returned.
+    let mut cursor: Option<String> = None;
+    let mut read_page = |when: &str| -> Duration {
+        // A generous read timeout, so a slow answer fails on its measured
+        // latency rather than on a socket error.
+        let (code, body) = http_within(addr, "GET", "/healthz", Duration::from_secs(60));
+        assert_eq!(code, 200, "/healthz {when}: {body}");
+
+        let path = match &cursor {
+            Some(c) => format!("/v1/pool/torrents?limit=100&cursor={c}"),
+            None => "/v1/pool/torrents?limit=100".to_owned(),
+        };
+        let asked = Instant::now();
+        let (code, body) = http_within(addr, "GET", &path, Duration::from_secs(60));
+        let took = asked.elapsed();
+        assert_eq!(code, 200, "{path} {when}: {body}");
+        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(100), "{body}");
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        took
+    };
+
+    // The same pages, read the same way, by the same daemon on the same host
+    // with no scan running: what a page costs here and now, whatever else
+    // the host is doing.
+    let quiet: Vec<Duration> = (0..BASELINE_PAGES)
+        .map(|_| {
+            let took = read_page("before the scan");
+            std::thread::sleep(PACE);
+            took
+        })
+        .collect();
+    let quiet_slowest = quiet.iter().copied().max().unwrap_or_default();
+    let budget = PAGE_BUDGET.max(quiet_slowest * STALL_FACTOR);
+
     let scan = {
         let addr = addr.clone();
         std::thread::spawn(move || {
@@ -125,38 +198,24 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
         })
     };
 
-    let mut samples = 0usize;
-    let mut slowest = Duration::ZERO;
-    let mut cursor: Option<String> = None;
+    let mut during = Vec::new();
     let started = Instant::now();
     while !scan.is_finished() {
-        // A generous read timeout, so a slow answer fails on its measured
-        // latency rather than on a socket error.
-        let (code, body) = http_within(addr, "GET", "/healthz", Duration::from_secs(60));
-        assert_eq!(code, 200, "/healthz during the scan: {body}");
-
-        let path = match &cursor {
-            Some(c) => format!("/v1/pool/torrents?limit=100&cursor={c}"),
-            None => "/v1/pool/torrents?limit=100".to_owned(),
-        };
-        let asked = Instant::now();
-        let (code, body) = http_within(addr, "GET", &path, Duration::from_secs(60));
-        let took = asked.elapsed();
-        assert_eq!(code, 200, "{path} during the scan: {body}");
+        let took = read_page("during the scan");
         assert!(
-            took < PAGE_BUDGET,
-            "{path} took {took:?} during the scan, over {PAGE_BUDGET:?}",
+            took < budget,
+            "a page took {took:?} during the scan, over its budget of {budget:?}: \
+             {STALL_FACTOR} times the slowest of {BASELINE_PAGES} pages read before the scan \
+             ({quiet_slowest:?}, median {:?}), or {PAGE_BUDGET:?} where that is less",
+            median(&quiet),
         );
-        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(page["items"].as_array().map(Vec::len), Some(100), "{body}");
-        cursor = page["next_cursor"].as_str().map(str::to_owned);
-        slowest = slowest.max(took);
-        samples += 1;
-        std::thread::sleep(Duration::from_millis(250));
+        during.push(took);
+        std::thread::sleep(PACE);
     }
     let ((code, body), took) = scan.join().unwrap();
     assert_eq!(code, 200, "{body}");
     assert!(body.contains(&format!("\"files\":{files}")), "{body}");
+    let samples = during.len();
     assert!(
         samples >= 4,
         "the scan ended after {took:?}, too soon to have been observed ({samples} samples)",
@@ -165,18 +224,18 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
     // The watchdog kept being pinged throughout: no gap between pings across
     // the scan is longer than the interval systemd would kill the unit at.
     let pings = pings.lock().clone();
-    let during: Vec<Instant> = pings
+    let pinged: Vec<Instant> = pings
         .iter()
         .copied()
         .filter(|t| *t >= started && *t <= started + took)
         .collect();
     assert!(
-        during.len() >= 2,
+        pinged.len() >= 2,
         "{} watchdog pings during a {took:?} scan",
-        during.len()
+        pinged.len()
     );
     let mut edges = vec![started];
-    edges.extend(&during);
+    edges.extend(&pinged);
     edges.push(started + took);
     let widest = edges
         .windows(2)
@@ -188,8 +247,13 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
         "the watchdog went {widest:?} without a ping during the scan",
     );
     eprintln!(
-        "{files} files scanned in {took:?}; {samples} pages, slowest {slowest:?}; {} pings",
-        during.len()
+        "{files} files scanned in {took:?}; {samples} pages during it, median {:?}, slowest \
+         {:?}, budget {budget:?}; {BASELINE_PAGES} pages before it, median {:?}, slowest \
+         {quiet_slowest:?}; {} pings",
+        median(&during),
+        during.iter().copied().max().unwrap_or_default(),
+        median(&quiet),
+        pinged.len(),
     );
 
     sigterm(&child.0);
