@@ -210,17 +210,33 @@ touches nothing until it is applied.
   what libtorrent copied there: a regular file other than the source's, no
   longer than it, whose bytes are the source's up to some point and zero past
   it. With every copy gone and the payload still at the source, the plan can
-  be applied again. A file there that is not shown to be a copy, or that a
-  stop cut off before it was compared, is kept: the step's error counts the
+  be applied again. A copy is kept all the same where another torrent claims
+  it, as a rescan while the move ran can place one there, or where it has
+  another name, a hard link elsewhere. Last before each removal the step
+  looks at the source again: still at its path, the same file, with the size
+  and the modification and change times it had when the comparison began. A
+  source removed, replaced, written, truncated or touched since then keeps
+  the copy. A file there that is not shown to be a copy, or that a stop cut
+  off before it was compared, is kept too. The step's error counts the
   files kept, names the first 20 with why each was kept, and the log names
   every one. Remove them before applying the plan again, which otherwise
-  refuses a destination that already contains them. Where a file that was at
-  the source before the move is missing from it afterwards, nothing is
+  refuses a destination that already contains them. Where a file that was
+  at the source before the move is missing from it afterwards, nothing is
   removed and the outcome is unknown: the step stays `in_progress`, its
   error names the file, and the plan cannot be applied again. Find which of
   the source and the destination holds the complete payload, as for
   [a relocate the boot cannot settle](#after-a-crash), then rescan, discard
   the plan, and build a new one.
+
+  The step's looks at the source and at each copy are by path, and so is
+  each removal, and no look can be made one atomic step with the removal
+  after it. What another process does in the instants between the last look
+  and the removal is not seen: a source changed then, or a file swapped in
+  at the copy's name after the step last looked at it, which is removed in
+  its place. Nor, on a kernel without fine-grained file timestamps, is a
+  write to the source that keeps its size and lands within a clock tick of
+  the comparison's start. Keep other writers off a relocate's source and
+  destination until its plan has ended.
 - **`delete_orphans`** moves every unclaimed file under a root, or a subtree of
   one, into the trash. The `.<info-hash>.parts` file of a torrent in the
   library is not one of them: it is kept, wherever it is. Applying it is refused while a torrent the daemon owns
@@ -705,16 +721,18 @@ curl -s "localhost:8080/v1/pool/plans?status=applying" -H "Authorization: Bearer
   still there, and the new plan deletes only those.
 - A relocate the boot cannot settle is parked the same way, and the journal
   line `could not settle an interrupted relocate` says why. For example, its
-  payload is not whole in exactly one of the source and the destination, or
-  there is another torrent based at the source, a destination outside
-  every managed root, a torrent file list that could not be read, a torrent
-  whose profile did not load, a session that holds it somewhere else, a
-  `move_storage` or part-file carry that failed, or an fsync that failed
-  after the payload landed. Look at both and find which holds the complete
-  payload before removing anything: the destination may hold the only whole
-  copy, or a partial one. A new plan refuses to move onto a file already
-  there (`destination … already contains`), so once you know which copy is
-  complete, remove only the other before building it.
+  payload is not whole in exactly one of the source and the destination, as
+  after a kill while a failed move was removing its copies from the
+  destination: the source is whole, and the copies not yet removed are still
+  at the destination. Or there is another torrent based at the source, a
+  destination outside every managed root, a torrent file list that could not
+  be read, a torrent whose profile did not load, a session that holds it
+  somewhere else, a `move_storage` or part-file carry that failed, or an
+  fsync that failed after the payload landed. Look at both and find which
+  holds the complete payload before removing anything: the destination may
+  hold the only whole copy, or a partial one. A new plan refuses to move
+  onto a file already there (`destination … already contains`), so once you
+  know which copy is complete, remove only the other before building it.
 - There is no time limit on a move. One libtorrent has not reported on is
   waited for until it lands, a stop, or the torrent's removal, and every 10
   minutes the journal warns `libtorrent has reported no outcome of the
