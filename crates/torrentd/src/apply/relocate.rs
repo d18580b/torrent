@@ -299,6 +299,23 @@ type Claimant<'a> = &'a dyn Fn(&Path) -> Result<Option<String>, String>;
 /// bytes are compared). A scan while the move ran may have placed another
 /// torrent over it, and the bytes left at `of` are then the only ones that
 /// torrent has, under a claim that is not its own.
+///
+/// The comparison holds only while `of` does, and reading both files can
+/// take as long as the payload takes to read twice. So `of` is looked at
+/// again last, just before the unlink: still at its path, the same file, its
+/// size and its modification and change times what they were when the
+/// comparison began. A source removed, replaced, written, truncated or
+/// touched since then keeps the copy, whose bytes may be the only ones left
+/// of what was compared. The times are as fine as the kernel keeps them: one
+/// without fine-grained timestamps can stamp a write within a clock tick of
+/// the comparison's start with the times it already had, and a write that
+/// also keeps the size then goes unseen.
+///
+/// What remains is the instants between that look and the unlink. A check by
+/// path followed by an unlink by path cannot be made atomic, and `unlink(2)`
+/// removes a name, not a file it was shown: a change to the source in those
+/// instants, or a file swapped in at the copy's name after its own look, is
+/// not seen.
 fn remove_copy(
     of: &Path,
     copy: &Path,
@@ -348,6 +365,18 @@ fn remove_copy(
     }
     if now.nlink() > 1 {
         return kept(linked);
+    }
+    let stamp = |md: &std::fs::Metadata| {
+        let times = (md.mtime(), md.mtime_nsec(), md.ctime(), md.ctime_nsec());
+        (id(md), md.len(), times)
+    };
+    match of.symlink_metadata() {
+        Ok(now) if stamp(&now) == stamp(&of_md) => {}
+        Ok(_) => return kept("the source's changed while it was being compared"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return kept("the source's is no longer at its path")
+        }
+        Err(e) => return kept(&format!("the source's could not be looked at again ({e})")),
     }
     std::fs::remove_file(copy)
 }

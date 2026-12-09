@@ -1535,6 +1535,89 @@ fn a_shutdown_keeps_what_a_failed_move_left() {
     assert!(copy.exists() && of.exists());
 }
 
+/// The source is looked at again just before the copy's unlink: one removed,
+/// replaced, truncated, written or touched once the comparison began keeps
+/// the copy, whose bytes may then be the only ones left of what was
+/// compared. Each change is made inside that window, from the claim lookup,
+/// which runs after the comparison and before the last looks. A source left
+/// alone lets the copy go.
+#[test]
+fn a_copy_is_kept_when_its_source_changes_before_the_unlink() {
+    let changed = "the source's changed while it was being compared";
+    let changes: [(&str, fn(&Path), &str); 6] = [
+        ("left alone", |_| {}, ""),
+        (
+            "removed",
+            |of| std::fs::remove_file(of).unwrap(),
+            "the source's is no longer at its path",
+        ),
+        (
+            "replaced",
+            |of| {
+                let new = of.with_extension("new");
+                std::fs::write(&new, [7; 100]).unwrap();
+                std::fs::rename(&new, of).unwrap();
+            },
+            changed,
+        ),
+        (
+            "truncated",
+            |of| {
+                let f = std::fs::OpenOptions::new().write(true).open(of).unwrap();
+                f.set_len(40).unwrap();
+            },
+            changed,
+        ),
+        (
+            "rewritten",
+            |of| {
+                std::os::unix::fs::FileExt::write_all_at(
+                    &std::fs::OpenOptions::new().write(true).open(of).unwrap(),
+                    &[8; 100],
+                    0,
+                )
+                .unwrap()
+            },
+            changed,
+        ),
+        // Bytes and modification time as they were, as `touch -r` or
+        // `cp -p` leave them: the change time alone says.
+        (
+            "rewritten, its mtime put back",
+            |of| {
+                let mtime = std::fs::metadata(of).unwrap().modified().unwrap();
+                std::fs::write(of, [7; 100]).unwrap();
+                let f = std::fs::File::options().write(true).open(of).unwrap();
+                f.set_modified(mtime).unwrap();
+            },
+            changed,
+        ),
+    ];
+    for (what, change, why) in changes {
+        let dir = tempfile::tempdir().unwrap();
+        let of = write(dir.path(), "of", 100);
+        let copy = write(dir.path(), "copy", 100);
+        let changing = |at: &Path| -> Result<Option<String>, String> {
+            assert_eq!(at, copy);
+            // Past a tick of the clock the kernel stamps times from, which
+            // may be coarse: a change inside the tick the source was looked
+            // at in can carry the times it already had.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            change(&of);
+            Ok(None)
+        };
+        let removed = remove_copy(&of, &copy, &changing, &|| false);
+        if why.is_empty() {
+            removed.unwrap();
+            assert!(!copy.exists(), "{what}: the copy was kept");
+            continue;
+        }
+        let e = removed.unwrap_err();
+        assert_eq!(e.to_string(), why, "{what}");
+        assert_eq!(std::fs::read(&copy).unwrap(), [7; 100], "{what}");
+    }
+}
+
 /// libtorrent ignores a rename it cannot undo: a file that is no longer at
 /// the source is an unknown outcome, never `failed`, and what is at the
 /// destination may be all there is of it.
