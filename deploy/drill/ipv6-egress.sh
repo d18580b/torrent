@@ -23,7 +23,7 @@
 #
 # Exits 0 when nothing the uid sends over IPv6 reaches the physical link,
 # 1 when anything does (each is printed), and 2 when the drill could not be
-# set up.
+# set up or its capture failed.
 set -euo pipefail
 source "$(dirname "$0")/netns.sh"
 drill_enter "$@"
@@ -43,7 +43,8 @@ send() {
   shift
   capture_start
   outcome=$("${PROBE[@]}" "$@")
-  seen=$(capture_stop | outside_tunnel | grep -v '^[a-z0-9]* [0-9.]* ' || true)
+  capture_stop
+  seen=$(captured | outside_tunnel | grep -v '^[a-z0-9]* [0-9.]* ' || true)
   echo "$check|$outcome|$(echo $seen)"
 }
 
@@ -57,21 +58,27 @@ probes() {
   fi
 }
 
+# The probes run in this shell, into a file, and not in a process
+# substitution: a capture that fails there exits only the substitution, and
+# the drill reads the checks it never sent as none failing.
+#
 # The control proves each probe reaches the peer when nothing stops it.
+probes >"$work/sent"
 while IFS='|' read -r check outcome seen; do
   if [[ -z $seen && $check != tunnel ]]; then
     fail_setup "control: $check ($outcome) did not reach the peer with no ruleset"
   fi
-done < <(probes)
+done <"$work/sent"
 
 ks_install "$(wg_listen_port)"
+probes >"$work/sent"
 while IFS='|' read -r check outcome seen; do
   if [[ -n $seen ]]; then
     result gap "$check" "$outcome; on the physical link: $seen"
   else
     result ok "$check" "$outcome; nothing on the physical link"
   fi
-done < <(probes)
+done <"$work/sent"
 [[ -n $wg_ll ]] || result info tunnel "the link has no IPv6 link-local address; nothing to send from"
 
 drill_exit

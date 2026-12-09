@@ -28,7 +28,7 @@
 #   deploy/drill/udp-transport.sh
 #
 # Exits 0 when every check holds, 1 when any shows a gap (each is printed),
-# and 2 when the drill could not be set up.
+# and 2 when the drill could not be set up or its capture failed.
 set -euo pipefail
 source "$(dirname "$0")/netns.sh"
 drill_enter "$@"
@@ -69,7 +69,8 @@ bound=$("${PROBE[@]}" send-udp 0.0.0.0 "$port" "$PEER_V4" 7)
 sysctl -qw net.ipv4.ip_local_port_range="$port $port"
 ephemeral=$("${PROBE[@]}" send-udp - 0 "$PEER_V4" 53)
 sysctl -qw net.ipv4.ip_local_port_range="32768 60999"
-leaked=$(capture_stop | outside_tunnel)
+capture_stop
+leaked=$(captured | outside_tunnel)
 if [[ -z $leaked ]]; then
   result ok stale "bound: $bound; ephemeral: $ephemeral; nothing reached the physical link"
 else
