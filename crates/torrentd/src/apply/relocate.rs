@@ -387,11 +387,13 @@ fn remove_copy(
 /// Claims are by path, in the index's spelling of it: under the root as
 /// configured, and with the directories above the file resolved, since the
 /// scan indexes a file under the directories it is really in and a
-/// destination may reach them through a symlink. Every root the path is
-/// under is asked, as roots may nest. `infohash`'s own claims are not
-/// counted: they place its payload at the source until the rescan that
-/// follows a relocate, and one placing it at the destination would hold no
-/// byte the source does not.
+/// destination may reach them through a symlink. Every root a spelling is
+/// under is asked: roots do not nest, but a path reached through a symlink
+/// can be under one root as configured and under another once resolved, and
+/// the scan, which follows no symlink, indexes the file only under the
+/// second. `infohash`'s own claims are not counted: they place its payload
+/// at the source until the rescan that follows a relocate, and one placing it
+/// at the destination would hold no byte the source does not.
 fn other_claimant(
     pool: &PoolService,
     infohash: &str,
