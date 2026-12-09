@@ -22,6 +22,13 @@ use super::*;
 /// waits for the scan waits for nearly all of it, which is many times any
 /// page read before it.
 ///
+/// The 200 ms floor keeps the old fixed check wherever the pages before the
+/// scan answer in under 20 ms, as they did in 19 of the 20 runs measured
+/// under CPU load: the budget is wider only for a host already slow before
+/// the scan. A page slowed only while the scan runs still fails, whether the
+/// scan or the host slowed it. The 464 and 477 ms pages issue #857 reports
+/// were of that kind, and what slowed them is not known (issue #886).
+///
 /// `TORRENTD_SCALE_FILES` sets the file count; a million when unset.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent and writes a million files; run with --ignored"]
