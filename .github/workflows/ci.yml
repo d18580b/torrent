@@ -400,6 +400,7 @@ jobs:
       # than the tests above: each in a private namespace of its own. Every
       # one runs whatever the ones before it said, so a failure hides none.
       # The cleanup they share comes first: it decides their exit statuses.
+      # The capture test follows the drills it runs with a broken capture.
       - if: ${{ !cancelled() }}
         run: mise run drill-cleanup-test
       - if: ${{ !cancelled() }}
@@ -408,6 +409,8 @@ jobs:
         run: mise run drill-listener-replies
       - if: ${{ !cancelled() }}
         run: mise run drill-ipv6-egress
+      - if: ${{ !cancelled() }}
+        run: mise run drill-capture-test
       - if: ${{ !cancelled() }}
         run: mise run drill-natpmp-fence
 
