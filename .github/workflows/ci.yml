@@ -268,21 +268,27 @@ jobs:
         with:
           path: ${{ env.LIBTORRENT_SYS_CACHE_DIR }}
 
-      # Layer 3: real daemon + libtorrent, driven over HTTP.
-      - run: mise run test-lifecycle
-      - run: mise run test-daemon
-      - run: mise run test-torrentctl
-
-      # The upgrade from v0.2.0: the release's binary makes state, and this
-      # build boots on it. Its overlayfs test mounts in a user namespace of
-      # its own, which Ubuntu 24.04's AppArmor refuses until this is lifted
-      # (the vpn-netns job says more); TORRENTD_REQUIRE_USERNS makes a
-      # namespace that still cannot be made a failure, not a skip.
+      # The daemon suite's full-target relocate test mounts a small tmpfs in
+      # a user and mount namespace of its own, as the upgrade's overlayfs test
+      # below mounts overlayfs, and Ubuntu 24.04's AppArmor refuses both until
+      # this is lifted (the vpn-netns job says more). TORRENTD_REQUIRE_USERNS
+      # makes a namespace that still cannot be made a failure of each, not a
+      # skip that passes.
       - name: Allow unprivileged user namespaces
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+
+      # Layer 3: real daemon + libtorrent, driven over HTTP.
+      - run: mise run test-lifecycle
+      - run: mise run test-daemon
+        env:
+          TORRENTD_REQUIRE_USERNS: '1'
+      - run: mise run test-torrentctl
+
+      # The upgrade from v0.2.0: the release's binary makes state, and this
+      # build boots on it.
       - run: mise run test-upgrade
         env:
           TORRENTD_REQUIRE_USERNS: '1'
