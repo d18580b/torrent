@@ -226,8 +226,10 @@ Requires `allow_mutations = true`. A mistake here destroys data, so:
   reorganisation silently resumed. Startup re-drives what it safely can and
   parks the rest as `failed`, where you can inspect and discard it.
 - **Adopted payload moves through libtorrent** (`move_storage`), and the step
-  is not complete until libtorrent confirms it — the torrent keeps seeding
-  across the move.
+  is not complete until libtorrent confirms it. Its peers stay connected, but
+  libtorrent holds its reads while the files move, so it uploads nothing
+  until the move ends: a rename within one filesystem pauses it for as long
+  as the renames take, and a copy to another filesystem for the whole copy.
 - **Hard refusals**, re-checked at apply time and not merely at plan time: a
   file two torrents claim, payload that changed since the scan, a destination
   that already exists, a directory holding anything but that torrent's own
