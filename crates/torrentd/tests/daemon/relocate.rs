@@ -597,13 +597,17 @@ fn a_relocate_across_filesystems_copies_every_file() {
 
 /// Set in the re-run that is inside the namespace.
 const IN_NAMESPACE: &str = "TORRENTD_TEST_RELOCATE_NAMESPACE";
+/// Set to `1` where a host that cannot make the namespace fails the test, as
+/// it is for the upgrade suite's overlayfs test.
+const REQUIRE_USERNS: &str = "TORRENTD_REQUIRE_USERNS";
 
 /// Re-run `test` in a user and mount namespace, so it can mount a filesystem
 /// nothing outside it sees, and fail with its output if it fails. Returns
 /// `true` in the re-run, where the test body runs.
 ///
 /// Ubuntu's AppArmor can deny an unprivileged namespace its capabilities.
-/// Only where the kernel says it does is the test skipped, saying so.
+/// Only where the kernel says it does is the test skipped, saying so, and
+/// with `TORRENTD_REQUIRE_USERNS=1`, which CI sets, it fails there instead.
 fn in_mount_namespace(test: &str) -> bool {
     if std::env::var_os(IN_NAMESPACE).is_some() {
         return true;
@@ -611,6 +615,11 @@ fn in_mount_namespace(test: &str) -> bool {
     let restricted =
         std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns");
     if restricted.is_ok_and(|v| v.trim() == "1") {
+        assert!(
+            std::env::var(REQUIRE_USERNS).as_deref() != Ok("1"),
+            "{test}: {REQUIRE_USERNS}=1, and AppArmor keeps this user from mounting in a \
+             namespace; `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` lifts it"
+        );
         eprintln!("{test}: SKIPPED, AppArmor keeps this user from mounting in a namespace");
         return false;
     }
