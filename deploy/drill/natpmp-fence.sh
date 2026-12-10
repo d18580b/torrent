@@ -16,8 +16,8 @@
 # falls: the daemon runs the host's `ip` through a wrapper that holds the
 # poll's route lookup until the gateway sees the next renewal begin, then
 # gives the kernel's own answer. The drill reads what the renewal did once the
-# gateway answered: rebound the session and reannounced (a gap), or left it
-# alone. Where the fence lands between two renewals all the same there is
+# gateway answered: rebound the session and reannounced (a gap), or logged
+# that it held the new port because the profile was fenced (a pass). Where the fence lands between two renewals all the same there is
 # nothing to judge, so the drill restores the rule, sets the profile online
 # again, and tries again, up to ATTEMPTS times.
 #
@@ -39,10 +39,13 @@
 # as a miss, never as a gap; only a rebind preceded by an exchange answered
 # after the fence is `rebound`.
 #
-# Exits 0 when a fence landed inside a renewal and that renewal rebound
-# nothing, 1 when a renewal answered after the fence rebound the fenced
-# profile, 2 when the drill could not be set up, and 3 when no fence landed
-# inside a renewal.
+# Exits 0 when a fence landed inside a renewal and the daemon logged that it
+# held the renewal's answer (`hit held`), 1 when a renewal answered after the
+# fence rebound the fenced profile, or when a fence landed inside a renewal and
+# the daemon logged neither a rebind nor a hold for its answer (`hit none`, or
+# `hit prior-rebound`: a renewal client that gave up, or a daemon that died
+# after the fence), 2 when the drill could not be set up, and 3 when no fence
+# landed inside a renewal.
 set -euo pipefail
 source "$(dirname "$0")/netns.sh"
 daemon=$(realpath "${1:-target/debug/torrentd}")
@@ -157,8 +160,15 @@ for attempt in $(seq "$attempts"); do
     "hit rebound"*)
       result gap fence "a renewal on the wire when the profile was fenced rebound it: $verdict"
       drill_exit ;;
+    "hit held"*)
+      result ok fence "a renewal on the wire when the profile was fenced was held: $verdict"
+      drill_exit ;;
     "hit "*)
-      result ok fence "a renewal on the wire when the profile was fenced left it alone: $verdict"
+      # Nothing says the answer was refused: the renewal client may have given
+      # up, or the daemon died after the fence.
+      alive=running
+      kill -0 "$daemon_pid" 2>/dev/null || alive=exited
+      result gap fence "a renewal on the wire when the profile was fenced was neither held nor rebound (daemon $alive): $verdict"
       drill_exit ;;
     "miss rebound"*)
       result gap fence "a renewal answered after the fence rebound the profile: $verdict"
