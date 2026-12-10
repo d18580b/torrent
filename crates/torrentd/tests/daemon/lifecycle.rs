@@ -8,6 +8,12 @@ use super::*;
 /// the observable half of that drain on a host profile; the kill switch and
 /// tunnel teardown that follow it in the same fall-through need a VPN and are
 /// not reachable here.
+///
+/// The bind fails moments after the session starts, while its DHT is still
+/// looking its bootstrap node up through the host's resolver, and closing the
+/// session waits for that lookup. So the exit is allowed the teardown's own
+/// allowance (60 s) and the boot before it, not a bound a slow resolver
+/// outruns: with one that never answered, the exit came 30 s after the bind.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
 fn daemon_http_bind_failure_still_drains() {
@@ -15,10 +21,10 @@ fn daemon_http_bind_failure_still_drains() {
     let addr = occupied.local_addr().unwrap().to_string();
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
-    let mut child = spawn_daemon(p, free_port(), &addr);
+    let mut child = spawn_dht_daemon(p, free_port(), &addr);
 
-    let status = wait_exit(&mut child, Duration::from_secs(30))
-        .expect("daemon did not exit within 30s of failing to bind its HTTP listener");
+    let status = wait_exit(&mut child, Duration::from_secs(90))
+        .expect("daemon did not exit within 90s of failing to bind its HTTP listener");
     assert_eq!(status.code(), Some(70), "bind failure must exit 70");
     assert!(
         p.join(format!("session_state-{PROFILE}.dat")).exists(),
@@ -240,7 +246,7 @@ fn daemon_graceful_shutdown_under_load() {
     let addr = addr.as_str();
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
-    let mut child = spawn_daemon(p, free_port(), addr);
+    let mut child = spawn_dht_daemon(p, free_port(), addr);
 
     wait_healthy(addr);
 

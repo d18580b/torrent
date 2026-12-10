@@ -150,9 +150,11 @@ for attempt in $(seq "$attempts"); do
       result ok fence "a renewal on the wire when the profile was fenced left it alone: $verdict"
       drill_exit ;;
     "miss rebound"*)
-      result gap fence "a renewal after the fence rebound the profile: $verdict"
+      result gap fence "a renewal answered after the fence rebound the profile: $verdict"
       drill_exit ;;
   esac
+  # A miss: nothing rebound, or only a renewal answered before the fence
+  # (`prior-rebound`), whose rebind was already under way when it landed.
   # Between renewals: put the routing back, lift the fence, try again.
   ip -4 rule add from "$WG_ADDR" lookup "$table"
   python3 -I -c 'import sys, urllib.request as u
