@@ -43,6 +43,48 @@ fn a_configured_allowed_host_is_answered_and_another_is_refused() {
     assert_exits_zero(&mut child, Duration::from_secs(30));
 }
 
+/// `torrentd openapi` prints, and with `--out` writes, the document a running
+/// daemon serves at `GET /v1/openapi.json`, byte for byte: the one CI
+/// commits as `docs/api/openapi.json` and the one clients are generated from.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn the_openapi_subcommand_prints_and_writes_the_document_the_daemon_serves() {
+    let addr = free_http();
+    let addr = addr.as_str();
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let daemon = Running(spawn_daemon(p, free_port(), addr));
+    wait_healthy(addr);
+    let (code, served) = http(addr, "GET", "/v1/openapi.json", None);
+    assert_eq!(code, 200, "{served}");
+    daemon.stop();
+    let doc: serde_json::Value = serde_json::from_str(&served).expect("the served document");
+    assert!(doc["openapi"].is_string(), "not an OpenAPI document");
+    assert!(doc["paths"]["/v1/torrents"].is_object(), "no /v1/torrents");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_torrentd"))
+        .arg("openapi")
+        .output()
+        .expect("run torrentd openapi");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout) == served,
+        "stdout is not the served document"
+    );
+
+    let written = p.join("openapi.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_torrentd"))
+        .arg("openapi")
+        .arg("--out")
+        .arg(&written)
+        .output()
+        .expect("run torrentd openapi --out");
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "--out writes nothing to stdout");
+    let file = std::fs::read_to_string(&written).expect("--out wrote the file");
+    assert!(file == served, "the file is not the served document");
+}
+
 /// Point a kubelet-style config directory at a new version of the file, the
 /// way kubelet updates a mounted ConfigMap: write `..<to>/torrentd.toml`,
 /// point `..data_tmp` at it, rename that over `..data`, remove `..<from>`.
@@ -232,6 +274,18 @@ fn the_first_scrape_holds_every_series_present_from_boot() {
             "{task} is supervised from boot:\n{metrics}"
         );
     }
+    // Every task a healthy daemon started is up: `task_up == 0` is what the
+    // task-down alert fires on. The port-forward monitor has no lease to
+    // renew on a host profile, so it is not started and has no series.
+    let down: Vec<&str> = metrics
+        .lines()
+        .filter(|l| l.starts_with("torrentd_task_up{") && l.ends_with(" 0"))
+        .collect();
+    assert!(down.is_empty(), "tasks down on a healthy daemon: {down:?}");
+    assert!(
+        !metrics.contains("task=\"port_forward_monitor\""),
+        "a host profile has no port-forward monitor:\n{metrics}"
+    );
 
     // A reload that cannot parse the file keeps the old settings and says so
     // in a series an alert can read, not only in the journal.

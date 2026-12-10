@@ -88,6 +88,14 @@ fn a_migrated_registry_naming_an_unconfigured_profile_refuses_to_start() {
         err.contains("DELETE FROM assignment WHERE profile_id IN ('default')"),
         "and the statement that clears those rows: {err}"
     );
+    // These entries came from the JSON file, which the import renamed: it
+    // is named as where they came from, and as the file not to edit.
+    assert!(
+        err.contains("they were imported from")
+            && err.contains("slot_assignments.json.imported")
+            && err.contains("editing that file will not help"),
+        "must say the entries were imported, and from which file: {err}"
+    );
 
     // And it must not have been a silent success followed by a crash: nothing
     // should have been loaded.
@@ -524,6 +532,19 @@ fn the_reconciliation_warning_names_both_registry_files() {
             && warning.contains("slot_assignments.json.imported"),
         "and the file these entries were imported from, where it now is: {warning}",
     );
+    // And the directories the profile's scans searched, which are its own
+    // partitions of the shared roots, not the roots: pointing an override at
+    // the old files is the remedy, so a wrong directory sends the operator
+    // to the wrong place.
+    for (key, root) in [("resume_dir", "resume"), ("torrent_dir", "torrents")] {
+        let searched = p.join(root).join(PROFILE);
+        let searched = searched.canonicalize().unwrap_or(searched);
+        assert!(
+            warning.contains(&format!("\"{key}\":\"{}\"", searched.display())),
+            "must name the {key} the scan searched, {}: {warning}",
+            searched.display()
+        );
+    }
 
     // The import happened once: the JSON is moved aside and a second boot
     // reads the database alone, still holding both entries — which is why
@@ -746,4 +767,182 @@ fn a_sighup_applies_connections_limit_to_the_live_session() {
 
     sigterm(&child.0);
     assert_exits_zero(&mut child.0, Duration::from_secs(30));
+}
+
+/// Set in the re-run that is inside the namespace.
+const IN_NET_NAMESPACE: &str = "TORRENTD_TEST_BOOT_NET_NAMESPACE";
+/// Set to `1` where a host that cannot make the namespace fails the test, as
+/// it does for the relocate suite's mount namespace.
+const REQUIRE_USERNS: &str = "TORRENTD_REQUIRE_USERNS";
+
+/// Re-run `test` as root of a new user and network namespace, where it may
+/// change nftables and nothing outside sees it, and fail with its output if it
+/// fails. Returns `true` in the re-run, where the test body runs, with the
+/// namespace's loopback up.
+///
+/// Where AppArmor denies an unprivileged namespace its capabilities, or there
+/// is no `unshare` or no `nft`, the test is skipped, saying so; with
+/// `TORRENTD_REQUIRE_USERNS=1`, which CI sets, it fails there instead.
+fn in_net_namespace(test: &str) -> bool {
+    if std::env::var_os(IN_NET_NAMESPACE).is_some() {
+        let up = Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .expect("run ip");
+        assert!(up.success(), "could not bring the namespace's loopback up");
+        return true;
+    }
+    let required = std::env::var(REQUIRE_USERNS).as_deref() == Ok("1");
+    let restricted =
+        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns");
+    let usable = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--net", "--", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if restricted.is_ok_and(|v| v.trim() == "1") || !usable {
+        assert!(
+            !required,
+            "{test}: {REQUIRE_USERNS}=1, and this host cannot make a user and network namespace \
+             (no unshare, or `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`)"
+        );
+        eprintln!("{test}: SKIPPED, this host cannot make a user and network namespace");
+        return false;
+    }
+    let has_nft = Command::new("nft")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_nft {
+        assert!(
+            !required,
+            "{test}: {REQUIRE_USERNS}=1, and this host has no `nft` (install nftables)"
+        );
+        eprintln!("{test}: SKIPPED, this host has no `nft`");
+        return false;
+    }
+    let out = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--net", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            test,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(IN_NET_NAMESPACE, "1")
+        .output()
+        .expect("run unshare");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "{test} failed in its namespace:\n{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+/// The tables `nft list tables` names.
+fn nft_tables() -> String {
+    let out = Command::new("nft")
+        .args(["list", "tables"])
+        .output()
+        .expect("run nft");
+    assert!(out.status.success(), "nft list tables: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A kill-switch table an earlier run left behind is removed by a boot with
+/// `network_kill_switch` off, before the session opens a socket: with the
+/// switch off nothing else would ever remove it, and it goes on dropping this
+/// uid's traffic outside the tunnels, which here is all of it. A table of
+/// another uid's is not this daemon's to touch and stays.
+#[test]
+#[ignore = "spawns the real daemon in a user and network namespace; run with --ignored"]
+fn a_boot_without_the_kill_switch_removes_a_stale_kill_switch_table() {
+    if !in_net_namespace("boot::a_boot_without_the_kill_switch_removes_a_stale_kill_switch_table") {
+        return;
+    }
+    // Root of the namespace, so the daemon's table is `torrentd_ks_0`.
+    for table in ["torrentd_ks_0", "torrentd_ks_4242"] {
+        let added = Command::new("nft")
+            .args(["add", "table", "inet", table])
+            .status()
+            .expect("run nft");
+        assert!(added.success(), "could not add table {table}");
+    }
+
+    let addr = free_http();
+    let addr = addr.as_str();
+    let dir = tempfile::tempdir().unwrap();
+    let log = DaemonLog::new(dir.path());
+    let cfg = write_config(dir.path(), free_port(), addr);
+    let daemon = Running(
+        Command::new(env!("CARGO_BIN_EXE_torrentd"))
+            .arg("--config")
+            .arg(&cfg)
+            .stdout(log.stdio())
+            .stderr(log.stdio())
+            .spawn()
+            .expect("spawn daemon"),
+    );
+    wait_healthy(addr);
+    let tables = nft_tables();
+    daemon.stop();
+
+    assert!(
+        !tables.contains("torrentd_ks_0\n"),
+        "the stale table outlived the boot:\n{tables}"
+    );
+    assert!(
+        tables.contains("torrentd_ks_4242\n"),
+        "another uid's table was removed:\n{tables}"
+    );
+    let said = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap();
+    assert!(
+        said.contains("removed a stale network kill-switch table"),
+        "the removal is reported: {said}"
+    );
+}
+
+/// A daemon with one profile whose listen socket cannot be opened has nothing
+/// left that listens, so the failure stops it, non-zero, for the unit to
+/// restart, rather than leaving it up and healthy and seeding nothing.
+///
+/// The profile listens on an address of TEST-NET-1, which no interface here
+/// holds, so the bind fails on every port libtorrent tries. A port that is
+/// merely taken would not do: libtorrent moves to the next one up.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_sole_profile_that_cannot_listen_stops_the_daemon_with_exit_70() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = DaemonLog::new(dir.path());
+    let port = free_port();
+    let cfg = write_config(dir.path(), port, &free_http());
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let unheld = text.replace(
+        &format!("\"127.0.0.1:{port}\""),
+        &format!("\"192.0.2.1:{port}\""),
+    );
+    assert_ne!(unheld, text, "write_config listens on loopback");
+    std::fs::write(&cfg, unheld).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torrentd"))
+        .arg("--config")
+        .arg(&cfg)
+        .stdout(log.stdio())
+        .stderr(log.stdio())
+        .spawn()
+        .expect("spawn daemon");
+    let status = wait_exit(&mut child, Duration::from_secs(60))
+        .expect("the daemon kept running with no listen socket");
+    assert_eq!(
+        status.code(),
+        Some(70),
+        "a listen failure that leaves nothing listening exits 70"
+    );
+    let said = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap();
+    assert!(
+        said.contains("exiting non-zero: listen socket failed"),
+        "and says why: {said}"
+    );
 }

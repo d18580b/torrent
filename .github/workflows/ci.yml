@@ -262,6 +262,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           system-deps: 'true'
+          # nftables for the daemon suite's stale kill-switch table test,
+          # which TORRENTD_REQUIRE_USERNS fails rather than skips without it.
+          extra-packages: nftables
           cache-prefix: cargo-integration
 
       - uses: ./.github/actions/native-cache

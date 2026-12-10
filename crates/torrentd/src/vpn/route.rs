@@ -349,6 +349,117 @@ mod tests {
         );
     }
 
+    /// Set in the re-run that is inside the namespace.
+    const IN_NAMESPACE: &str = "TORRENTD_TEST_ROUTE_NETNS";
+    /// Set to `1` where skipping for want of a namespace is a failure.
+    const REQUIRE_NETNS: &str = "TORRENTD_REQUIRE_NETNS";
+
+    /// `ip rule list` of `fam` for `table`, as `ip` prints it.
+    fn rules(fam: &str, table: u32) -> String {
+        let out = std::process::Command::new("ip")
+            .args([fam, "rule", "list", "table", &table.to_string()])
+            .output()
+            .expect("run ip");
+        assert!(out.status.success(), "ip {fam} rule list: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Run `ip` with `args` in this namespace, failing the test if it fails.
+    fn ip(args: &[&str]) {
+        let out = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .expect("run ip");
+        assert!(out.status.success(), "ip {args:?}: {out:?}");
+    }
+
+    /// The teardown's [`remove`] deletes every rule a link's table has, in
+    /// both families and however many there are, and no other table's:
+    /// left behind, a rule sends a source address the next link of that
+    /// address holds into a table nothing routes from, or a stale tunnel's.
+    ///
+    /// Against the kernel, in a user and network namespace this test makes
+    /// by re-running itself under `unshare`. Where the host cannot make one
+    /// it is skipped, saying so, and with `TORRENTD_REQUIRE_NETNS=1` (the
+    /// tunnel mutants suite sets it) it fails instead.
+    #[test]
+    fn remove_deletes_every_rule_of_its_table_and_no_other() {
+        const TEST: &str = "vpn::route::tests::remove_deletes_every_rule_of_its_table_and_no_other";
+        let (table, other) = (TABLE_BASE + 4242, TABLE_BASE + 4243);
+        if std::env::var_os(IN_NAMESPACE).is_none() {
+            let out = std::process::Command::new("unshare")
+                .args(["--user", "--map-root-user", "--net", "--"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(IN_NAMESPACE, "1")
+                .output();
+            let said = match out {
+                Ok(out) if out.status.success() => {
+                    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+                    assert!(said.contains("1 passed"), "{TEST} ran nothing:\n{said}");
+                    return;
+                }
+                Ok(out) => format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                Err(e) => format!("cannot run unshare: {e}"),
+            };
+            // A failure of the test itself, as opposed to of the namespace,
+            // fails here wherever it ran.
+            assert!(
+                !said.contains("panicked"),
+                "{TEST} failed in its namespace:\n{said}"
+            );
+            assert!(
+                std::env::var(REQUIRE_NETNS).as_deref() != Ok("1"),
+                "{REQUIRE_NETNS}=1 and no network namespace: {said}"
+            );
+            eprintln!("{TEST}: SKIPPED, no network namespace: {said}");
+            return;
+        }
+
+        for from in ["10.9.9.1", "10.9.9.2", "10.9.9.3"] {
+            ip(&[
+                "-4",
+                "rule",
+                "add",
+                "from",
+                from,
+                "table",
+                &table.to_string(),
+            ]);
+        }
+        ip(&[
+            "-4",
+            "rule",
+            "add",
+            "from",
+            "10.9.9.4",
+            "table",
+            &other.to_string(),
+        ]);
+        // IPv6 only where the namespace has it.
+        let v6 = std::process::Command::new("ip")
+            .args(["-6", "rule", "add", "from", "fd00::9", "table"])
+            .arg(table.to_string())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(rules("-4", table).contains("10.9.9.3"), "the rules are in");
+
+        remove(table);
+
+        assert_eq!(rules("-4", table).trim(), "", "an IPv4 rule outlived it");
+        if v6 {
+            assert_eq!(rules("-6", table).trim(), "", "an IPv6 rule outlived it");
+        }
+        assert!(
+            rules("-4", other).contains("10.9.9.4"),
+            "another table's rule went with it"
+        );
+    }
+
     /// `ip -6 route get`'s answer once the tunnel's `ip -6 rule` is gone:
     /// the lookup falls through to the main table's router-advertised route.
     #[test]
