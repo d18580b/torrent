@@ -505,7 +505,8 @@ run = "untt --strict deploy/helm/torrentd"
 # loaded), or /dev/kvm and qemu, for the lima guest run.sh then starts
 # itself (K8S_TEST_VM=1 forces it, 0 forbids it). deploy/k8s-test/run.sh
 # lists every check. CI's k8s job passes the container job's saved image as the
-# archive; without one the image is taken from podman's or docker's store.
+# archive; without one the image is taken from the host's podman or docker
+# store, also where the cluster runs in the lima guest.
 [tasks.test-k8s]
 description = "Install the Helm chart on k3s (k3d) and check probes, metrics, seeding, DNS, egress, restart and reload"
 usage = '''

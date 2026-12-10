@@ -5,7 +5,9 @@
 #
 # IMAGE defaults to localhost/torrentd:dev, which `mise run container` builds,
 # and is loaded into the cluster from ARCHIVE (a `podman save` or `docker
-# save` tarball) where one is given, else from podman's or docker's store.
+# save` tarball) where one is given, else from podman's or docker's store on
+# the host, which is saved to an archive first where the cluster runs in the
+# lima guest below.
 # Run as `mise run test-k8s`; CI's k8s job runs it on the image the container
 # job built.
 #
@@ -323,6 +325,8 @@ if [ -n "$use_vm" ]; then
     vm_started=1
     limactl start --tty=false --timeout=20m "$vm"
   fi
+  # The host's own docker, whose store may hold the image.
+  host_docker_host=${DOCKER_HOST:-}
   export DOCKER_HOST=unix://$vm_home/$vm/sock/docker.sock
   # A DOCKER_SOCK set for the host's runtime names nothing in the guest.
   unset DOCKER_SOCK
@@ -441,8 +445,23 @@ if [ -n "$archive" ]; then
 elif command -v podman >/dev/null && podman image exists "$image"; then
   podman save --format docker-archive -o "$tmp/image.tar" "$image"
   k3d image import "$tmp/image.tar" -c "$cluster"
-else
+elif [ -z "$use_vm" ]; then
   k3d image import "$image" -c "$cluster"
+else
+  # k3d would look for the image in the guest's docker, which holds none:
+  # take it from the host's docker store, as k3d does where it runs there.
+  host_docker() {
+    if [ -n "$host_docker_host" ]; then
+      DOCKER_HOST=$host_docker_host docker "$@"
+    else
+      env -u DOCKER_HOST docker "$@"
+    fi
+  }
+  if ! command -v docker >/dev/null || ! host_docker image inspect "$image" >/dev/null 2>&1; then
+    die "$image is in neither podman's store nor the host's docker store, and the lima guest's docker holds no images of its own; build it with: mise run container, or pass a \`podman save\` or \`docker save\` archive as the second argument"
+  fi
+  host_docker save -o "$tmp/image.tar" "$image"
+  k3d image import "$tmp/image.tar" -c "$cluster"
 fi
 
 kubectl create namespace "$ns"
