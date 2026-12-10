@@ -112,13 +112,13 @@ conditions="test-k8s runs where one of these holds: a rootful docker daemon answ
 # used as it always was.
 docker_kind() {
   python3 -I -c '
-import json, socket, sys
+import json, os, socket, sys
 from urllib.parse import urlsplit
 u = urlsplit(sys.argv[1])
 if sys.argv[1].startswith("unix://"):
     s = socket.socket(socket.AF_UNIX)
     addr = sys.argv[1][len("unix://"):]
-elif u.scheme == "tcp" and u.hostname:
+elif u.scheme == "tcp" and u.hostname and not os.environ.get("DOCKER_TLS_VERIFY") and not os.environ.get("DOCKER_CERT_PATH"):
     s = socket.socket(socket.AF_INET6 if ":" in u.hostname else socket.AF_INET)
     addr = (u.hostname, u.port or 2375)
 else:
