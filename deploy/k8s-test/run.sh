@@ -33,8 +33,11 @@
 # The guest lives in $K8S_TEST_VM_HOME (default
 # ${XDG_CACHE_HOME:-~/.cache}/torrentd-k8s-test), as lima instance `k8s`; it
 # is created on first use, which downloads a cloud image and takes some
-# minutes, and recreated when lima.yaml changes. A guest this run started is
-# stopped on exit, unless K8S_TEST_KEEP=1; its disk stays for the next run.
+# minutes, and recreated when lima.yaml changes, unless it is running, when
+# the run fails asking for it to be stopped. Only a directory this script made
+# has its mode and ACLs set, and an instance `k8s` it did not create is never
+# deleted: the run fails naming it. A guest this run started is stopped on
+# exit, unless K8S_TEST_KEEP=1; its disk stays for the next run.
 # Delete it with
 #   LIMA_HOME=${XDG_CACHE_HOME:-~/.cache}/torrentd-k8s-test limactl delete --force k8s
 # and the cloud image lima cached with `limactl prune`.
@@ -166,7 +169,7 @@ vm_missing() {
   # socket while ssh creates it, ssh.sock and a 17-character suffix.
   sock=$vm_home/$vm/ssh.sock.0123456789abcdef
   [ "${#sock}" -le 107 ] ||
-    missing+=("lima's socket paths under $vm_home would be ${#sock} bytes, over the 107 a UNIX socket path holds: set K8S_TEST_VM_HOME to a shorter directory")
+    missing+=("lima's socket paths under $vm_home would be ${#sock} bytes, over the 107 a UNIX socket path holds: set K8S_TEST_VM_HOME to a shorter path that does not exist yet, which this script makes for itself")
   local IFS=';'
   printf '%s' "${missing[*]}" | sed 's/;/; /g'
 }
@@ -268,22 +271,42 @@ trap cleanup EXIT
 # ---- the lima guest -------------------------------------------------------
 if [ -n "$use_vm" ]; then
   export LIMA_HOME=$vm_home
-  mkdir -p "$vm_home"
-  chmod 700 "$vm_home"
-  # A default ACL inherited from a parent directory overrides the modes lima
-  # creates files with: its ssh key would come out group-readable, and ssh
-  # refuses such a key. Strip every ACL under the guest's directory.
-  if command -v getfacl >/dev/null && [ -n "$(getfacl -Rsp "$vm_home" 2>/dev/null)" ]; then
-    command -v setfacl >/dev/null || die "$vm_home carries ACLs and setfacl is not installed to remove them"
-    setfacl -Rbk "$vm_home"
+  # The directory is this script's own when it made it, which the marker
+  # records for later runs. Only then are its mode and ACLs changed: one
+  # K8S_TEST_VM_HOME names that already existed (an existing lima home, or
+  # $HOME) may be shared, and is used as it is.
+  marker=$vm_home/.torrentd-k8s-test
+  if [ ! -e "$vm_home" ]; then
+    mkdir -p "$vm_home"
+    printf 'made by deploy/k8s-test/run.sh for its lima guest\n' >"$marker"
   fi
-  [ ! -e "$vm_home/_config/user" ] || chmod 600 "$vm_home/_config/user"
+  if [ -e "$marker" ]; then
+    chmod 700 "$vm_home"
+    # A default ACL inherited from a parent directory overrides the modes
+    # lima creates files with: its ssh key would come out group-readable,
+    # and ssh refuses such a key. Strip every ACL under the guest's directory.
+    if command -v getfacl >/dev/null && [ -n "$(getfacl -Rsp "$vm_home" 2>/dev/null)" ]; then
+      command -v setfacl >/dev/null || die "$vm_home carries ACLs and setfacl is not installed to remove them"
+      setfacl -Rbk "$vm_home"
+    fi
+    [ ! -e "$vm_home/_config/user" ] || chmod 600 "$vm_home/_config/user"
+  elif command -v getfacl >/dev/null && [ -n "$(getfacl -sp "$vm_home" 2>/dev/null)" ]; then
+    die "K8S_TEST_VM_HOME=$vm_home was not made by this script and carries ACLs, which would leave lima's ssh key group-readable; name a directory that does not exist yet, which this script makes for itself"
+  fi
   # The guest is recreated when lima.yaml changes: lima reads a template only
-  # when it creates an instance.
+  # when it creates an instance. Only a guest this script created (the digest
+  # file records it) and that is not running is deleted: a running one may
+  # hold a cluster K8S_TEST_KEEP=1 kept, and one without the file is not ours.
   want=$(sha256sum <"$here/lima.yaml" | cut -d' ' -f1)
-  have=$(cat "$vm_home/$vm.lima.yaml.sha256" 2>/dev/null || true)
+  digest_file=$vm_home/$vm.lima.yaml.sha256
+  have=$(cat "$digest_file" 2>/dev/null || true)
   state=$(limactl list "$vm" --format '{{.Status}}' 2>/dev/null || true)
+  if [ -n "$state" ] && [ ! -e "$digest_file" ]; then
+    die "a lima instance $vm exists under $vm_home that this script did not create (no $digest_file); set K8S_TEST_VM_HOME to a directory that does not exist yet, or delete it with: LIMA_HOME=$vm_home limactl delete --force $vm"
+  fi
   if [ -n "$state" ] && [ "$want" != "$have" ]; then
+    [ "$state" != Running ] ||
+      die "lima.yaml changed since the lima guest $vm was created, and it is running (K8S_TEST_KEEP=1 leaves it up, with its cluster); stop it to have it recreated: LIMA_HOME=$vm_home limactl stop $vm"
     echo "lima.yaml changed since the guest was created: deleting it" >&2
     limactl delete --force "$vm"
     state=""
@@ -293,7 +316,7 @@ if [ -n "$use_vm" ]; then
     # x86_64 boots the cloud image by BIOS, so no UEFI firmware is needed.
     [ "$(uname -m)" != x86_64 ] || set_bios=(--set '.firmware.legacyBIOS = true')
     limactl create --tty=false --name="$vm" "${set_bios[@]}" "$here/lima.yaml"
-    printf '%s\n' "$want" >"$vm_home/$vm.lima.yaml.sha256"
+    printf '%s\n' "$want" >"$digest_file"
   fi
   if [ "$state" != Running ]; then
     step "start the lima guest $vm"
