@@ -2023,7 +2023,12 @@ input *would* settle — an unreadable sysctl, a `wg` probe that failed for a
 reason other than permission — still raises the status to `2`.
 
 **No host change, and nothing deleted.** The default path reads state and
-writes none. Its one interaction with a running daemon is the NAT-PMP check,
+writes none. It interacts with a running daemon in at most two ways. For an
+OpenVPN profile, the `handshake` line connects to the management socket of the
+`openvpn` the daemon spawned, sends `state`, reads the answer and sends
+`quit`; that changes nothing in `openvpn`, but it is the same socket the
+health monitor's own liveness probe uses, for the length of one exchange
+bounded the way the monitor bounds its own. The other is the NAT-PMP check,
 which asks the gateway for a mapping with the daemon's own short lease and
 leaves that lease to expire. In Proton's form, NAT-PMP's delete removes
 *every* mapping the tunnel address holds for a protocol; with
