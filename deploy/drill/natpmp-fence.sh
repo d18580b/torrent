@@ -17,9 +17,10 @@
 # poll's route lookup until the gateway sees the next renewal begin, then
 # gives the kernel's own answer. The drill reads what the renewal did once the
 # gateway answered: rebound the session and reannounced (a gap), or logged
-# that it held the new port because the profile was fenced (a pass). Where the fence lands between two renewals all the same there is
-# nothing to judge, so the drill restores the rule, sets the profile online
-# again, and tries again, up to ATTEMPTS times.
+# that it held the new port because the profile was fenced (a pass). Where
+# the fence lands between two renewals all the same there is nothing to
+# judge, so the drill restores the rule, sets the profile online again, and
+# tries again, up to ATTEMPTS times.
 #
 #   deploy/drill/natpmp-fence.sh [path/to/torrentd]   # default target/debug/torrentd
 #
@@ -29,6 +30,11 @@
 #                  of the renewal client's four; 1 answers at once, so no fence
 #                  lands inside a renewal: the drill's own negative control,
 #                  which exits 3)
+#   DIE_IN_RENEWAL 1 to kill the daemon inside the renewal the fence landed
+#                  in, once the gateway has answered it (default 0). The
+#                  answer is dropped on the daemon's side of the tunnel, so
+#                  the daemon logs neither a rebind nor a hold for it: the
+#                  drill's own negative control for `hit none`, which exits 1
 #
 # A rebind, and its reannounce, is logged only once the session listens on
 # the new port, after the gateway answered. So a renewal answered just before
@@ -51,6 +57,7 @@ source "$(dirname "$0")/netns.sh"
 daemon=$(realpath "${1:-target/debug/torrentd}")
 attempts=${ATTEMPTS:-4}
 hold=${HOLD_ATTEMPTS:-4}
+die_in_renewal=${DIE_IN_RENEWAL:-0}
 drill_enter "$@"
 [[ -x $daemon ]] || fail_setup "no daemon binary at $daemon (cargo build -p torrentd)"
 [[ -d /etc/wireguard ]] || fail_setup "/etc/wireguard does not exist to mount a private tmpfs over"
@@ -151,6 +158,30 @@ for attempt in $(seq "$attempts"); do
   done
   rm "$armed"
   [[ $verdict != nofence ]] || fail_setup "no fence within 45s of deleting the rule"
+  if ((die_in_renewal)); then
+    # The renewal the fence landed in maps TCP and then UDP, and the gateway
+    # logs it as answered when it answers the UDP request, at that request's
+    # last attempt: seconds after the fence, so this is in place before it.
+    # Only that answer is dropped (opcode 129, the payload's second byte): a
+    # dropped TCP answer would leave the UDP request unsent, and nothing for
+    # the gateway to log. The daemon, waiting out its last attempt, is killed
+    # once the gateway has answered; heard, the TCP answer alone is held.
+    before=$(exchanges)
+    nft -f - <<EOF || fail_setup "could not install the rule dropping the gateway's UDP answers"
+table inet drill_drop_answers {
+  chain input {
+    type filter hook input priority -300; policy accept;
+    ip saddr $WG_PEER_ADDR udp sport 5351 @th,72,8 0x81 drop
+  }
+}
+EOF
+    for _ in $(seq 500); do
+      (($(exchanges) > before)) && break
+      sleep 0.02
+    done
+    (($(exchanges) > before)) || fail_setup "the gateway answered no renewal within 10s of the fence"
+    kill -KILL "$daemon_pid"
+  fi
   # Long enough for an exchange in flight to finish and its rebind to be
   # confirmed or refused: the retransmit budget twice, and the listen wait.
   sleep 21
