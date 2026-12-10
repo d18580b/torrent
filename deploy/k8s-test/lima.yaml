@@ -1,0 +1,79 @@
+# The guest deploy/k8s-test/run.sh runs its k3d cluster in when the host's
+# container runtime is rootless and its user manager is not delegated the
+# cpuset controller, which k3s refuses to start without (issue #889). The
+# guest has its own kernel and systemd, so a rootful docker inside it gives
+# the k3d node every controller. lima runs it as the user, under qemu with
+# user-mode networking and /dev/kvm: nothing here needs root on the host.
+#
+# k3d, kubectl and helm stay on the host. They reach the guest's docker
+# through the socket forwarded below, and the kube API through the TCP port
+# k3d publishes, which lima forwards to the host's 127.0.0.1. k3d streams
+# image tarballs over the socket, so no host directory is shared.
+#
+# run.sh creates, starts, stops and recreates the instance itself; see its
+# header for the controls. Changing this file makes the next run recreate the
+# guest.
+minimumLimaVersion: 2.0.0
+
+vmType: qemu
+cpus: 4
+memory: 8GiB
+# A qcow2 disk grows as it is written; a run writes about 3 GiB of images.
+disk: 20GiB
+
+# Ubuntu 24.04 cloud images, pinned here by digest rather than taken from
+# lima's own template, so a lima upgrade does not change the guest. Move them
+# together with the release directory's SHA256SUMS.
+images:
+- location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img"
+  arch: "x86_64"
+  digest: "sha256:04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+- location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+  digest: "sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
+
+# No host directory is mounted: the guest only needs the images k3d streams.
+mounts: []
+
+# docker runs the containers, not lima's containerd.
+containerd:
+  system: false
+  user: false
+
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    # values/vpn.yaml's WireGuard profile and its kill switch need both
+    # modules in the kernel the k3d node shares, and no pod can load one.
+    printf '%s\n' wireguard nf_tables >/etc/modules-load.d/k8s-test.conf
+    modprobe -a wireguard nf_tables
+    if ! command -v docker >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends docker.io
+    fi
+    # The forwarded socket is reached as the guest's user, not root.
+    mkdir -p /etc/systemd/system/docker.socket.d
+    printf '[Socket]\nSocketUser={{.User}}\n' >/etc/systemd/system/docker.socket.d/override.conf
+    systemctl daemon-reload
+    systemctl restart docker.socket docker.service
+
+probes:
+- script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    timeout 120s bash -c "until docker version >/dev/null 2>&1; do sleep 3; done"
+  hint: See "/var/log/cloud-init-output.log" in the guest
+
+portForwards:
+- guestSocket: "/var/run/docker.sock"
+  hostSocket: "{{.Dir}}/sock/docker.sock"
+# Forward TCP only. lima would also forward the guest's UDP listeners to the
+# host's 127.0.0.1 (systemd-resolved's 5353 among them), and nothing here
+# reaches the guest over UDP.
+- guestIP: "0.0.0.0"
+  guestIPMustBeZero: false
+  proto: udp
+  ignore: true

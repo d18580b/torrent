@@ -61,6 +61,10 @@ hk = "2.13.0"
 # matches the k3s release deploy/k8s-test/k3d.yaml pins.
 "aqua:k3d-io/k3d" = "5.9.0"
 "aqua:kubernetes/kubectl" = "1.37.2"
+# Where the host's container runtime is rootless and lacks the cpuset
+# controller k3s needs, `test-k8s` runs the k3d cluster in a user-mode qemu
+# guest that lima starts (deploy/k8s-test/lima.yaml), with no root on the host.
+"aqua:lima-vm/lima" = "2.3.1"
 # pkl is intentionally omitted: hk parses hk.pkl with its built-in evaluator.
 # Set HK_PKL_BACKEND=pkl and add `pkl` here only if you want the pkl CLI instead.
 
@@ -496,9 +500,11 @@ run = "untt --strict deploy/helm/torrentd"
 
 # The chart installed on k3s in a k3d cluster of its own, with the image
 # `container` builds: a host and a vpn release, driven end to end. Needs
-# docker (or podman's docker-compatible socket) for k3d, python3, and the
-# host's wireguard and nf_tables modules loaded. deploy/k8s-test/run.sh lists
-# every check. CI's k8s job passes the container job's saved image as the
+# python3 and one of: rootful docker, a rootless runtime whose user manager
+# is delegated cpuset (each with the host's wireguard and nf_tables modules
+# loaded), or /dev/kvm and qemu, for the lima guest run.sh then starts
+# itself (K8S_TEST_VM=1 forces it, 0 forbids it). deploy/k8s-test/run.sh
+# lists every check. CI's k8s job passes the container job's saved image as the
 # archive; without one the image is taken from podman's or docker's store.
 [tasks.test-k8s]
 description = "Install the Helm chart on k3s (k3d) and check probes, metrics, seeding, DNS, egress, restart and reload"
