@@ -781,7 +781,7 @@ const REQUIRE_USERNS: &str = "TORRENTD_REQUIRE_USERNS";
 /// namespace's loopback up.
 ///
 /// Where AppArmor denies an unprivileged namespace its capabilities, or there
-/// is no `unshare`, the test is skipped, saying so; with
+/// is no `unshare` or no `nft`, the test is skipped, saying so; with
 /// `TORRENTD_REQUIRE_USERNS=1`, which CI sets, it fails there instead.
 fn in_net_namespace(test: &str) -> bool {
     if std::env::var_os(IN_NET_NAMESPACE).is_some() {
@@ -806,6 +806,18 @@ fn in_net_namespace(test: &str) -> bool {
              (no unshare, or `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`)"
         );
         eprintln!("{test}: SKIPPED, this host cannot make a user and network namespace");
+        return false;
+    }
+    let has_nft = Command::new("nft")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_nft {
+        assert!(
+            !required,
+            "{test}: {REQUIRE_USERNS}=1, and this host has no `nft` (install nftables)"
+        );
+        eprintln!("{test}: SKIPPED, this host has no `nft`");
         return false;
     }
     let out = Command::new("unshare")
