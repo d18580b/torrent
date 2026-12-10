@@ -30,6 +30,8 @@ use std::time::Instant;
 mod boot;
 #[path = "daemon/boot_scans.rs"]
 mod boot_scans;
+#[path = "daemon/cli.rs"]
+mod cli;
 #[path = "daemon/hybrid.rs"]
 mod hybrid;
 #[path = "daemon/import.rs"]

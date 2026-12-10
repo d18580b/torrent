@@ -1192,6 +1192,9 @@ http_listen = "127.0.0.1:8080"
         let e = check_config_as(&ks, || Ok(998), || true, none).expect_err("refused");
         let msg = format!("{e:#}");
         for needle in [
+            // The marker's own words, which head the chain `--check-config`
+            // and the daemon print.
+            "refused for want of CAP_NET_ADMIN: ",
             "CAP_NET_ADMIN",
             "AmbientCapabilities=CAP_NET_ADMIN",
             "cap_net_admin+p",
