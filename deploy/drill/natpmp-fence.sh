@@ -27,11 +27,22 @@
 #   ATTEMPTS       fences to try for one that lands inside a renewal (default 4)
 #   HOLD_ATTEMPTS  the client attempt the gateway answers (default 4, the last
 #                  of the renewal client's four; 1 answers at once, so no fence
-#                  lands inside a renewal: the drill's own negative control)
+#                  lands inside a renewal: the drill's own negative control,
+#                  which exits 3)
 #
-# Exits 0 when a fence landed inside a renewal and nothing was rebound after
-# it, 1 when the renewal rebound the fenced profile, 2 when the drill could
-# not be set up, and 3 when no fence landed inside a renewal.
+# A rebind, and its reannounce, is logged only once the session listens on
+# the new port, after the gateway answered. So a renewal answered just before
+# the fence can log its rebind just after it: with HOLD_ATTEMPTS=1, half of the
+# runs that were measured did so, the gateway having answered tens of
+# milliseconds before the fence. The drill ties each rebind to the exchanges
+# answered before it is logged, so that race reads `prior-rebound` and counts
+# as a miss, never as a gap; only a rebind preceded by an exchange answered
+# after the fence is `rebound`.
+#
+# Exits 0 when a fence landed inside a renewal and that renewal rebound
+# nothing, 1 when a renewal answered after the fence rebound the fenced
+# profile, 2 when the drill could not be set up, and 3 when no fence landed
+# inside a renewal.
 set -euo pipefail
 source "$(dirname "$0")/netns.sh"
 daemon=$(realpath "${1:-target/debug/torrentd}")
