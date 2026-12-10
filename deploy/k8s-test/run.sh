@@ -317,8 +317,10 @@ if [ -n "$use_vm" ]; then
     set_bios=()
     # x86_64 boots the cloud image by BIOS, so no UEFI firmware is needed.
     [ "$(uname -m)" != x86_64 ] || set_bios=(--set '.firmware.legacyBIOS = true')
-    limactl create --tty=false --name="$vm" "${set_bios[@]}" "$here/lima.yaml"
+    # Written first, so an instance a failed create leaves behind still
+    # reads as this script's own on the next run.
     printf '%s\n' "$want" >"$digest_file"
+    limactl create --tty=false --name="$vm" "${set_bios[@]}" "$here/lima.yaml"
   fi
   if [ "$state" != Running ]; then
     step "start the lima guest $vm"
