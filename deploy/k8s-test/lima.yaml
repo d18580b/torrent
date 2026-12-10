@@ -18,7 +18,7 @@ minimumLimaVersion: 2.0.0
 vmType: qemu
 cpus: 4
 memory: 8GiB
-# A qcow2 disk grows as it is written; a run writes about 3 GiB of images.
+# A qcow2 disk grows as it is written; after a run it holds about 2 GiB.
 disk: 20GiB
 
 # Ubuntu 24.04 cloud images, pinned here by digest rather than taken from
