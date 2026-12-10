@@ -269,6 +269,8 @@ def fence_race(daemon_log, gateway_log, skip):
     the fence precedes it. Where every exchange before it was answered before
     the fence, the fence landed while that rebind was already under way: it is
     `prior-rebound`, with the last exchange answered before the fence.
+    An event is tied to an exchange by time, not by port: the reannounce line
+    names no port, and the gateway's clock and the daemon's are this host's.
 
     Prints `<hit|miss> <rebound|held|prior-rebound|none> fence=<t>
     [exchange=<begin>-<end>] [answered=<end>]`, or `nofence`.
