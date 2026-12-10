@@ -112,6 +112,12 @@ fn wait_healthy(addr: &str) {
 /// As [`wait_healthy`], with a boot deadline of `budget`. The panic names the
 /// last `/healthz` answer, or the error that kept one from arriving, so a boot
 /// that never came up says whether nothing listened or what it answered.
+///
+/// It gives up at once when no daemon this process spawned is running: one
+/// that exited cannot come up, and waiting out the budget for it made a boot
+/// that exits early (a refusal, a crash, a `main` that returns) cost every
+/// test its whole budget, so a suite that failed on it ran for longer than it
+/// was given and was cut off rather than failed.
 fn wait_healthy_within(addr: &str, budget: Duration) {
     let deadline = Instant::now() + budget;
     let last = loop {
@@ -120,12 +126,42 @@ fn wait_healthy_within(addr: &str, budget: Duration) {
             Ok((status, body)) => format!("the last /healthz answered {status}: {body}"),
             Err(e) => format!("the last /healthz attempt failed: {e}"),
         };
+        if !a_spawned_daemon_runs() {
+            panic!("no daemon this test spawned is running, so none can answer on {addr}; {last}");
+        }
         if Instant::now() >= deadline {
             break last;
         }
         std::thread::sleep(Duration::from_millis(200));
     };
     panic!("daemon on {addr} did not become healthy within {budget:?}; {last}");
+}
+
+/// Whether a `torrentd` this process spawned is still running: a child of
+/// this process, by `/proc/<pid>/stat`, that is not a zombie. A child that
+/// exited stays a zombie until it is waited for, and the tests wait for a
+/// daemon only once they are done with it.
+fn a_spawned_daemon_runs() -> bool {
+    let me = std::process::id();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        // Nothing to judge by: keep waiting, as before.
+        return true;
+    };
+    procs.flatten().any(|entry| {
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            return false;
+        };
+        // `pid (comm) state ppid ...`; the name is the binary's file name and
+        // may itself hold `)`, so the fields after it are read from the last.
+        let Some((head, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let mut fields = rest.split_whitespace();
+        let (state, ppid) = (fields.next(), fields.next());
+        head.ends_with("(torrentd")
+            && ppid.and_then(|p| p.parse::<u32>().ok()) == Some(me)
+            && !matches!(state, Some("Z" | "X"))
+    })
 }
 
 /// The daemon's stdout and stderr, written to `daemon.log` in a test's
