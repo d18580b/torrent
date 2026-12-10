@@ -236,6 +236,13 @@ fn free_http() -> String {
 ///
 /// `resume_dir` is `p/resume`, so the daemon's state dir — where the
 /// assignment registry lives — is `p` itself.
+///
+/// The profile runs without DHT. A DHT session resolves its bootstrap node
+/// through the host's resolver as it starts, and closing the session waits
+/// for that lookup: with a resolver that does not answer, a daemon sent
+/// SIGTERM moments after boot sat in its teardown for the resolver's whole
+/// timeout, and a test's stop bound read it as a hung shutdown. A test about
+/// the DHT profile's session state turns it on with [`enable_dht`].
 fn write_config(p: &std::path::Path, listen_port: u16, http_addr: &str) -> std::path::PathBuf {
     for sub in ["data", "resume", "torrents"] {
         std::fs::create_dir_all(p.join(sub)).unwrap();
@@ -256,7 +263,7 @@ fn write_config(p: &std::path::Path, listen_port: u16, http_addr: &str) -> std::
              id = \"{PROFILE}\"\n\
              network = \"host\"\n\
              listen_interfaces = \"127.0.0.1:{listen_port}\"\n\
-             dht = true\n",
+             dht = false\n",
             d = p.display()
         ),
     )
@@ -264,12 +271,36 @@ fn write_config(p: &std::path::Path, listen_port: u16, http_addr: &str) -> std::
     cfg
 }
 
+/// Turn DHT on for the profile of the config [`write_config`] wrote at
+/// `cfg`, for a test whose evidence is the session state only a DHT profile
+/// saves. Such a daemon looks its bootstrap node up through the host's
+/// resolver, and its stop waits for that lookup.
+fn enable_dht(cfg: &std::path::Path) {
+    let text = std::fs::read_to_string(cfg).unwrap();
+    assert!(
+        text.contains("dht = false\n"),
+        "not a write_config config: {text}"
+    );
+    std::fs::write(cfg, text.replace("dht = false\n", "dht = true\n")).unwrap();
+}
+
 /// Write a daemon config into `p` and spawn the binary against it.
 fn spawn_daemon(p: &std::path::Path, listen_port: u16, http_addr: &str) -> Child {
+    spawn_config(&write_config(p, listen_port, http_addr))
+}
+
+/// As [`spawn_daemon`], with DHT on ([`enable_dht`]).
+fn spawn_dht_daemon(p: &std::path::Path, listen_port: u16, http_addr: &str) -> Child {
     let cfg = write_config(p, listen_port, http_addr);
+    enable_dht(&cfg);
+    spawn_config(&cfg)
+}
+
+/// Spawn the binary against the config at `cfg`.
+fn spawn_config(cfg: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_torrentd"))
         .arg("--config")
-        .arg(&cfg)
+        .arg(cfg)
         .spawn()
         .expect("spawn daemon")
 }

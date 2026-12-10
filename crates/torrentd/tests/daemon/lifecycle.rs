@@ -15,7 +15,7 @@ fn daemon_http_bind_failure_still_drains() {
     let addr = occupied.local_addr().unwrap().to_string();
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
-    let mut child = spawn_daemon(p, free_port(), &addr);
+    let mut child = spawn_dht_daemon(p, free_port(), &addr);
 
     let status = wait_exit(&mut child, Duration::from_secs(30))
         .expect("daemon did not exit within 30s of failing to bind its HTTP listener");
@@ -240,7 +240,7 @@ fn daemon_graceful_shutdown_under_load() {
     let addr = addr.as_str();
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
-    let mut child = spawn_daemon(p, free_port(), addr);
+    let mut child = spawn_dht_daemon(p, free_port(), addr);
 
     wait_healthy(addr);
 

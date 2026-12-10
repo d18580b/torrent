@@ -21,6 +21,9 @@ fn a_migrated_registry_naming_an_unconfigured_profile_refuses_to_start() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     let cfg = write_config(p, free_port(), &free_http());
+    // The DHT profile's session state is what says the daemon got as far as
+    // its drain.
+    enable_dht(&cfg);
 
     // The pre-profiles registry, under its pre-profiles name. `write_config`
     // puts `resume_dir` at `p/resume`, so the state dir is `p`.
