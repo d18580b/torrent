@@ -266,6 +266,19 @@ pub trait CheckHost {
     /// checks reach the host through this seam and nothing else.
     fn handshake_age(&self, iface: &str) -> Result<Option<Duration>, &'static str>;
 
+    /// [`vpn::openvpn_session`]: what the openvpn the daemon raised on
+    /// `iface`, with its records under `run_dir`, says of its connection to
+    /// the server — the probe the health monitor reads an OpenVPN tunnel's
+    /// liveness from.
+    ///
+    /// Behind the trait so [`judge_openvpn_session`]'s three outcomes are
+    /// reachable through [`profile_checks`] without an openvpn.
+    fn openvpn_session(
+        &self,
+        run_dir: &Path,
+        iface: &str,
+    ) -> Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable>;
+
     /// This process's effective uid, or why it could not be read.
     fn current_uid(&self) -> Result<u32, String>;
 
@@ -356,6 +369,14 @@ impl CheckHost for RealHost {
 
     fn handshake_age(&self, iface: &str) -> Result<Option<Duration>, &'static str> {
         vpn::wireguard_handshake_age(iface).map_err(|why| why.as_str())
+    }
+
+    fn openvpn_session(
+        &self,
+        run_dir: &Path,
+        iface: &str,
+    ) -> Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable> {
+        vpn::openvpn_session(run_dir, iface)
     }
 
     fn current_uid(&self) -> Result<u32, String> {
@@ -749,6 +770,59 @@ fn judge_handshake(
         Err(why) => Check::unknown(
             "handshake",
             format!("probe unavailable ({why}); the daemon would run on IP presence alone"),
+        ),
+    }
+}
+
+/// The `handshake` line for an OpenVPN profile: what openvpn's management
+/// socket, under the state directory the daemon uses, says of its connection
+/// to the server — the probe the health monitor fences an OpenVPN profile on.
+///
+/// - `CONNECTED` passes.
+/// - Any other state fails, naming it: the monitor fences the profile
+///   `disconnected` once openvpn stays out of `CONNECTED` past `max`, and
+///   one sample cannot say how long it has been out.
+/// - A socket nothing answers on is a skip: the socket is the daemon's own,
+///   opened only by an openvpn the daemon (or `--bring-up`) spawned, so an
+///   interface raised any other way has none, and a user other than the
+///   daemon's may not reach it. Either way this command has nothing of the
+///   daemon's to ask.
+/// - An exchange that started and failed, or an answer with no state in it,
+///   is unknown: the monitor counts the same failure toward a
+///   `probe_unavailable` fence.
+fn judge_openvpn_session(
+    iface: &str,
+    probe: &Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable>,
+    max: Duration,
+) -> Check {
+    match probe {
+        Ok(vpn::OpenvpnSession::Connected) => Check::pass(
+            "handshake",
+            format!("openvpn on {iface} reports CONNECTED to its server"),
+        ),
+        Ok(vpn::OpenvpnSession::Down(state)) => Check::fail(
+            "handshake",
+            format!(
+                "openvpn on {iface} reports {state}, not CONNECTED: the daemon fences this \
+                 profile `disconnected` once it stays so past {}s",
+                max.as_secs()
+            ),
+        ),
+        Err(vpn::SessionProbeUnavailable::Unreachable) => Check::skip(
+            "handshake",
+            format!(
+                "nothing answers on openvpn's management socket for {iface}: no openvpn the \
+                 daemon or --bring-up spawned is running there, or this user may not reach \
+                 its socket (run as the daemon's user)"
+            ),
+        ),
+        Err(why) => Check::unknown(
+            "handshake",
+            format!(
+                "openvpn's management socket for {iface} did not give its state ({}); the \
+                 daemon fences this profile `probe_unavailable` if that persists",
+                why.as_str()
+            ),
         ),
     }
 }
@@ -1219,10 +1293,12 @@ fn profile_checks(
     let (route_check, route) = judge_routes(host, iface, tunnel_ip);
     checks.push(route_check);
 
-    // 5. Handshake liveness — the same probe and the same threshold the health
-    //    monitor applies every 30 seconds.
+    // 5. Liveness — the same probe and the same threshold the health monitor
+    //    applies every 30 seconds: the WireGuard handshake, or openvpn's own
+    //    account of its connection over the management socket the daemon
+    //    gave it, under the same state directory the manager above uses.
     let max = Duration::from_secs(cfg.vpn_handshake_max_age_secs);
-    let handshake_probe = match vpn_type {
+    let handshake = match vpn_type {
         VpnType::Wireguard => {
             let probe = host.handshake_age(iface);
             checks.push(judge_handshake(
@@ -1232,33 +1308,37 @@ fn profile_checks(
                 host.has_cap_net_admin(),
                 host.wireguard_device(iface),
             ));
-            Some(probe)
+            match probe {
+                Ok(Some(age)) => crate::vpn_monitor::Handshake::Age(age),
+                Ok(None) => crate::vpn_monitor::Handshake::Never,
+                Err(_) => crate::vpn_monitor::Handshake::NoSignal,
+            }
         }
         VpnType::Openvpn => {
-            checks.push(Check::skip(
-                "handshake",
-                "no cheap liveness probe for openvpn",
-            ));
-            None
+            let probe = host.openvpn_session(&cfg.state_dir(), iface);
+            checks.push(judge_openvpn_session(iface, &probe, max));
+            // The monitor's own mapping (`vpn_monitor::run_with`).
+            match probe {
+                Ok(vpn::OpenvpnSession::Connected) => crate::vpn_monitor::Handshake::Connected,
+                Ok(vpn::OpenvpnSession::Down(_)) => crate::vpn_monitor::Handshake::Disconnected,
+                Err(_) => crate::vpn_monitor::Handshake::NoSignal,
+            }
         }
     };
 
     // 5b. The health monitor's own verdict on what was just observed, from
     //     the function the monitor itself calls. The session the monitor would
-    //     compare against is bound to the address the tunnel has now, and no
-    //     torrent has been waiting on this tunnel, so a WireGuard link that has
-    //     not handshaked yet is still inside its threshold (the `handshake`
-    //     line above reports it).
+    //     compare against is bound to the address the tunnel has now, and this
+    //     is one sample, with no run of polls behind it: a WireGuard link that
+    //     has not handshaked yet, and an openvpn out of `CONNECTED` now, are
+    //     each still inside their threshold (the `handshake` line above
+    //     reports them, and fails the latter).
     if let Some(ip) = tunnel_ip {
         let observation = crate::vpn_monitor::Observation {
             current: crate::vpn_monitor::Address::Held(ip),
             expected: Some(ip),
             route: route.and_then(Result::ok),
-            handshake: match handshake_probe {
-                Some(Ok(Some(age))) => crate::vpn_monitor::Handshake::Age(age),
-                Some(Ok(None)) => crate::vpn_monitor::Handshake::Never,
-                Some(Err(_)) | None => crate::vpn_monitor::Handshake::NoSignal,
-            },
+            handshake,
             unanswered_for: Duration::ZERO,
         };
         checks.push(match crate::vpn_monitor::evaluate(&observation, max) {
