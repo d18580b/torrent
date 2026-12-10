@@ -2052,7 +2052,20 @@ monitor's route probe, asked the way the monitor asks it:
 address on the device, must each leave by the tunnel device, and the line
 names the first that does not. The `health` line is what the monitor's
 judgement — the same function, on the address, route and handshake just
-observed — would decide about the profile. The `kill_switch_ruleset` line
+observed — would decide about the profile. For an OpenVPN profile the
+`handshake` line is the monitor's liveness probe for it: `openvpn`'s own
+`state`, asked over the management socket the daemon gives the `openvpn` it
+spawns (`openvpn-<iface>.mgmt` in the state directory, beside its pid file).
+`CONNECTED` passes; any other state — `RECONNECTING` once its server stops
+answering, while the tun device keeps its address — fails, naming it, since
+the monitor fences the profile `disconnected` once `openvpn` stays out of
+`CONNECTED` past `vpn_handshake_max_age_secs`. The `health` line, judging
+one sample with no run of polls behind it, still passes there; the
+`handshake` line carries the failure. A socket nothing answers on is a
+`skip`: an interface no `openvpn` of the daemon's (or `--bring-up`'s) is
+running on has none, and a user other than the daemon's cannot reach it, so
+run as the daemon's user. A socket that answered and then failed is
+`unknown`. The `kill_switch_ruleset` line
 dry-runs the exact script boot hands to `nft -f`, rendered by the same
 function, over the tunnel addresses, listen ports and peer endpoints it can
 read; a tunnel that is not up has none of them to read, and the line says
