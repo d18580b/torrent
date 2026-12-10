@@ -274,6 +274,18 @@ fn the_first_scrape_holds_every_series_present_from_boot() {
             "{task} is supervised from boot:\n{metrics}"
         );
     }
+    // Every task a healthy daemon started is up: `task_up == 0` is what the
+    // task-down alert fires on. The port-forward monitor has no lease to
+    // renew on a host profile, so it is not started and has no series.
+    let down: Vec<&str> = metrics
+        .lines()
+        .filter(|l| l.starts_with("torrentd_task_up{") && l.ends_with(" 0"))
+        .collect();
+    assert!(down.is_empty(), "tasks down on a healthy daemon: {down:?}");
+    assert!(
+        !metrics.contains("task=\"port_forward_monitor\""),
+        "a host profile has no port-forward monitor:\n{metrics}"
+    );
 
     // A reload that cannot parse the file keeps the old settings and says so
     // in a series an alert can read, not only in the journal.
