@@ -19,7 +19,7 @@
 #   mise run vpn-check <config> [-- <flags>]
 #   mise run drill-alerts|drill-udp-transport|drill-listener-replies
 #   mise run drill-ipv6-egress|drill-natpmp-fence|drill-cleanup-test
-#   mise run drill-capture-test
+#   mise run drill-capture-test|drill-fence-race-test
 #   mise run drill-route-fence <iface> [profile_id]
 #   mise run bench -- <subcommand>
 #   mise run mutants <crate> [--file <glob>]... [-- <cargo-mutants flags>]
@@ -560,6 +560,7 @@ run = [
   "mise run release-features",
   "mise run mutants-verdict-test",
   "mise run drill-cleanup-test",
+  "mise run drill-fence-race-test",
   "mise run deny",
   "mise run helm-lint",
   "mise run helm-test",
@@ -1111,6 +1112,10 @@ run = ["cargo build -p torrentd", "deploy/drill/ipv6-egress.sh"]
 [tasks.drill-cleanup-test]
 description = "Check that a namespace drill's cleanup keeps the drill's verdict and leaves no process running"
 run = "deploy/drill/netns-cleanup-test.sh"
+
+[tasks.drill-fence-race-test]
+description = "Check that the natpmp-fence drill's judge gives each verdict its fixed logs call for"
+run = "deploy/drill/fence-race-test.sh"
 
 [tasks.drill-capture-test]
 description = "Check that a namespace drill whose capture never became ready, or ended early, exits 2 rather than passing"

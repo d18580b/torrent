@@ -401,6 +401,8 @@ jobs:
       # one runs whatever the ones before it said, so a failure hides none.
       # The cleanup they share comes first: it decides their exit statuses.
       # The capture test follows the drills it runs with a broken capture.
+      # The fence-race test holds the natpmp-fence drill's judge to fixed
+      # logs, so its verdicts are checked before the race that reaches them.
       - if: ${{ !cancelled() }}
         run: mise run drill-cleanup-test
       - if: ${{ !cancelled() }}
@@ -411,6 +413,8 @@ jobs:
         run: mise run drill-ipv6-egress
       - if: ${{ !cancelled() }}
         run: mise run drill-capture-test
+      - if: ${{ !cancelled() }}
+        run: mise run drill-fence-race-test
       - if: ${{ !cancelled() }}
         run: mise run drill-natpmp-fence
 
