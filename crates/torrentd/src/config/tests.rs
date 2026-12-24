@@ -1733,6 +1733,228 @@ fn profile_store_dirs_outside_every_managed_root_are_accepted() {
     Config::load(&p).expect("profile stores outside the root are allowed");
 }
 
+/// The refusal of a config rooted at `alias`, a symlink to a real directory
+/// this makes, so what it covers does not depend on `TMPDIR`. `roots`, `keys`
+/// (top level), `profile` and `pool` are TOML lines in which `{a}` is the
+/// alias and `{d}` the real directory. State not overridden is outside every
+/// root, and nothing named exists but what `setup` creates in the directory.
+fn refusal_through_a_symlink(
+    setup: impl FnOnce(&Path),
+    [roots, keys, profile, pool]: [&str; 4],
+) -> String {
+    let dir = tempdir().unwrap();
+    let real = dir.path().canonicalize().unwrap().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    setup(&real);
+    let default_key = |key: &str, lines: &str| match lines.contains(key) {
+        true => String::new(),
+        false => format!("{key} = \"{{d}}/state/{key}\"\n"),
+    };
+    let body = format!(
+        r#"
+default_save_path = "{{d}}/data"
+{resume}{torrent}{keys}
+http_listen = "127.0.0.1:8080"
+allow_unauthenticated = true
+
+[[profile]]
+id = "public"
+network = "host"
+listen_interfaces = "0.0.0.0:6881"
+{profile}
+
+[pool]
+{roots}
+{library}{pool}
+"#,
+        resume = default_key("resume_dir", keys),
+        torrent = default_key("torrent_dir", keys),
+        library = default_key("library_dir", pool),
+    )
+    .replace("{a}", &alias.display().to_string())
+    .replace("{d}", &real.display().to_string());
+    let p = write_cfg(dir.path(), &body);
+    format!("{:#}", Config::load(&p).unwrap_err())
+}
+
+#[test]
+fn state_not_yet_created_is_refused_inside_a_root_reached_through_a_symlink() {
+    // The root exists and resolves; the state under it does not exist, so
+    // only its nearest existing ancestor can be resolved.
+    let root = "roots = [\"{a}/pool\"]";
+    for (name, lines) in [
+        ("resume_dir", ["resume_dir = \"{a}/pool/s/resume\"", "", ""]),
+        ("torrent_dir", ["torrent_dir = \"{a}/pool/s/t\"", "", ""]),
+        (
+            "registry_path",
+            ["registry_path = \"{a}/pool/s/registry.db\"", "", ""],
+        ),
+        (
+            "[[profile]] id = \"public\" resume_dir",
+            ["", "resume_dir = \"{a}/pool/s/resume\"", ""],
+        ),
+        (
+            "[[profile]] id = \"public\" torrent_dir",
+            ["", "torrent_dir = \"{a}/pool/s/t\"", ""],
+        ),
+        (
+            "[pool] library_dir",
+            ["", "", "library_dir = \"{a}/pool/s/library\""],
+        ),
+        (
+            "[pool] db_path",
+            ["", "", "db_path = \"{a}/pool/s/pool.db\""],
+        ),
+        // `..` out of a directory that does not exist either.
+        (
+            "[pool] db_path",
+            ["", "", "db_path = \"{a}/absent/../pool/pool.db\""],
+        ),
+    ] {
+        let [keys, profile, pool] = lines;
+        let msg = refusal_through_a_symlink(
+            |real| std::fs::create_dir(real.join("pool")).unwrap(),
+            [root, keys, profile, pool],
+        );
+        assert!(msg.contains(&format!("{name} (")), "{lines:?}: {msg}");
+        assert!(msg.contains("inside the managed root"), "{lines:?}: {msg}");
+    }
+}
+
+#[test]
+fn a_root_not_yet_created_is_resolved_through_a_symlink() {
+    // State named by its real path, under a root named through the alias.
+    let msg = refusal_through_a_symlink(
+        |_| {},
+        [
+            "roots = [\"{a}/pool\"]",
+            "resume_dir = \"{d}/pool/resume\"",
+            "",
+            "",
+        ],
+    );
+    assert!(msg.contains("inside the managed root"), "got: {msg}");
+
+    let msg = refusal_through_a_symlink(
+        |_| {},
+        ["roots = [\"{d}/pool\", \"{a}/pool/inner\"]", "", "", ""],
+    );
+    assert!(msg.contains("must not nest"), "got: {msg}");
+}
+
+#[test]
+fn a_database_behind_a_dangling_symlink_into_a_root_is_refused() {
+    // SQLite creates the file at the link's target, inside the root. Two
+    // links, the second relative.
+    let msg = refusal_through_a_symlink(
+        |real| {
+            std::fs::create_dir(real.join("pool")).unwrap();
+            std::os::unix::fs::symlink(real.join("hop.db"), real.join("pool.db")).unwrap();
+            std::os::unix::fs::symlink("pool/pool.db", real.join("hop.db")).unwrap();
+        },
+        [
+            "roots = [\"{d}/pool\"]",
+            "",
+            "",
+            "db_path = \"{a}/pool.db\"",
+        ],
+    );
+    assert!(msg.contains("[pool] db_path ("), "got: {msg}");
+    assert!(msg.contains("inside the managed root"), "got: {msg}");
+}
+
+#[test]
+fn a_root_behind_a_dangling_symlink_is_resolved_to_its_target() {
+    // Creating the state creates the link's target, so the root then holds it.
+    for root in ["{a}/rootlink", "{a}/rootlink/sub"] {
+        let msg = refusal_through_a_symlink(
+            |real| {
+                std::os::unix::fs::symlink(real.join("disk/pool"), real.join("rootlink")).unwrap()
+            },
+            [
+                &format!("roots = [\"{root}\"]"),
+                "resume_dir = \"{d}/disk/pool/sub/resume\"",
+                "",
+                "",
+            ],
+        );
+        assert!(msg.contains("resume_dir ("), "{root}: {msg}");
+        assert!(msg.contains("inside the managed root"), "{root}: {msg}");
+    }
+}
+
+#[test]
+fn a_symlink_loop_inside_a_root_is_refused_and_does_not_hang() {
+    // On a thread of its own, so an endless walk fails here, not at the
+    // suite's timeout.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let msg = refusal_through_a_symlink(
+            |real| {
+                std::fs::create_dir(real.join("pool")).unwrap();
+                std::os::unix::fs::symlink("two", real.join("pool/one")).unwrap();
+                std::os::unix::fs::symlink("one", real.join("pool/two")).unwrap();
+            },
+            [
+                "roots = [\"{d}/pool\"]",
+                "resume_dir = \"{d}/pool/one/resume\"",
+                "",
+                "",
+            ],
+        );
+        tx.send(msg).unwrap();
+    });
+    let msg = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("config validation returns on a symlink loop");
+    assert!(msg.contains("inside the managed root"), "got: {msg}");
+}
+
+#[test]
+fn relative_state_not_yet_created_is_refused_under_a_root_holding_the_working_directory() {
+    // Validation creates nothing, so the working directory stays as it is.
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    for root in [cwd.as_path(), cwd.parent().unwrap()] {
+        let msg = refusal_through_a_symlink(
+            |_| {},
+            [
+                &format!("roots = [\"{}\"]", root.display()),
+                "resume_dir = \"absent/resume\"",
+                "",
+                "",
+            ],
+        );
+        let named = format!("resume_dir ({})", cwd.join("absent/resume").display());
+        assert!(msg.contains(&named), "{}: {msg}", root.display());
+        assert!(msg.contains("inside the managed root"), "got: {msg}");
+    }
+}
+
+#[test]
+fn profiles_sharing_a_store_directory_not_yet_created_are_refused_through_a_symlink() {
+    let second = r#"resume_dir = "{a}/shared"
+
+[[profile]]
+id = "second"
+network = "host"
+listen_interfaces = "0.0.0.0:6882"
+resume_dir = "{d}/shared""#;
+    let roots = "roots = [\"{d}/pool\"]";
+    let msg = refusal_through_a_symlink(|_| {}, [roots, "", second, ""]);
+    assert!(msg.contains("/shared"), "got: {msg}");
+    assert!(!msg.contains("managed root"), "got: {msg}");
+
+    // One profile's own link, dangling until the other's directory is made.
+    let msg = refusal_through_a_symlink(
+        |real| std::os::unix::fs::symlink("shared", real.join("link")).unwrap(),
+        [roots, "", &second.replace("{a}/shared", "{a}/link"), ""],
+    );
+    assert!(msg.contains("/shared"), "got: {msg}");
+    assert!(!msg.contains("managed root"), "got: {msg}");
+}
+
 #[test]
 fn roots_that_nest_through_a_symlink_are_rejected() {
     let dir = tempdir().unwrap();
