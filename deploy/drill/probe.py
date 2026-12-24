@@ -263,8 +263,17 @@ def fence_race(daemon_log, gateway_log, skip):
     the gateway's exchanges: whether it landed inside a renewal's exchange,
     and what the renewal did after it.
 
-    Prints `<hit|miss> <rebound|held|none> fence=<t> [exchange=<begin>-<end>]`,
-    or `nofence`.
+    A rebind, and the reannounce that follows it, is logged only once the
+    session listens on the new port, after the gateway answered. One logged
+    after the fence counts as `rebound` only where an exchange answered after
+    the fence precedes it. Where every exchange before it was answered before
+    the fence, the fence landed while that rebind was already under way: it is
+    `prior-rebound`, with the last exchange answered before the fence.
+    An event is tied to an exchange by time, not by port: the reannounce line
+    names no port, and the gateway's clock and the daemon's are this host's.
+
+    Prints `<hit|miss> <rebound|held|prior-rebound|none> fence=<t>
+    [exchange=<begin>-<end>] [answered=<end>]`, or `nofence`.
     """
     from datetime import datetime
     import json
@@ -291,16 +300,22 @@ def fence_race(daemon_log, gateway_log, skip):
             if parts and parts[0] == "exchange":
                 exchanges.append((float(parts[1]), float(parts[2])))
     hit = [(b, e) for b, e in exchanges if b < t_f < e]
-    after = [m for t, m in events if t > t_f]
-    if any(m.startswith(REBOUND) or m.startswith(REANNOUNCED) for m in after):
+    rebinds = [t for t, m in events if t > t_f and (m.startswith(REBOUND) or m.startswith(REANNOUNCED))]
+    answered_after = [e for _, e in exchanges if e > t_f]
+    answered_before = [e for _, e in exchanges if e <= t_f]
+    if any(e <= t for t in rebinds for e in answered_after):
         did = "rebound"
-    elif any(m.startswith(HELD) for m in after):
+    elif any(t > t_f and m.startswith(HELD) for t, m in events):
         did = "held"
+    elif rebinds:
+        did = "prior-rebound"
     else:
         did = "none"
     verdict = "%s %s fence=%.3f" % ("hit" if hit else "miss", did, t_f)
     if hit:
         verdict += " exchange=%.3f-%.3f" % hit[0]
+    if did == "prior-rebound" and answered_before:
+        verdict += " answered=%.3f" % max(answered_before)
     return verdict
 
 

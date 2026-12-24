@@ -257,6 +257,53 @@ fn two_torrents_over_different_sets_of_the_same_bytes_are_both_flagged_overlap()
     assert_eq!((stats.overlap, stats.matched), (2, 0));
 }
 
+/// The torrents claiming one path are every claim row at exactly that path:
+/// none for one no torrent claims, or one the index does not hold, and none
+/// for the directory the claimed files are in.
+#[test]
+fn the_claimants_of_a_path_are_the_torrents_claiming_exactly_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(root, "shared/data.bin", 512);
+    write_file(root, "shared/extra.bin", 64);
+    write_file(root, "shared/stray.bin", 32);
+
+    let mut store = PoolStore::open_in_memory().unwrap();
+    torrentd_pool::scan_root(&mut store, root).unwrap();
+    add_torrent(
+        &mut store,
+        "2b",
+        "shared",
+        None,
+        &[("shared/data.bin", 512)],
+    );
+    add_torrent(
+        &mut store,
+        "1a",
+        "shared",
+        None,
+        &[("shared/data.bin", 512), ("shared/extra.bin", 64)],
+    );
+    torrentd_pool::match_all(&mut store).unwrap();
+    let root_id = store.root_id(root).unwrap();
+
+    let claimants = |rel: &str| store.claimants(root_id, rel).unwrap();
+    assert_eq!(claimants("shared/data.bin"), ["1a", "2b"]);
+    assert_eq!(claimants("shared/extra.bin"), ["1a"]);
+    for rel in [
+        "shared/stray.bin",
+        "shared/missing.bin",
+        "shared",
+        "data.bin",
+    ] {
+        assert!(claimants(rel).is_empty(), "{rel}: {:?}", claimants(rel));
+    }
+    assert!(store
+        .claimants(root_id + 1, "shared/data.bin")
+        .unwrap()
+        .is_empty());
+}
+
 #[test]
 fn a_rescan_does_not_turn_an_adopted_cross_seed_into_overlap() {
     let dir = tempfile::tempdir().unwrap();

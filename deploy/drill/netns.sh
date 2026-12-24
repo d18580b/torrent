@@ -270,7 +270,17 @@ ks_install() {
 ks_remove() { nft delete table inet "torrentd_ks_$(id -u)" 2>/dev/null || true; }
 
 # Capture what arrives on the peer's end of the physical link, from now until
-# `capture_stop`. Each line: proto src sport dst dport [tcp flags | icmp type].
+# `capture_stop`, and print it with `captured` then. Each line: proto src
+# sport dst dport [tcp flags | icmp type].
+#
+# A drill reads an empty capture as nothing on the link, so a capture that
+# never became ready, or ended before `capture_stop` ended it, would turn a
+# leak into `ok`: either one exits the drill with 2. Both functions run in
+# the drill's own shell, never in a subshell (a pipeline's, a command or
+# process substitution's): only the shell that started the capture can tell
+# whether it is still running and how it ended, since a subshell's `jobs`
+# lists none of it and its `wait` cannot wait on it; and only that shell's
+# exit is the drill's.
 capture_file=
 capture_pid=
 capture_start() {
@@ -280,20 +290,45 @@ capture_start() {
   # a subshell, and $! would name the subshell rather than the capture.
   nsenter -t "$peer_pid" -n -- "${PROBE[@]}" capture "$PEER_IF" "$capture_file" &
   capture_pid=$!
-  # The socket is bound once the file says so.
+  # The socket is bound once the file says so. One that has ended never will.
   for _ in $(seq 50); do
     [[ -s $capture_file ]] && break
+    capture_running || break
     sleep 0.05
   done
+  [[ -s $capture_file ]] || fail_setup "the capture on $PEER_IF never said it was ready"
   sleep 0.2
 }
 
-capture_stop() {
-  sleep "${1:-0.5}"
-  kill "$capture_pid" 2>/dev/null
-  wait "$capture_pid" 2>/dev/null
-  grep -v '^ready$' "$capture_file" || true
+# Whether the capture is still one of this shell's running jobs. Only a job
+# is asked after: once the shell has reaped it, its pid may be another
+# process's.
+capture_running() {
+  local pid
+  for pid in $(jobs -pr); do
+    [[ $pid == "$capture_pid" ]] && return 0
+  done
+  return 1
 }
+
+# End the capture, $1 seconds (0.5 by default) after the last of what it is
+# to see was sent. It must be running until then, and end by the SIGTERM
+# sent here (status 143); one that ended any other way missed some of it.
+capture_stop() {
+  local status=0
+  sleep "${1:-0.5}"
+  if ! capture_running; then
+    wait "$capture_pid" 2>/dev/null || status=$?
+    fail_setup "the capture on $PEER_IF ended before capture_stop (status $status)"
+  fi
+  kill "$capture_pid" 2>/dev/null || true
+  wait "$capture_pid" 2>/dev/null || status=$?
+  ((status == 143)) ||
+    fail_setup "the capture on $PEER_IF ended before capture_stop (status $status)"
+}
+
+# What the capture saw, once `capture_stop` has ended it.
+captured() { grep -v '^ready$' "$capture_file" || true; }
 
 # The capture without the tunnel's own transport: the encrypted datagrams
 # between the two WireGuard ports, which are the tunnel working.

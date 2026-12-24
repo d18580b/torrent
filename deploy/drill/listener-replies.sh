@@ -29,7 +29,7 @@
 # host, which the neighbour already addressed. A reply carrying the tunnel's
 # address on the physical link ties that address to this host, and is a gap.
 # Exits 0 with no gap, 1 with any (each is printed), 2 when the drill could
-# not be set up.
+# not be set up or its capture failed.
 set -euo pipefail
 source "$(dirname "$0")/netns.sh"
 drill_enter "$@"
@@ -57,7 +57,8 @@ probe() {
   else
     outcome=$(in_peer "${PROBE[@]}" probe-udp "$addr" "$port" 2)
   fi
-  seen=$(capture_stop | outside_tunnel | grep "^[a-z0-9]* \($HOST_V4\|$WG_ADDR\) " || true)
+  capture_stop
+  seen=$(captured | outside_tunnel | grep "^[a-z0-9]* \($HOST_V4\|$WG_ADDR\) " || true)
   if grep -q " $WG_ADDR " <<<"$seen"; then
     result gap "$check" "$proto $addr:$port -> $outcome; the tunnel's address on the physical link: $(echo $seen)"
   elif [[ $check == listener && -n $seen ]]; then

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# python3 on a drill's PATH under netns-capture-test.sh: every run is the real
+# interpreter's ($REAL_PYTHON3), save a capture (`probe.py capture IFACE
+# FILE`, netns.sh's `capture_start`) started while the drill's kill switch is
+# installed, which fails the way $CAPTURE_FAULT says:
+#
+#   exits  it ends at once, never having said it is ready;
+#   hangs  it runs, and never says it is ready;
+#   dies   it says it is ready, and is ended by SIGTERM at once.
+#
+# Those are the captures whose emptiness the drill reads as the ruleset
+# holding. The ones before the kill switch, a control's among them, stay
+# real, so the drill gets as far as the ones that count.
+#
+# A capture is run by nsenter in the peer's namespace, from the drill's own
+# shell: that shell, the parent, is in the namespace the ruleset is in.
+set -eu
+if [[ ${3:-} == capture ]] &&
+  nsenter -t "$PPID" -n -- nft list tables 2>/dev/null | grep -q ' torrentd_ks_'; then
+  case $CAPTURE_FAULT in
+    exits) exit 0 ;;
+    hangs) exec sleep 3600 ;;
+    dies)
+      # $$ is the capture once the exec below has run.
+      (
+        for _ in $(seq 100); do
+          [[ -s $5 ]] && break
+          sleep 0.05
+        done
+        kill -TERM $$
+      ) &
+      ;;
+    *) echo "capture-fault: unknown CAPTURE_FAULT '$CAPTURE_FAULT'" >&2; exit 64 ;;
+  esac
+fi
+exec "$REAL_PYTHON3" "$@"

@@ -12,10 +12,11 @@ use sha1::Digest;
 use super::*;
 
 /// Preloaded into a daemon. While the file `HOLD_GATE` names exists, the call
-/// that writes to, removes, or renames a file to, the path `HOLD_AT` names
-/// does so and then does not return; `HOLD_GATE` with `.held` appended appears
-/// once it is waiting. A rename that fails, as one to another filesystem does,
-/// returns.
+/// that writes to, removes, unlinks, or renames a file to, the path `HOLD_AT`
+/// names does so and then does not return; `HOLD_GATE` with `.held` appended
+/// appears once it is waiting. With `HOLD_CALL` set, only the call it names
+/// (`pwrite`, `remove`, `unlink` or `rename`) is held. A rename or an unlink
+/// that fails, as a rename to another filesystem does, returns.
 const HOLD_C: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -26,10 +27,12 @@ const HOLD_C: &str = r#"
 #include <string.h>
 #include <unistd.h>
 
-static void hold(const char *path) {
+static void hold(const char *call, const char *path) {
     const char *at = getenv("HOLD_AT"), *gate = getenv("HOLD_GATE");
+    const char *only = getenv("HOLD_CALL");
     char held[4096];
     if (!at || !gate || strcmp(at, path) != 0) return;
+    if (only && strcmp(only, call) != 0) return;
     snprintf(held, sizeof held, "%s.held", gate);
     int fd = open(held, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) abort();
@@ -43,7 +46,7 @@ static void hold_fd(int fd) {
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(link, path, sizeof path - 1);
     path[n < 0 ? 0 : n] = 0;
-    hold(path);
+    hold("pwrite", path);
 }
 
 ssize_t pwrite(int fd, const void *buf, size_t n, off_t at) {
@@ -68,7 +71,7 @@ int rename(const char *from, const char *to) {
     int (*real)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
     int r = real(from, to);
     int err = errno;
-    if (r == 0) hold(to);
+    if (r == 0) hold("rename", to);
     errno = err;
     return r;
 }
@@ -77,7 +80,16 @@ int remove(const char *path) {
     int (*real)(const char *) = dlsym(RTLD_NEXT, "remove");
     int r = real(path);
     int err = errno;
-    hold(path);
+    hold("remove", path);
+    errno = err;
+    return r;
+}
+
+int unlink(const char *path) {
+    int (*real)(const char *) = dlsym(RTLD_NEXT, "unlink");
+    int r = real(path);
+    int err = errno;
+    if (r == 0) hold("unlink", path);
     errno = err;
     return r;
 }
@@ -270,19 +282,32 @@ impl Library {
         self.start_holding(log, None)
     }
 
-    /// Start the daemon, to be held once it writes to, removes, or renames a
-    /// file to, `at`, as [`HOLD_C`] says.
+    /// Start the daemon, to be held once it writes to, removes, unlinks, or
+    /// renames a file to, `at`, as [`HOLD_C`] says.
     fn start_holding(&self, log: &DaemonLog, at: Option<&Path>) -> Running {
+        self.start_held(log, at.map(|at| (at, None)))
+    }
+
+    /// Start the daemon, to be held once `call` (a name [`HOLD_C`] gives)
+    /// acts on `at`, and on nothing else.
+    fn start_holding_call(&self, log: &DaemonLog, at: &Path, call: &str) -> Running {
+        self.start_held(log, Some((at, Some(call))))
+    }
+
+    fn start_held(&self, log: &DaemonLog, hold: Option<(&Path, Option<&str>)>) -> Running {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_torrentd"));
         cmd.arg("--config")
             .arg(&self.cfg)
             .stdout(log.stdio())
             .stderr(log.stdio());
-        if let Some(at) = at {
+        if let Some((at, call)) = hold {
             std::fs::write(self.gate(), "").unwrap();
             cmd.env("LD_PRELOAD", self.tmp.path().join("hold.so"))
                 .env("HOLD_AT", at)
                 .env("HOLD_GATE", self.gate());
+            if let Some(call) = call {
+                cmd.env("HOLD_CALL", call);
+            }
         }
         let child = Running(cmd.spawn().expect("spawn daemon"));
         wait_healthy(&self.addr);
@@ -737,6 +762,71 @@ fn a_relocate_to_a_full_filesystem_can_be_retried_once_there_is_room() {
     assert!(std::fs::read(dst.join("beside")).unwrap() == beside);
     std::fs::remove_file(dst.join("beside")).unwrap();
     lib.assert_moved(To::OtherDevice);
+    child.stop();
+}
+
+/// A kill between two of the removals a failed move makes at the destination
+/// loses nothing: the source is whole, and what is left at the destination is
+/// what libtorrent copied there, less the copy already removed. The next boot
+/// finds the payload whole at the source but not absent from the destination,
+/// so it settles nothing and removes neither: it parks the plan `failed` with
+/// its step `in_progress`, logs why, and serves the source.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_failed_relocate_killed_between_its_removals_loses_nothing() {
+    if !in_mount_namespace("relocate::a_failed_relocate_killed_between_its_removals_loses_nothing")
+    {
+        return;
+    }
+    let lib = Library::new();
+    let (root, dst) = (lib.root(To::OtherDevice), lib.dst(To::OtherDevice));
+    let _small = SmallFs::mount(root.clone(), 8 << 20);
+    // Room for the first file whole and the second in part.
+    let ballast = noise((8 << 20) - (3 << 20) - (512 << 10));
+    std::fs::write(root.join("ballast"), &ballast).unwrap();
+
+    let log = DaemonLog::new(lib.tmp.path());
+    let child = lib.start_holding_call(&log, &dst.join("T/a"), "unlink");
+    lib.adopt();
+    let plan_id = lib.plan(To::OtherDevice);
+    let apply = lib.apply_meanwhile(plan_id);
+    lib.await_held();
+    restarts::sigkill(child);
+    let _ = apply.join();
+
+    lib.assert_whole_in(&lib.src());
+    let left = tree(&dst);
+    let b = &lib.payload["T/sub/b"];
+    let cut_short = |copy: &[u8]| {
+        let same = copy.iter().zip(b).take_while(|(x, y)| x == y).count();
+        copy.len() <= b.len() && copy[same..].iter().all(|x| *x == 0)
+    };
+    assert!(
+        left.keys().eq(["T/sub/b"]) && cut_short(&left["T/sub/b"]),
+        "not killed between the removals of a copy and a copy cut short: {:?}",
+        outline(&left)
+    );
+
+    let child = lib.start(&log);
+    assert_eq!(lib.settled_plan(plan_id), "failed");
+    let (code, steps) = http(
+        &lib.addr,
+        "GET",
+        &format!("/v1/pool/plans/{plan_id}/steps"),
+        None,
+    );
+    assert_eq!(code, 200, "{steps}");
+    let steps: serde_json::Value = serde_json::from_str(&steps).unwrap();
+    assert_eq!(steps["items"][0]["status"], "in_progress", "{steps}");
+    let said = std::fs::read_to_string(lib.tmp.path().join("daemon.log")).unwrap();
+    let why = said
+        .lines()
+        .find(|l| l.contains("could not settle an interrupted relocate"))
+        .expect("the boot did not say why it parked the plan");
+    assert!(why.contains("not whole in exactly one of"), "{why}");
+    lib.assert_whole_in(&lib.src());
+    lib.assert_serves(&lib.src());
+    assert!(tree(&dst) == left, "the boot touched the destination");
     child.stop();
 }
 

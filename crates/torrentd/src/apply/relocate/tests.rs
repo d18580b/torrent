@@ -10,6 +10,7 @@ use crate::apply::apply;
 use crate::apply::test_support::add_and_rematch;
 use crate::apply::test_support::assert_names_the_unknown_outcome_remedy;
 use crate::apply::test_support::assign;
+use crate::apply::test_support::claimed;
 use crate::apply::test_support::engine_and_state;
 use crate::apply::test_support::failed;
 use crate::apply::test_support::long_rel_path;
@@ -1150,6 +1151,14 @@ fn apply_a_failed_move(
     dir: &Path,
     meanwhile: impl FnOnce(&Path, &Path) + Send,
 ) -> (String, String, String) {
+    apply_a_failed_move_beside(dir, |_, old, new| meanwhile(old, new))
+}
+
+/// [`apply_a_failed_move`], with the index at hand for `meanwhile`.
+fn apply_a_failed_move_beside(
+    dir: &Path,
+    meanwhile: impl FnOnce(&PoolService, &Path, &Path) + Send,
+) -> (String, String, String) {
     let root = dir.join("pool");
     write(&root, "old/T/a.bin", 100);
     let pool = service(dir, true);
@@ -1171,7 +1180,7 @@ fn apply_a_failed_move(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             std::fs::create_dir_all(root.join("new/T")).unwrap();
-            meanwhile(&root.join("old/T/a.bin"), &root.join("new/T/a.bin"));
+            meanwhile(&pool, &root.join("old/T/a.bin"), &root.join("new/T/a.bin"));
             state.update(&hash, |t| {
                 t.storage_move = Some(StorageMove::Failed {
                     message: "no space".into(),
@@ -1212,7 +1221,15 @@ fn a_failed_move_s_part_file_copy_is_removed() {
     let (old, new) = (dir.path().join("old"), dir.path().join("new"));
     write(&old, &part_name(), 48);
     let copy = write(&new, &part_name(), 48);
-    let after = after_failed_move(&[], &[part_name()], &old, &new, "no".into(), &|| false);
+    let after = after_failed_move(
+        &[],
+        &[part_name()],
+        &old,
+        &new,
+        "no".into(),
+        &unclaimed,
+        &|| false,
+    );
     assert!(
         matches!(&after, StepFailure::Failed(e) if e == "no"),
         "{after:?}"
@@ -1249,6 +1266,105 @@ fn a_failed_move_keeps_what_is_not_a_copy_of_the_source() {
     }
 }
 
+/// No torrent but the moving one claims anything: [`remove_copy`]'s
+/// `claimant` where the index is not what a test is about.
+fn unclaimed(_: &Path) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+/// A copy another torrent claims is kept, its bytes the source's though they
+/// are: a scan while the move ran placed that torrent over it, and removing
+/// it would leave that torrent's bytes only under the moving one's claim.
+#[test]
+fn a_failed_move_keeps_a_copy_another_torrent_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = "cd".repeat(20);
+    let (plan, step, why) = apply_a_failed_move_beside(dir.path(), |pool, _, new| {
+        std::fs::write(new, [7; 100]).unwrap();
+        claimed(pool, dir.path(), &other, "new/T/a.bin");
+    });
+    assert_eq!((plan.as_str(), step.as_str()), ("failed", "failed"));
+    let named = format!("new: T/a.bin (torrent {other} claims it)");
+    assert!(why.contains(&named), "{why}");
+    let kept = std::fs::read(dir.path().join("pool/new/T/a.bin")).unwrap();
+    assert_eq!(kept, vec![7; 100]);
+    assert!(dir.path().join("pool/old/T/a.bin").exists());
+}
+
+/// A copy with another name is kept, whether it had it before the comparison
+/// or was given it during it: removing it would leave its bytes only under
+/// that name, which is not where whoever made it looks for them.
+#[test]
+fn a_failed_move_keeps_a_copy_with_another_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = dir.path().join("pool/elsewhere");
+    let (_, step, why) = apply_a_failed_move(dir.path(), |_, new| {
+        std::fs::write(new, [7; 100]).unwrap();
+        std::fs::hard_link(new, &elsewhere).unwrap();
+    });
+    assert_eq!(step, "failed");
+    assert!(why.contains("new: T/a.bin (it has another name"), "{why}");
+    let kept = std::fs::read(dir.path().join("pool/new/T/a.bin")).unwrap();
+    assert_eq!(
+        (kept, std::fs::read(&elsewhere).unwrap()),
+        (vec![7; 100], vec![7; 100])
+    );
+
+    let of = write(dir.path(), "of", 100);
+    let copy = write(dir.path(), "copy", 100);
+    let link = dir.path().join("link");
+    let linking = |at: &Path| -> Result<Option<String>, String> {
+        std::fs::hard_link(at, &link).unwrap();
+        Ok(None)
+    };
+    let e = remove_copy(&of, &copy, &linking, &|| false).unwrap_err();
+    assert!(e.to_string().contains("another name"), "{e}");
+    assert!(copy.exists() && link.exists() && of.exists());
+}
+
+/// What the claim lookup cannot answer keeps the copy, with why.
+#[test]
+fn a_copy_whose_claims_cannot_be_read_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let of = write(dir.path(), "of", 100);
+    let copy = write(dir.path(), "copy", 100);
+    let unreadable =
+        |_: &Path| -> Result<Option<String>, String> { Err("the index is gone".into()) };
+    let e = remove_copy(&of, &copy, &unreadable, &|| false).unwrap_err();
+    assert_eq!(e.to_string(), "the index is gone");
+    assert!(copy.exists());
+}
+
+/// The claims asked are those at the copy's path in each spelling the index
+/// may hold it under, from every root; the moving torrent's own are not
+/// counted, and a path under no root is not taken for an unclaimed one.
+#[test]
+fn a_copy_s_claimant_is_looked_up_as_the_index_spells_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    write(&root, "real/T/a.bin", 10);
+    std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+    let pool = service(dir.path(), true);
+    pool.scan().unwrap();
+    let (moving, other) = ("ab".repeat(20), "cd".repeat(20));
+    let claimant = |path: &Path| other_claimant(&pool, &moving, path);
+    let (real, link) = (root.join("real/T/a.bin"), root.join("link/T/a.bin"));
+
+    assert_eq!(claimant(&real), Ok(None));
+    claimed(&pool, dir.path(), &moving, "real/T/a.bin");
+    assert_eq!(claimant(&real), Ok(None), "its own claim was counted");
+    claimed(&pool, dir.path(), &other, "real/T/a.bin");
+    for path in [&real, &link] {
+        assert_eq!(
+            claimant(path),
+            Ok(Some(other.clone())),
+            "{}",
+            path.display()
+        );
+    }
+    assert!(claimant(&dir.path().join("elsewhere/a.bin")).is_err());
+}
+
 /// Every file kept is in the error, the part file too: an operator who
 /// removes what it names is not refused again over another. What was removed
 /// is not in it.
@@ -1264,7 +1380,15 @@ fn a_failed_move_names_every_file_it_keeps() {
         write(&new, rel, 101);
     }
     write(&new, "T/b", 100);
-    let after = after_failed_move(&names, &[part_name()], &old, &new, "no".into(), &|| false);
+    let after = after_failed_move(
+        &names,
+        &[part_name()],
+        &old,
+        &new,
+        "no".into(),
+        &unclaimed,
+        &|| false,
+    );
     let StepFailure::Failed(why) = after else {
         panic!("{after:?}")
     };
@@ -1295,7 +1419,15 @@ fn a_failed_move_cut_short_accounts_for_every_file_it_keeps() {
         (KEPT_NAMED + 1, Some(", and 1 more")),
         (KEPT_NAMED + 3, Some(", and 3 more")),
     ] {
-        let after = after_failed_move(&names[..len], &[], &old, &new, "no".into(), &|| true);
+        let after = after_failed_move(
+            &names[..len],
+            &[],
+            &old,
+            &new,
+            "no".into(),
+            &unclaimed,
+            &|| true,
+        );
         let StepFailure::Failed(why) = after else {
             panic!("{after:?}")
         };
@@ -1331,7 +1463,15 @@ fn a_failed_move_logs_every_file_it_keeps() {
         .with_writer(move || writer.clone())
         .finish();
     let after = torrentd_engine::testing::with_subscriber(subscriber, || {
-        after_failed_move(&names, &[part_name()], &old, &new, "no".into(), &|| true)
+        after_failed_move(
+            &names,
+            &[part_name()],
+            &old,
+            &new,
+            "no".into(),
+            &unclaimed,
+            &|| true,
+        )
     });
     let StepFailure::Failed(why) = after else {
         panic!("{after:?}")
@@ -1370,7 +1510,7 @@ fn a_cut_short_copy_is_compared_to_its_end() {
         let mut left = source.clone();
         left[cut..].fill(0);
         std::fs::write(&copy, &left).unwrap();
-        remove_copy(&of, &copy, &|| false).unwrap();
+        remove_copy(&of, &copy, &unclaimed, &|| false).unwrap();
         assert!(!copy.exists(), "kept a copy cut at {cut}");
         for at in [cut, len - 1] {
             if at == len {
@@ -1379,7 +1519,7 @@ fn a_cut_short_copy_is_compared_to_its_end() {
             let mut other = left.clone();
             other[at] = 255;
             std::fs::write(&copy, &other).unwrap();
-            remove_copy(&of, &copy, &|| false).unwrap_err();
+            remove_copy(&of, &copy, &unclaimed, &|| false).unwrap_err();
             assert!(copy.exists(), "removed what differs at {at}, cut at {cut}");
         }
     }
@@ -1391,8 +1531,107 @@ fn a_shutdown_keeps_what_a_failed_move_left() {
     let dir = tempfile::tempdir().unwrap();
     let of = write(dir.path(), "of", 100);
     let copy = write(dir.path(), "copy", 100);
-    remove_copy(&of, &copy, &|| true).unwrap_err();
+    remove_copy(&of, &copy, &unclaimed, &|| true).unwrap_err();
     assert!(copy.exists() && of.exists());
+}
+
+/// The source is looked at again just before the copy's unlink: one removed,
+/// replaced, truncated, written or touched once the comparison began keeps
+/// the copy, whose bytes may then be the only ones left of what was
+/// compared. So does one that cannot be looked at again at all, as when its
+/// directory is replaced by a file (ENOTDIR) or its disk fails (EIO): what
+/// the source now is, is unknown. Each change is made inside that window,
+/// from the claim lookup, which runs after the comparison and before the last
+/// looks. A source left alone lets the copy go.
+#[test]
+fn a_copy_is_kept_when_its_source_changes_before_the_unlink() {
+    /// What is done to the source, how, and why the copy is kept for it.
+    type Change = (&'static str, fn(&Path), &'static str);
+    let changed = "the source's changed while it was being compared";
+    let changes: [Change; 7] = [
+        ("left alone", |_| {}, ""),
+        (
+            "removed",
+            |of| std::fs::remove_file(of).unwrap(),
+            "the source's is no longer at its path",
+        ),
+        (
+            "replaced",
+            |of| {
+                let new = of.with_extension("new");
+                std::fs::write(&new, [7; 100]).unwrap();
+                std::fs::rename(&new, of).unwrap();
+            },
+            changed,
+        ),
+        (
+            "truncated",
+            |of| {
+                let f = std::fs::OpenOptions::new().write(true).open(of).unwrap();
+                f.set_len(40).unwrap();
+            },
+            changed,
+        ),
+        (
+            "rewritten",
+            |of| {
+                std::os::unix::fs::FileExt::write_all_at(
+                    &std::fs::OpenOptions::new().write(true).open(of).unwrap(),
+                    &[8; 100],
+                    0,
+                )
+                .unwrap()
+            },
+            changed,
+        ),
+        // Bytes and modification time as they were, as `touch -r` or
+        // `cp -p` leave them: the change time alone says.
+        (
+            "rewritten, its mtime put back",
+            |of| {
+                let mtime = std::fs::metadata(of).unwrap().modified().unwrap();
+                std::fs::write(of, [7; 100]).unwrap();
+                let f = std::fs::File::options().write(true).open(of).unwrap();
+                f.set_modified(mtime).unwrap();
+            },
+            changed,
+        ),
+        // Its directory moved aside and a file put at its name: the source's
+        // path now leads through a file, and lstat(2) fails with ENOTDIR,
+        // an error other than its absence.
+        (
+            "its directory replaced by a file",
+            |of| {
+                let parent = of.parent().unwrap();
+                std::fs::rename(parent, parent.with_extension("aside")).unwrap();
+                std::fs::write(parent, [9; 10]).unwrap();
+            },
+            "the source's could not be looked at again (Not a directory (os error 20))",
+        ),
+    ];
+    for (what, change, why) in changes {
+        let dir = tempfile::tempdir().unwrap();
+        let of = write(dir.path(), "source/of", 100);
+        let copy = write(dir.path(), "copy", 100);
+        let changing = |at: &Path| -> Result<Option<String>, String> {
+            assert_eq!(at, copy);
+            // Past a tick of the clock the kernel stamps times from, which
+            // may be coarse: a change inside the tick the source was looked
+            // at in can carry the times it already had.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            change(&of);
+            Ok(None)
+        };
+        let removed = remove_copy(&of, &copy, &changing, &|| false);
+        if why.is_empty() {
+            removed.unwrap();
+            assert!(!copy.exists(), "{what}: the copy was kept");
+            continue;
+        }
+        let e = removed.unwrap_err();
+        assert_eq!(e.to_string(), why, "{what}");
+        assert_eq!(std::fs::read(&copy).unwrap(), [7; 100], "{what}");
+    }
 }
 
 /// libtorrent ignores a rename it cannot undo: a file that is no longer at

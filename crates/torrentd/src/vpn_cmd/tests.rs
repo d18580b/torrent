@@ -5,6 +5,8 @@ use torrentd_engine::MockVpn;
 
 use super::*;
 
+mod openvpn;
+
 /// The transport [`FakeHost`] reports for a link listening on `port`: one
 /// peer, at a documentation address.
 fn fake_transport(port: u16) -> vpn::killswitch::Transport {
@@ -49,6 +51,10 @@ struct FakeHost {
     /// What `handshake_age` answers for every interface. Defaults to a
     /// refusal, which is what an unprivileged `wg show` returns.
     handshake: Result<Option<Duration>, &'static str>,
+    /// What `openvpn_session` answers for every interface. Defaults to a
+    /// socket nothing answers on, which is a host with no openvpn of the
+    /// daemon's running.
+    session: Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable>,
     /// Scripted `listen_port` answers. An interface not listed has no
     /// port to read, which is a link that is not up.
     ports: Vec<(String, u16)>,
@@ -83,6 +89,7 @@ impl FakeHost {
             nft: Mutex::new(Vec::new()),
             wg_devices: Vec::new(),
             handshake: Err("refused"),
+            session: Err(vpn::SessionProbeUnavailable::Unreachable),
             ports: Vec::new(),
             route: Ok(vpn::route::RouteProbe::ViaTunnel),
             route_from: Vec::new(),
@@ -125,6 +132,15 @@ impl FakeHost {
     /// Script what the `wg show <iface> latest-handshakes` probe answers.
     fn with_handshake(mut self, probe: Result<Option<Duration>, &'static str>) -> Self {
         self.handshake = probe;
+        self
+    }
+
+    /// Script what openvpn's management socket answers.
+    fn with_session(
+        mut self,
+        probe: Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable>,
+    ) -> Self {
+        self.session = probe;
         self
     }
 
@@ -267,6 +283,15 @@ impl CheckHost for FakeHost {
     fn handshake_age(&self, iface: &str) -> Result<Option<Duration>, &'static str> {
         self.record(format!("handshake_age {iface}"));
         self.handshake
+    }
+
+    fn openvpn_session(
+        &self,
+        run_dir: &Path,
+        iface: &str,
+    ) -> Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable> {
+        self.record(format!("openvpn_session {} {iface}", run_dir.display()));
+        self.session.clone()
     }
 
     fn current_uid(&self) -> Result<u32, String> {

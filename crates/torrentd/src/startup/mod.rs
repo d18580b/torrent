@@ -642,23 +642,7 @@ pub async fn boot(
     {
         let configured: Vec<&str> = cfg.profile.iter().map(|p| p.id.as_str()).collect();
         metrics.seed(&configured);
-        for p in &cfg.profile {
-            let cause = failed_profiles
-                .iter()
-                .find(|f| f.config.id == p.id)
-                .map(|f| f.cause);
-            metrics.set_gauge(
-                "profile_boot_failed",
-                if cause.is_some() { 1.0 } else { 0.0 },
-                &[
-                    ("profile_id", p.id.as_str()),
-                    (
-                        "reason",
-                        cause.map_or(BootFailure::NONE, BootFailure::label),
-                    ),
-                ],
-            );
-        }
+        export_boot_failures(&*metrics, &cfg.profile, &failed_profiles);
         export_shutdown_report(&metrics, &take_shutdown_report(&run_dir));
     }
     // The profile loop's own check is only re-evaluated at the top of the
@@ -1000,23 +984,18 @@ pub async fn boot(
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let mut requeued_by_profile: std::collections::HashMap<ProfileId, usize> =
-        std::collections::HashMap::new();
-    for ih in &requeued_at_boot {
-        if let Some(profile) = registry.lookup(ih) {
-            *requeued_by_profile.entry(profile).or_default() += 1;
-        }
-    }
-
     // Warn where the registry claims torrents for a profile that the scans
     // did not load — files left at an old, un-partitioned root, say — naming
     // the directory searched, since an override pointing elsewhere is the
     // remedy. A warning: the payload may have been deleted on purpose.
-    for profile in source.profiles() {
-        let claimed = registry.for_profile(&profile).len();
-        let loaded = loaded_by_profile.get(&profile).copied().unwrap_or(0)
-            + requeued_by_profile.get(&profile).copied().unwrap_or(0);
-        if claimed > loaded {
+    for (profile, tally) in claim_tallies(
+        source.profiles(),
+        &registry,
+        &loaded_by_profile,
+        &requeued_at_boot,
+    ) {
+        let ClaimTally { claimed, loaded } = tally;
+        if let Some(unloaded) = tally.unloaded() {
             warn!(
                 profile_id = %profile,
                 registry_torrents = claimed,
@@ -1036,7 +1015,7 @@ pub async fn boot(
             );
             metrics.set_gauge(
                 "profile_unloaded_registry_torrents",
-                (claimed - loaded) as f64,
+                unloaded as f64,
                 &[("profile_id", profile.as_str())],
             );
         } else {
@@ -1048,12 +1027,8 @@ pub async fn boot(
         }
     }
 
-    let unloaded_at_boot: std::collections::HashSet<libtorrent_safe::InfoHash> = registry
-        .entries()
-        .into_iter()
-        .map(|(ih, _)| ih)
-        .filter(|ih| !loaded.contains(ih) && !requeued_at_boot.contains(ih))
-        .collect();
+    let unloaded_at_boot: std::collections::HashSet<libtorrent_safe::InfoHash> =
+        claims_outside(&registry, &loaded, &requeued_at_boot).collect();
 
     // The pool index's owner records follow the registry, now that the
     // sessions are loaded and the verify queue restored.
@@ -1095,15 +1070,7 @@ pub async fn boot(
     // The engine resumes torrents on its own disk-error retry schedule and
     // has no concept of a tunnel, so it has to be told which profiles the VPN
     // monitor has fenced.
-    .profile_fenced({
-        let profiles = profile_registry.clone();
-        Arc::new(move |id: &torrentd_engine::ProfileId| {
-            profiles
-                .resolve(id)
-                .active()
-                .is_some_and(|e| e.health().status == ProfileStatus::VpnDown)
-        }) as torrentd_engine::ProfileFenced
-    })
+    .profile_fenced(profile_fenced(profile_registry.clone()))
     // The kill-switch watch lifts its own fence by resuming only what it
     // recorded, and its walk of the state map misses a torrent whose add
     // alert lands after it: the add handler's pause of that torrent is
@@ -1213,12 +1180,8 @@ impl DaemonHandle {
         // and `/readyz` answers `starting` until they have. A requeued
         // adoption is not one: the queue adds it when its turn comes, which
         // can be hours away.
-        let loaded: Vec<_> = registry
-            .entries()
-            .into_iter()
-            .map(|(ih, _)| ih)
-            .filter(|ih| !unloaded_at_boot.contains(ih) && !requeued_at_boot.contains(ih))
-            .collect();
+        let loaded: Vec<_> =
+            claims_outside(&registry, &unloaded_at_boot, &requeued_at_boot).collect();
         let boot = Arc::new(crate::app_state::BootProgress::new(
             loaded.clone(),
             crate::app_state::BOOT_SETTLE_DEADLINE,
@@ -1309,8 +1272,10 @@ impl DaemonHandle {
             events: Arc::default(),
             tunnel_probe: crate::vpn_monitor::host_prober(),
             kill_switch: kill_switch.clone(),
-            kill_switch_dns_exempt: kill_switch.is_some()
-                && cfg.kill_switch_carveouts().dns_exempt(),
+            // The carve-outs are empty with the switch off, and with it on
+            // the boot either installed it or failed, so this holds only of
+            // a switch that is in place.
+            kill_switch_dns_exempt: cfg.kill_switch_carveouts().dns_exempt(),
         };
 
         // The trust set the process runs with, once: effective blocks, and
@@ -1444,35 +1409,14 @@ impl DaemonHandle {
             kill_switch_removal_failed: false,
         };
 
-        // Persist DHT routing tables for the next start. Only a host profile
-        // with DHT enabled has one; a tunnelled profile runs with DHT off by
-        // construction and has nothing to save. The sessions are still alive
-        // here — `teardown_network` below closes them. A profile held
-        // offline has its DHT node stopped and nothing to save; the file
-        // from before keeps the last table it had.
-        for p in cfg
-            .profile
-            .iter()
-            .filter(|p| p.dht_enabled() && !profile_registry.held_offline(&p.id))
-        {
-            let Some(engine) = source.engine_for(&p.id) else {
-                continue;
-            };
-            match engine.session_state() {
-                Ok(bytes) if !bytes.is_empty() => {
-                    match write_atomic(&cfg.session_state_path(&p.id), &bytes) {
-                        Ok(()) => {
-                            info!(profile_id = %p.id, bytes = bytes.len(), "session state saved")
-                        }
-                        Err(e) => {
-                            warn!(profile_id = %p.id, error.cause = %e, "failed to save session state")
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => warn!(profile_id = %p.id, error.cause = %e, "session_state() failed"),
-            }
-        }
+        // Persist DHT routing tables for the next start, while the sessions
+        // are still alive: `teardown_network` below closes them.
+        save_session_states(
+            &cfg.profile,
+            |id| profile_registry.held_offline(id),
+            |id| source.engine_for(id),
+            |id| cfg.session_state_path(id),
+        );
 
         // Sessions, then tunnels, then the kill switch — see
         // `teardown_network`. The daemon brought the tunnels up, so it owns
@@ -1521,6 +1465,140 @@ impl DaemonHandle {
 
         info!("torrentd: clean exit");
         exit_code
+    }
+}
+
+/// Set `profile_boot_failed` for every configured profile: 1 with its
+/// failure's class as `reason` for one in `failed`, 0 with `reason="none"`
+/// for one that came up, so a count of the series is a count of the
+/// profiles.
+fn export_boot_failures(
+    metrics: &dyn MetricsSink,
+    configured: &[torrentd_engine::ProfileConfig],
+    failed: &[crate::profile_registry::FailedProfile],
+) {
+    for p in configured {
+        let cause = failed.iter().find(|f| f.config.id == p.id).map(|f| f.cause);
+        metrics.set_gauge(
+            "profile_boot_failed",
+            if cause.is_some() { 1.0 } else { 0.0 },
+            &[
+                ("profile_id", p.id.as_str()),
+                (
+                    "reason",
+                    cause.map_or(BootFailure::NONE, BootFailure::label),
+                ),
+            ],
+        );
+    }
+}
+
+/// How many torrents the registry claims for a profile, and how many of them
+/// the boot accounted for: loaded by a scan, or queued again for the
+/// verification a restart interrupted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClaimTally {
+    claimed: usize,
+    loaded: usize,
+}
+
+impl ClaimTally {
+    /// The claims the boot left unaccounted for, or `None` where it
+    /// accounted for every one.
+    fn unloaded(self) -> Option<usize> {
+        (self.claimed > self.loaded).then(|| self.claimed - self.loaded)
+    }
+}
+
+/// Each of `profiles` with its [`ClaimTally`]: what `registry` claims for
+/// it, against what the scans loaded for it (`loaded_by_profile`) and the
+/// claims of its the boot requeued (`requeued`).
+fn claim_tallies(
+    profiles: Vec<ProfileId>,
+    registry: &AssignmentRegistry,
+    loaded_by_profile: &std::collections::HashMap<ProfileId, usize>,
+    requeued: &HashSet<libtorrent_safe::InfoHash>,
+) -> Vec<(ProfileId, ClaimTally)> {
+    let mut requeued_by_profile: std::collections::HashMap<ProfileId, usize> =
+        std::collections::HashMap::new();
+    for ih in requeued {
+        if let Some(profile) = registry.lookup(ih) {
+            *requeued_by_profile.entry(profile).or_default() += 1;
+        }
+    }
+    profiles
+        .into_iter()
+        .map(|profile| {
+            let tally = ClaimTally {
+                claimed: registry.for_profile(&profile).len(),
+                loaded: loaded_by_profile.get(&profile).copied().unwrap_or(0)
+                    + requeued_by_profile.get(&profile).copied().unwrap_or(0),
+            };
+            (profile, tally)
+        })
+        .collect()
+}
+
+/// The info-hashes `registry` claims that are in neither `a` nor `b`: the
+/// claims the boot left unloaded (neither loaded nor requeued), and the ones
+/// it handed to a session (neither unloaded nor requeued).
+fn claims_outside<'a>(
+    registry: &AssignmentRegistry,
+    a: &'a HashSet<libtorrent_safe::InfoHash>,
+    b: &'a HashSet<libtorrent_safe::InfoHash>,
+) -> impl Iterator<Item = libtorrent_safe::InfoHash> + 'a {
+    registry
+        .entries()
+        .into_iter()
+        .map(|(ih, _)| ih)
+        .filter(move |ih| !a.contains(ih) && !b.contains(ih))
+}
+
+/// What the engine asks before it resumes or keeps running a torrent of a
+/// profile: whether the VPN monitor has fenced that profile. The engine has
+/// no concept of a tunnel, so it is told; a profile that is not live is not
+/// fenced, for it has no session to hold.
+fn profile_fenced(profiles: Arc<ProfileRegistry>) -> torrentd_engine::ProfileFenced {
+    Arc::new(move |id: &torrentd_engine::ProfileId| {
+        profiles
+            .resolve(id)
+            .active()
+            .is_some_and(|e| e.health().status == ProfileStatus::VpnDown)
+    })
+}
+
+/// Persist each profile's DHT routing table, as `engine_for` gives its
+/// session, at `path_for` its id, for the next start. Only a host profile
+/// with DHT enabled has one: a tunnelled profile runs with DHT off by
+/// construction and has nothing to save. A profile held offline has its DHT
+/// node stopped and nothing to save; the file from before keeps the last
+/// table it had. Nor is an empty answer saved, which would leave the next
+/// start nothing to restore from in place of the table it had.
+fn save_session_states(
+    profiles: &[torrentd_engine::ProfileConfig],
+    held_offline: impl Fn(&ProfileId) -> bool,
+    engine_for: impl Fn(&ProfileId) -> Option<Arc<dyn TorrentEngine>>,
+    path_for: impl Fn(&ProfileId) -> std::path::PathBuf,
+) {
+    for p in profiles
+        .iter()
+        .filter(|p| p.dht_enabled() && !held_offline(&p.id))
+    {
+        let Some(engine) = engine_for(&p.id) else {
+            continue;
+        };
+        match engine.session_state() {
+            Ok(bytes) if !bytes.is_empty() => match write_atomic(&path_for(&p.id), &bytes) {
+                Ok(()) => {
+                    info!(profile_id = %p.id, bytes = bytes.len(), "session state saved")
+                }
+                Err(e) => {
+                    warn!(profile_id = %p.id, error.cause = %e, "failed to save session state")
+                }
+            },
+            Ok(_) => {}
+            Err(e) => warn!(profile_id = %p.id, error.cause = %e, "session_state() failed"),
+        }
     }
 }
 
@@ -1689,6 +1767,301 @@ mod tests {
         assert!(
             subscribed_after.try_recv().is_err(),
             "a receiver subscribed after the send cannot see it",
+        );
+    }
+
+    /// The packaged unit's `TimeoutStartSec` is set on the boot's stall
+    /// bound, and its comment tells the operator what that bound is: a boot
+    /// is extended until it has gone this long without progress. The two
+    /// have to agree, or a unit tuned to the comment is tuned to a bound the
+    /// daemon does not keep.
+    #[test]
+    fn the_boot_stall_bound_is_the_one_the_unit_file_documents() {
+        let unit = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/torrentd.service"),
+        )
+        .expect("read deploy/torrentd.service");
+        let secs = BOOT_STALL_BOUND.as_secs();
+        assert_eq!(
+            secs % 60,
+            0,
+            "a bound of whole minutes: {BOOT_STALL_BOUND:?}"
+        );
+        let minutes = secs / 60;
+        for said in [
+            format!("gives it {minutes} more minutes"),
+            format!("gone {minutes} minutes without progress"),
+        ] {
+            assert!(
+                unit.contains(&said),
+                "deploy/torrentd.service does not say {said:?} of a {BOOT_STALL_BOUND:?} bound",
+            );
+        }
+    }
+
+    /// The `profile_boot_failed` gauges a boot with one profile up and one
+    /// failed sets: each its own, the failed one 1 under its failure's
+    /// class and the live one 0 under `none`.
+    #[test]
+    fn each_profile_reads_its_own_boot_failure() {
+        use crate::profile_registry::FailedProfile;
+        use crate::startup::test_support::cfg_with;
+        use crate::startup::test_support::host;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with(dir.path(), &[host("up", false), host("down", false)]);
+        let failed = [FailedProfile {
+            config: cfg.profile[1].clone(),
+            reason: "it did not come up".to_string(),
+            cause: BootFailure::Other,
+        }];
+        let sink = torrentd_engine::RecordingSink::new();
+        export_boot_failures(&sink, &cfg.profile, &failed);
+        let gauges: Vec<(f64, Vec<(String, String)>)> = sink
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                torrentd_engine::metrics::MetricCall::SetGauge {
+                    name,
+                    value,
+                    labels,
+                } if name == "profile_boot_failed" => Some((value, labels)),
+                _ => None,
+            })
+            .collect();
+        let labels = |id: &str, reason: &str| {
+            vec![
+                ("profile_id".to_string(), id.to_string()),
+                ("reason".to_string(), reason.to_string()),
+            ]
+        };
+        assert_eq!(
+            gauges,
+            vec![(0.0, labels("up", "none")), (1.0, labels("down", "other"))],
+        );
+    }
+
+    fn ih(n: u8) -> libtorrent_safe::InfoHash {
+        libtorrent_safe::InfoHash([n; 20])
+    }
+
+    /// A registry claiming torrents 1 to 3 for `a` and 4 for `b`.
+    fn claiming(dir: &std::path::Path) -> AssignmentRegistry {
+        let registry = AssignmentRegistry::new_empty(dir.join("registry.db"));
+        for (n, profile) in [(1, "a"), (2, "a"), (3, "a"), (4, "b")] {
+            registry.assign(ih(n), ProfileId::new(profile)).unwrap();
+        }
+        registry
+    }
+
+    /// A profile's claims are accounted for by what the scans loaded and
+    /// what the boot requeued for it, and only the rest is reported
+    /// unloaded; a requeued claim counts for the profile that holds it.
+    #[test]
+    fn the_claims_left_unloaded_are_those_neither_loaded_nor_requeued() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = claiming(dir.path());
+        let (a, b) = (ProfileId::new("a"), ProfileId::new("b"));
+        let loaded_by_profile = std::collections::HashMap::from([(a.clone(), 1)]);
+        let tally = |requeued: &[u8]| {
+            let requeued = requeued.iter().map(|n| ih(*n)).collect();
+            claim_tallies(
+                vec![a.clone(), b.clone()],
+                &registry,
+                &loaded_by_profile,
+                &requeued,
+            )
+        };
+
+        let none = tally(&[]);
+        assert_eq!(
+            none,
+            vec![
+                (
+                    a.clone(),
+                    ClaimTally {
+                        claimed: 3,
+                        loaded: 1
+                    }
+                ),
+                (
+                    b.clone(),
+                    ClaimTally {
+                        claimed: 1,
+                        loaded: 0
+                    }
+                ),
+            ],
+        );
+        assert_eq!(none[0].1.unloaded(), Some(2));
+        assert_eq!(none[1].1.unloaded(), Some(1));
+
+        // Two of `a`'s requeued: all three accounted for. One of `b`'s.
+        let requeued = tally(&[2, 3, 4]);
+        assert_eq!(requeued[0].1.loaded, 3);
+        assert_eq!(requeued[0].1.unloaded(), None, "all of a's accounted for");
+        assert_eq!(requeued[1].1.unloaded(), None, "and b's");
+
+        // More accounted for than claimed is nothing unloaded either.
+        let over = ClaimTally {
+            claimed: 1,
+            loaded: 2,
+        };
+        assert_eq!(over.unloaded(), None);
+    }
+
+    /// The boot's two partitions of the registry's claims: what it left
+    /// unloaded is what it neither loaded nor requeued, and what it handed
+    /// to a session is what it neither left unloaded nor requeued.
+    #[test]
+    fn claims_outside_two_sets_are_the_claims_in_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = claiming(dir.path());
+        let set = |ns: &[u8]| -> HashSet<libtorrent_safe::InfoHash> {
+            ns.iter().map(|n| ih(*n)).collect()
+        };
+        let (loaded, requeued) = (set(&[1]), set(&[2]));
+        let unloaded: HashSet<_> = claims_outside(&registry, &loaded, &requeued).collect();
+        assert_eq!(unloaded, set(&[3, 4]));
+        let handed: HashSet<_> = claims_outside(&registry, &unloaded, &requeued).collect();
+        assert_eq!(handed, loaded);
+        assert_eq!(
+            claims_outside(&registry, &HashSet::new(), &HashSet::new()).count(),
+            4,
+            "with nothing excluded, every claim",
+        );
+    }
+
+    /// The engine is told a profile is fenced exactly while the VPN monitor
+    /// holds it down, and never of a profile it does not know.
+    #[test]
+    fn a_profile_reads_fenced_only_while_its_vpn_is_down() {
+        let registry = Arc::new(ProfileRegistry::new(vec![
+            crate::profile_registry::test_host_entry("p"),
+        ]));
+        let fenced = profile_fenced(Arc::clone(&registry));
+        let p = ProfileId::new("p");
+        assert!(!fenced(&p), "a live profile is not fenced");
+        let set = |status| {
+            registry
+                .resolve(&p)
+                .active()
+                .expect("p is live")
+                .update_health(|h| h.status = status)
+        };
+        set(ProfileStatus::VpnDown);
+        assert!(fenced(&p), "fenced while its VPN is down");
+        set(ProfileStatus::Active);
+        assert!(!fenced(&p), "and lifted with it");
+        assert!(!fenced(&ProfileId::new("unknown")), "an unknown profile");
+    }
+
+    /// Session state is asked only of a DHT profile that is not held
+    /// offline, and an empty answer leaves the file from before alone.
+    #[test]
+    fn session_state_is_saved_for_online_dht_profiles_and_not_when_empty() {
+        use crate::startup::test_support::cfg_with;
+        use crate::startup::test_support::host;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with(
+            dir.path(),
+            &[host("dht", true), host("plain", false), host("off", true)],
+        );
+        let engines: std::collections::HashMap<ProfileId, Arc<torrentd_engine::MockEngine>> = cfg
+            .profile
+            .iter()
+            .map(|p| (p.id.clone(), Arc::new(torrentd_engine::MockEngine::new())))
+            .collect();
+        let path_for = |id: &ProfileId| dir.path().join(format!("{id}.dat"));
+        std::fs::write(path_for(&ProfileId::new("dht")), b"the table before").unwrap();
+
+        save_session_states(
+            &cfg.profile,
+            |id| id.as_str() == "off",
+            |id| {
+                engines
+                    .get(id)
+                    .map(|e| Arc::clone(e) as Arc<dyn TorrentEngine>)
+            },
+            path_for,
+        );
+
+        let asked = |id: &str| {
+            engines[&ProfileId::new(id)]
+                .calls()
+                .iter()
+                .any(|c| matches!(c, torrentd_engine::RecordedCall::SessionState))
+        };
+        assert!(asked("dht"), "an online DHT profile is asked");
+        assert!(!asked("plain"), "a profile without DHT has no table");
+        assert!(!asked("off"), "an offline profile's DHT node is stopped");
+        assert_eq!(
+            std::fs::read(path_for(&ProfileId::new("dht"))).unwrap(),
+            b"the table before",
+            "the mock's empty answer did not replace the saved table",
+        );
+        assert!(!path_for(&ProfileId::new("plain")).exists());
+        assert!(!path_for(&ProfileId::new("off")).exists());
+    }
+
+    /// One logged event: its level, and its fields, each `name=value`.
+    type Event = (tracing::Level, Vec<String>);
+
+    /// Every event logged while it is the default subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<parking_lot::Mutex<Vec<Event>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(Vec<String>);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.0.push(format!("{}={v:?}", f.name()));
+                }
+            }
+            let mut fields = Fields(Vec::new());
+            event.record(&mut fields);
+            self.0.lock().push((*event.metadata().level(), fields.0));
+        }
+    }
+
+    /// Once the kill switch is in, each carve-out is said: the API's at
+    /// INFO with its port and interfaces, the DNS one at WARN naming the
+    /// resolvers that see every tracker lookup; none, nothing.
+    #[test]
+    fn the_kill_switch_carveouts_are_said_once_installed() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let logged = Logged::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logged.clone()));
+        warn_kill_switch_carveouts(&vpn::killswitch::Carveouts::new(None, &[], &[]));
+        assert!(logged.0.lock().is_empty(), "no carve-out, nothing said");
+
+        warn_kill_switch_carveouts(&vpn::killswitch::Carveouts::new(
+            Some(8080),
+            &["eth0".to_string()],
+            &["10.43.0.10".parse().unwrap()],
+        ));
+        let logged = logged.0.lock().clone();
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        let (level, fields) = &logged[0];
+        assert_eq!(*level, tracing::Level::INFO, "{logged:?}");
+        assert!(
+            fields.contains(&"api_port=8080".to_string())
+                && fields.contains(&"interfaces=[\"eth0\"]".to_string()),
+            "{fields:?}",
+        );
+        let (level, fields) = &logged[1];
+        assert_eq!(*level, tracing::Level::WARN, "{logged:?}");
+        assert!(
+            fields.contains(&"resolvers=10.43.0.10".to_string()),
+            "{fields:?}",
         );
     }
 }

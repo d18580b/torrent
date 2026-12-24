@@ -5,14 +5,44 @@
 #
 # IMAGE defaults to localhost/torrentd:dev, which `mise run container` builds,
 # and is loaded into the cluster from ARCHIVE (a `podman save` or `docker
-# save` tarball) where one is given, else from podman's or docker's store.
+# save` tarball) where one is given, else from podman's or docker's store on
+# the host, which is saved to an archive first where the cluster runs in the
+# lima guest below.
 # Run as `mise run test-k8s`; CI's k8s job runs it on the image the container
 # job built.
 #
-# Needs k3d, kubectl and helm (mise provides all three), python3, a docker
-# daemon or podman's docker-compatible socket for k3d, and the host kernel's
-# wireguard and nf_tables modules loaded (`modprobe -a wireguard nf_tables`):
-# no pod can load a module.
+# Needs k3d, kubectl and helm (mise provides all three), python3, and a
+# docker k3s can run in. k3s refuses to start without the cpu, cpuset and
+# memory cgroup controllers, so that is one of:
+#   - a rootful docker daemon, at DOCKER_HOST or /var/run/docker.sock;
+#   - a rootless runtime (rootless docker, or podman's docker-compatible
+#     socket through DOCKER_HOST) whose systemd user manager is delegated
+#     cpuset, which stock Fedora's is not;
+#   - /dev/kvm, readable and writable, with qemu-system-$(uname -m) and
+#     qemu-img, for a lima guest (lima.yaml) running a rootful docker, which
+#     this script starts by itself, as the user, when neither of the others
+#     answers. limactl comes from mise.
+# On the first two the host kernel's wireguard and nf_tables modules must be
+# loaded (`modprobe -a wireguard nf_tables`): no pod can load a module. The
+# guest loads its own.
+#
+# Where the cluster runs is decided before anything is created. The endpoint
+# k3d would use is used unless no docker answers there, or it reports itself
+# rootless and the user manager's cgroup lacks cpuset; then the lima guest
+# is used. K8S_TEST_VM=1 forces the guest and K8S_TEST_VM=0 forbids it. With
+# neither route open it fails naming what is missing.
+#
+# The guest lives in $K8S_TEST_VM_HOME (default
+# ${XDG_CACHE_HOME:-~/.cache}/torrentd-k8s-test), as lima instance `k8s`; it
+# is created on first use, which downloads a cloud image and takes some
+# minutes, and recreated when lima.yaml changes, unless it is running, when
+# the run fails asking for it to be stopped. Only a directory this script made
+# has its mode and ACLs set, and an instance `k8s` it did not create is never
+# deleted: the run fails naming it. A guest this run started is stopped on
+# exit, unless K8S_TEST_KEEP=1; its disk stays for the next run.
+# Delete it with
+#   LIMA_HOME=${XDG_CACHE_HOME:-~/.cache}/torrentd-k8s-test limactl delete --force k8s
+# and the cloud image lima cached with `limactl prune`.
 #
 # It creates its own cluster, $K8S_TEST_CLUSTER (default torrentd-e2e), and
 # refuses to run where one of that name exists; it deletes it on exit unless
@@ -67,14 +97,114 @@ step() {
 for tool in k3d kubectl helm python3 sha256sum od; do
   command -v "$tool" >/dev/null || die "$tool is not installed"
 done
-for m in wireguard nf_tables; do
-  [ -d "/sys/module/$m" ] || die "the host kernel has no $m module loaded; run: sudo modprobe -a wireguard nf_tables"
-done
-if ! reach=$(k3d cluster list 2>&1); then
-  die "k3d cannot reach a docker daemon (or podman's docker-compatible socket, through DOCKER_HOST): $reach"
+
+# ---- where the cluster runs -----------------------------------------------
+vm_mode=${K8S_TEST_VM:-}
+case $vm_mode in
+  '' | 0 | 1) ;;
+  *) die "K8S_TEST_VM is 1 (use the lima guest), 0 (never use it) or unset (decide), not '$vm_mode'" ;;
+esac
+# Absolute, but with symlinks kept: resolving one can only lengthen the
+# socket paths checked below.
+vm_home=$(realpath -ms "${K8S_TEST_VM_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/torrentd-k8s-test}")
+vm=k8s
+endpoint=${DOCKER_HOST:-unix:///var/run/docker.sock}
+conditions="test-k8s runs where one of these holds: a rootful docker daemon answers at DOCKER_HOST or /var/run/docker.sock; a rootless runtime's systemd user manager is delegated cpuset (Delegate=cpu cpuset io memory pids on user@.service, then a new login); or /dev/kvm is readable and writable and qemu-system-$(uname -m) and qemu-img are installed, for the lima guest this script starts itself (deploy/k8s-test/lima.yaml)"
+
+# docker_kind ENDPOINT: `rootless` or `rootful` from the SecurityOptions of
+# the daemon's GET /info, `down: REASON` where nothing answers, or `unknown`
+# for an endpoint this probe cannot speak to (ssh://, tls), which is then
+# used as it always was.
+docker_kind() {
+  python3 -I -c '
+import json, os, socket, sys
+from urllib.parse import urlsplit
+u = urlsplit(sys.argv[1])
+if sys.argv[1].startswith("unix://"):
+    s = socket.socket(socket.AF_UNIX)
+    addr = sys.argv[1][len("unix://"):]
+elif u.scheme == "tcp" and u.hostname and not os.environ.get("DOCKER_TLS_VERIFY") and not os.environ.get("DOCKER_CERT_PATH"):
+    s = socket.socket(socket.AF_INET6 if ":" in u.hostname else socket.AF_INET)
+    addr = (u.hostname, u.port or 2375)
+else:
+    print("unknown")
+    sys.exit()
+s.settimeout(10)
+try:
+    s.connect(addr)
+    s.sendall(b"GET /info HTTP/1.0\r\nHost: docker\r\n\r\n")
+    data = b""
+    while chunk := s.recv(65536):
+        data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    status = head.split(b"\r\n", 1)[0].decode(errors="replace")
+    if " 200 " not in status + " ":
+        print("down: GET /info answered " + status)
+        sys.exit()
+    opts = json.loads(body).get("SecurityOptions") or []
+except (OSError, ValueError) as e:
+    print("down: " + str(e))
+    sys.exit()
+print("rootless" if "name=rootless" in opts else "rootful")
+' "$1"
+}
+# The cgroup controllers a rootless runtime's containers can have: those its
+# systemd user manager was delegated, else those of this shell's cgroup.
+user_controllers() {
+  local uid f
+  uid=$(id -u)
+  f=/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers
+  [ -r "$f" ] || f=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/cgroup.controllers
+  cat "$f" 2>/dev/null || true
+}
+# What the lima guest lacks on this host, `; `-separated, or nothing.
+vm_missing() {
+  local missing=() arch sock
+  arch=$(uname -m)
+  command -v limactl >/dev/null || missing+=("limactl is not installed (run: mise install)")
+  if ! [ -r /dev/kvm ] || ! [ -w /dev/kvm ]; then
+    missing+=("/dev/kvm is not readable and writable")
+  fi
+  command -v "qemu-system-$arch" >/dev/null || missing+=("qemu-system-$arch is not installed")
+  command -v qemu-img >/dev/null || missing+=("qemu-img is not installed")
+  # A UNIX socket path holds 107 bytes. lima's longest is ssh's control
+  # socket while ssh creates it, ssh.sock and a 17-character suffix.
+  sock=$vm_home/$vm/ssh.sock.0123456789abcdef
+  [ "${#sock}" -le 107 ] ||
+    missing+=("lima's socket paths under $vm_home would be ${#sock} bytes, over the 107 a UNIX socket path holds: set K8S_TEST_VM_HOME to a shorter path that does not exist yet, which this script makes for itself")
+  local IFS=';'
+  printf '%s' "${missing[*]}" | sed 's/;/; /g'
+}
+
+use_vm=""
+host_problem=""
+if [ "$vm_mode" != 1 ]; then
+  kind=$(docker_kind "$endpoint")
+  case $kind in
+    down:*)
+      host_problem="no docker daemon answers at $endpoint (${kind#down: })"
+      ;;
+    rootless)
+      controllers=$(user_controllers)
+      if ! grep -qw cpuset <<<"$controllers"; then
+        host_problem="the docker at $endpoint is rootless and its user manager's cgroup has only the controllers '$controllers': k3s needs cpuset, and stops with \"failed to find cpuset cgroup (v2)\""
+      fi
+      ;;
+  esac
 fi
-if k3d cluster get "$cluster" >/dev/null 2>&1; then
-  die "a k3d cluster named $cluster already exists; delete it with: k3d cluster delete $cluster"
+case $vm_mode in
+  1) use_vm=1 ;;
+  0) [ -z "$host_problem" ] || die "$host_problem, and K8S_TEST_VM=0 forbids the lima guest. $conditions" ;;
+  *) [ -z "$host_problem" ] || use_vm=1 ;;
+esac
+if [ -n "$use_vm" ]; then
+  vm_lacks=$(vm_missing)
+  [ -z "$vm_lacks" ] || die "${host_problem:+$host_problem, and }the lima guest cannot start: $vm_lacks. $conditions"
+  echo "${host_problem:-K8S_TEST_VM=1}: the cluster runs in the lima guest $vm under $vm_home" >&2
+else
+  for m in wireguard nf_tables; do
+    [ -d "/sys/module/$m" ] || die "the host kernel has no $m module loaded; run: sudo modprobe -a wireguard nf_tables"
+  done
 fi
 
 # The chart's image.repository and image.tag. A digest reference is not
@@ -91,6 +221,7 @@ fi
 tmp=$(mktemp -d)
 created=""
 forwarder=""
+vm_started=""
 export KUBECONFIG=$tmp/kubeconfig
 rm -rf "$artifacts"
 mkdir -p "$artifacts"
@@ -129,10 +260,89 @@ cleanup() {
     k3d kubeconfig get "$cluster" >"$artifacts/kubeconfig" 2>/dev/null || true
     echo "K8S_TEST_KEEP=1: the cluster stays; KUBECONFIG=$artifacts/kubeconfig" >&2
   fi
+  if [ -n "$vm_started" ] && [ "${K8S_TEST_KEEP:-}" != 1 ]; then
+    limactl stop "$vm" >/dev/null 2>&1 || limactl stop --force "$vm" >/dev/null 2>&1 || true
+  elif [ -n "$vm_started" ]; then
+    echo "K8S_TEST_KEEP=1: the lima guest stays up; DOCKER_HOST=unix://$vm_home/$vm/sock/docker.sock; stop it with: LIMA_HOME=$vm_home limactl stop $vm" >&2
+  fi
   rm -rf "$tmp"
   exit "$status"
 }
 trap cleanup EXIT
+
+# ---- the lima guest -------------------------------------------------------
+if [ -n "$use_vm" ]; then
+  export LIMA_HOME=$vm_home
+  # The directory is this script's own when it made it, which the marker
+  # records for later runs. Only then are its mode and ACLs changed: one
+  # K8S_TEST_VM_HOME names that already existed (an existing lima home, or
+  # $HOME) may be shared, and is used as it is.
+  marker=$vm_home/.torrentd-k8s-test
+  if [ ! -e "$vm_home" ]; then
+    mkdir -p "$vm_home"
+    printf 'made by deploy/k8s-test/run.sh for its lima guest\n' >"$marker"
+  fi
+  if [ -e "$marker" ]; then
+    chmod 700 "$vm_home"
+    # A default ACL inherited from a parent directory overrides the modes
+    # lima creates files with: its ssh key would come out group-readable,
+    # and ssh refuses such a key. Strip every ACL under the guest's directory.
+    if command -v getfacl >/dev/null && [ -n "$(getfacl -Rsp "$vm_home" 2>/dev/null)" ]; then
+      command -v setfacl >/dev/null || die "$vm_home carries ACLs and setfacl is not installed to remove them"
+      setfacl -Rbk "$vm_home"
+    fi
+    [ ! -e "$vm_home/_config/user" ] || chmod 600 "$vm_home/_config/user"
+  elif command -v getfacl >/dev/null && [ -n "$(getfacl -sp "$vm_home" 2>/dev/null)" ]; then
+    die "K8S_TEST_VM_HOME=$vm_home was not made by this script and carries ACLs, which would leave lima's ssh key group-readable; name a directory that does not exist yet, which this script makes for itself"
+  fi
+  # The guest is recreated when lima.yaml changes: lima reads a template only
+  # when it creates an instance. Only a guest this script created (the digest
+  # file records it) and that is not running is deleted: a running one may
+  # hold a cluster K8S_TEST_KEEP=1 kept, and one without the file is not ours.
+  want=$(sha256sum <"$here/lima.yaml" | cut -d' ' -f1)
+  digest_file=$vm_home/$vm.lima.yaml.sha256
+  have=$(cat "$digest_file" 2>/dev/null || true)
+  state=$(limactl list "$vm" --format '{{.Status}}' 2>/dev/null || true)
+  if [ -n "$state" ] && [ ! -e "$digest_file" ]; then
+    die "a lima instance $vm exists under $vm_home that this script did not create (no $digest_file); set K8S_TEST_VM_HOME to a directory that does not exist yet, or delete it with: LIMA_HOME=$vm_home limactl delete --force $vm"
+  fi
+  if [ -n "$state" ] && [ "$want" != "$have" ]; then
+    [ "$state" != Running ] ||
+      die "lima.yaml changed since the lima guest $vm was created, and it is running (K8S_TEST_KEEP=1 leaves it up, with its cluster); stop it to have it recreated: LIMA_HOME=$vm_home limactl stop $vm"
+    echo "lima.yaml changed since the guest was created: deleting it" >&2
+    limactl delete --force "$vm"
+    state=""
+  fi
+  if [ -z "$state" ]; then
+    set_bios=()
+    # x86_64 boots the cloud image by BIOS, so no UEFI firmware is needed.
+    [ "$(uname -m)" != x86_64 ] || set_bios=(--set '.firmware.legacyBIOS = true')
+    # Written first, so an instance a failed create leaves behind still
+    # reads as this script's own on the next run.
+    printf '%s\n' "$want" >"$digest_file"
+    limactl create --tty=false --name="$vm" "${set_bios[@]}" "$here/lima.yaml"
+  fi
+  if [ "$state" != Running ]; then
+    step "start the lima guest $vm"
+    vm_started=1
+    limactl start --tty=false --timeout=20m "$vm"
+  fi
+  # The host's own docker, whose store may hold the image.
+  host_docker_host=${DOCKER_HOST:-}
+  export DOCKER_HOST=unix://$vm_home/$vm/sock/docker.sock
+  # A DOCKER_SOCK set for the host's runtime names nothing in the guest.
+  unset DOCKER_SOCK
+  for m in wireguard nf_tables; do
+    limactl shell --workdir / "$vm" test -d "/sys/module/$m" || die "the lima guest's kernel has no $m module loaded"
+  done
+fi
+
+if ! reach=$(k3d cluster list 2>&1); then
+  die "k3d cannot reach a docker daemon (or podman's docker-compatible socket, through DOCKER_HOST): $reach"
+fi
+if k3d cluster get "$cluster" >/dev/null 2>&1; then
+  die "a k3d cluster named $cluster already exists; delete it with: k3d cluster delete $cluster"
+fi
 
 k() {
   kubectl -n "$ns" "$@"
@@ -237,8 +447,23 @@ if [ -n "$archive" ]; then
 elif command -v podman >/dev/null && podman image exists "$image"; then
   podman save --format docker-archive -o "$tmp/image.tar" "$image"
   k3d image import "$tmp/image.tar" -c "$cluster"
-else
+elif [ -z "$use_vm" ]; then
   k3d image import "$image" -c "$cluster"
+else
+  # k3d would look for the image in the guest's docker, which holds none:
+  # take it from the host's docker store, as k3d does where it runs there.
+  host_docker() {
+    if [ -n "$host_docker_host" ]; then
+      DOCKER_HOST=$host_docker_host docker "$@"
+    else
+      env -u DOCKER_HOST docker "$@"
+    fi
+  }
+  if ! command -v docker >/dev/null || ! host_docker image inspect "$image" >/dev/null 2>&1; then
+    die "$image is in neither podman's store nor the host's docker store, and the lima guest's docker holds no images of its own; build it with: mise run container, or pass a \`podman save\` or \`docker save\` archive as the second argument"
+  fi
+  host_docker save -o "$tmp/image.tar" "$image"
+  k3d image import "$tmp/image.tar" -c "$cluster"
 fi
 
 kubectl create namespace "$ns"

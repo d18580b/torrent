@@ -30,6 +30,8 @@ use std::time::Instant;
 mod boot;
 #[path = "daemon/boot_scans.rs"]
 mod boot_scans;
+#[path = "daemon/cli.rs"]
+mod cli;
 #[path = "daemon/hybrid.rs"]
 mod hybrid;
 #[path = "daemon/import.rs"]
@@ -112,6 +114,12 @@ fn wait_healthy(addr: &str) {
 /// As [`wait_healthy`], with a boot deadline of `budget`. The panic names the
 /// last `/healthz` answer, or the error that kept one from arriving, so a boot
 /// that never came up says whether nothing listened or what it answered.
+///
+/// It gives up at once when no daemon this process spawned is running: one
+/// that exited cannot come up, and waiting out the budget for it made a boot
+/// that exits early (a refusal, a crash, a `main` that returns) cost every
+/// test its whole budget, so a suite that failed on it ran for longer than it
+/// was given and was cut off rather than failed.
 fn wait_healthy_within(addr: &str, budget: Duration) {
     let deadline = Instant::now() + budget;
     let last = loop {
@@ -120,12 +128,42 @@ fn wait_healthy_within(addr: &str, budget: Duration) {
             Ok((status, body)) => format!("the last /healthz answered {status}: {body}"),
             Err(e) => format!("the last /healthz attempt failed: {e}"),
         };
+        if !a_spawned_daemon_runs() {
+            panic!("no daemon this test spawned is running, so none can answer on {addr}; {last}");
+        }
         if Instant::now() >= deadline {
             break last;
         }
         std::thread::sleep(Duration::from_millis(200));
     };
     panic!("daemon on {addr} did not become healthy within {budget:?}; {last}");
+}
+
+/// Whether a `torrentd` this process spawned is still running: a child of
+/// this process, by `/proc/<pid>/stat`, that is not a zombie. A child that
+/// exited stays a zombie until it is waited for, and the tests wait for a
+/// daemon only once they are done with it.
+fn a_spawned_daemon_runs() -> bool {
+    let me = std::process::id();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        // Nothing to judge by: keep waiting, as before.
+        return true;
+    };
+    procs.flatten().any(|entry| {
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            return false;
+        };
+        // `pid (comm) state ppid ...`; the name is the binary's file name and
+        // may itself hold `)`, so the fields after it are read from the last.
+        let Some((head, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let mut fields = rest.split_whitespace();
+        let (state, ppid) = (fields.next(), fields.next());
+        head.ends_with("(torrentd")
+            && ppid.and_then(|p| p.parse::<u32>().ok()) == Some(me)
+            && !matches!(state, Some("Z" | "X"))
+    })
 }
 
 /// The daemon's stdout and stderr, written to `daemon.log` in a test's
@@ -236,6 +274,13 @@ fn free_http() -> String {
 ///
 /// `resume_dir` is `p/resume`, so the daemon's state dir — where the
 /// assignment registry lives — is `p` itself.
+///
+/// The profile runs without DHT. A DHT session resolves its bootstrap node
+/// through the host's resolver as it starts, and closing the session waits
+/// for that lookup: with a resolver that does not answer, a daemon sent
+/// SIGTERM moments after boot sat in its teardown for the resolver's whole
+/// timeout, and a test's stop bound read it as a hung shutdown. A test about
+/// the DHT profile's session state turns it on with [`enable_dht`].
 fn write_config(p: &std::path::Path, listen_port: u16, http_addr: &str) -> std::path::PathBuf {
     for sub in ["data", "resume", "torrents"] {
         std::fs::create_dir_all(p.join(sub)).unwrap();
@@ -256,7 +301,7 @@ fn write_config(p: &std::path::Path, listen_port: u16, http_addr: &str) -> std::
              id = \"{PROFILE}\"\n\
              network = \"host\"\n\
              listen_interfaces = \"127.0.0.1:{listen_port}\"\n\
-             dht = true\n",
+             dht = false\n",
             d = p.display()
         ),
     )
@@ -264,12 +309,36 @@ fn write_config(p: &std::path::Path, listen_port: u16, http_addr: &str) -> std::
     cfg
 }
 
+/// Turn DHT on for the profile of the config [`write_config`] wrote at
+/// `cfg`, for a test whose evidence is the session state only a DHT profile
+/// saves. Such a daemon looks its bootstrap node up through the host's
+/// resolver, and its stop waits for that lookup.
+fn enable_dht(cfg: &std::path::Path) {
+    let text = std::fs::read_to_string(cfg).unwrap();
+    assert!(
+        text.contains("dht = false\n"),
+        "not a write_config config: {text}"
+    );
+    std::fs::write(cfg, text.replace("dht = false\n", "dht = true\n")).unwrap();
+}
+
 /// Write a daemon config into `p` and spawn the binary against it.
 fn spawn_daemon(p: &std::path::Path, listen_port: u16, http_addr: &str) -> Child {
+    spawn_config(&write_config(p, listen_port, http_addr))
+}
+
+/// As [`spawn_daemon`], with DHT on ([`enable_dht`]).
+fn spawn_dht_daemon(p: &std::path::Path, listen_port: u16, http_addr: &str) -> Child {
     let cfg = write_config(p, listen_port, http_addr);
+    enable_dht(&cfg);
+    spawn_config(&cfg)
+}
+
+/// Spawn the binary against the config at `cfg`.
+fn spawn_config(cfg: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_torrentd"))
         .arg("--config")
-        .arg(&cfg)
+        .arg(cfg)
         .spawn()
         .expect("spawn daemon")
 }

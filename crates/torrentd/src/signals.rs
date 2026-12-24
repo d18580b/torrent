@@ -291,6 +291,39 @@ mod tests {
         assert!(matches!(got, Ok(ShutdownReason::Sigterm)));
     }
 
+    /// tokio's own stream, read through the trait `dispatch` reads, waits
+    /// for a signal and yields one `Some` once it is delivered. A stream that
+    /// yielded `None` would end the listener at once, and every SIGTERM after
+    /// it would be caught by a handler with nothing behind it; one that
+    /// yielded `Some` unprompted would report a shutdown nobody asked for.
+    ///
+    /// SIGUSR2, which nothing in the daemon handles: the handler this
+    /// installs stays for the rest of the test process, which only means a
+    /// SIGUSR2 sent to it later is ignored rather than fatal. SIGTERM, SIGINT
+    /// and SIGHUP are left alone, for the reason the module gives.
+    #[tokio::test]
+    async fn a_real_signal_stream_waits_for_its_signal_and_yields_it() {
+        use std::time::Duration;
+
+        let mut stream = signal(SignalKind::user_defined2()).expect("install a SIGUSR2 handler");
+        let idle =
+            tokio::time::timeout(Duration::from_millis(300), SignalStream::next(&mut stream));
+        assert!(
+            idle.await.is_err(),
+            "the stream yielded before any signal was delivered",
+        );
+
+        let sent = std::process::Command::new("kill")
+            .args(["-USR2", &std::process::id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(sent.success(), "kill -USR2 exited {sent}");
+        let got = tokio::time::timeout(Duration::from_secs(10), SignalStream::next(&mut stream))
+            .await
+            .expect("the delivered SIGUSR2 never arrived");
+        assert_eq!(got, Some(()), "a delivered signal yields `Some`");
+    }
+
     /// EOF on every stream ends the loop rather than panicking `select!` with
     /// "all branches are disabled and there is no else branch".
     #[tokio::test]

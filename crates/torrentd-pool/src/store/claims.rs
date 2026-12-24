@@ -177,6 +177,22 @@ impl PoolStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Every torrent that claims the file at `rel_path` under `root_id`,
+    /// sorted. Empty for a path no torrent claims, indexed or not.
+    ///
+    /// The single-path form of [`PoolStore::claims_of`], read the other way:
+    /// a relocate whose move failed asks it of each file it would remove from
+    /// the destination, which another torrent may have been placed over
+    /// while the move ran.
+    #[tracing::instrument(name = "pool_store.claimants", level = "debug", skip_all, fields(root_id = root_id), err(level = "debug"))]
+    pub fn claimants(&self, root_id: i64, rel_path: &str) -> Result<Vec<String>, PoolError> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT infohash FROM claim WHERE root_id = ?1 AND rel_path = ?2 ORDER BY infohash",
+        )?;
+        let rows = st.query_map(params![root_id, rel_path], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Whether any file `infohash` claims is claimed by another torrent too —
     /// shared payload or a conflict, either of which makes moving or deleting
     /// those bytes for one torrent break the other.
