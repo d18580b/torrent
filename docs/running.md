@@ -2939,6 +2939,12 @@ A restart would throw away the state you are trying to capture.
    daemon reads at every start, so a level left at `debug` there survives the
    next restart too.
 
+libtorrent's own log messages (target `torrentd_engine::handler::log`) are the
+exception: a session posts them only if that target was at `debug` when the
+daemon started, so a reload does not bring them. To capture them, start the
+daemon with `log_level = "debug"`, or with
+`log_filter = "torrentd_engine::handler::log=debug"` for them alone.
+
 **One subsystem only.** `log_filter` takes `EnvFilter` directives laid over
 `log_level`, and is reloadable the same way: `log_filter =
 "torrentd::pool::apply=debug"` raises the pool's apply step to `debug` and

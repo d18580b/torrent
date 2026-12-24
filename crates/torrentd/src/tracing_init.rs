@@ -130,6 +130,10 @@ use crate::redact::redact_urls;
 use crate::redact::redact_urls_host_only;
 use crate::telemetry::Telemetry;
 
+/// The target of libtorrent's own log messages, which
+/// `torrentd_engine::handlers::log_msg` logs at debug.
+const LIBTORRENT_LOG_TARGET: &str = "torrentd_engine::handler::log";
+
 /// The targets whose lines quote tracker URLs verbatim, in whatever shape the
 /// tracker uses: libtorrent's own log messages
 /// (`torrentd_engine::handlers::log_msg`), and the tracker alert lines
@@ -139,10 +143,7 @@ use crate::telemetry::Telemetry;
 /// rather than to the credential shapes [`redact_urls`] recognises, so a
 /// passkey of any shape (a UUID, a short key, a base64url key) stays out of
 /// the log.
-const HOST_ONLY_TARGETS: &[&str] = &[
-    "torrentd_engine::handler::log",
-    "torrentd_engine::handler::tracker",
-];
+const HOST_ONLY_TARGETS: &[&str] = &[LIBTORRENT_LOG_TARGET, "torrentd_engine::handler::tracker"];
 
 /// Wraps an event formatter and redacts credential-carrying URLs from the
 /// complete formatted line, so event fields and the span fields the JSON
@@ -550,6 +551,27 @@ impl LogReloadHandle {
     pub fn rust_log_is_set(&self) -> bool {
         self.rust_log.is_some()
     }
+
+    /// Whether the log filter `level` and `log_filter` make, under the
+    /// `RUST_LOG` directives the daemon started with ([`build_filter`]),
+    /// writes libtorrent's own log messages: their target at debug.
+    ///
+    /// Asked of a subscriber holding that filter alone. The installed one
+    /// cannot answer: its filters are per-layer, and for those
+    /// tracing-subscriber's `Registry` answers `tracing::enabled!` with
+    /// `true` while any of its 64 filter slots has not refused, which with
+    /// fewer than 64 filters is always.
+    ///
+    /// A directive scoped to a span (`[alert]=debug`) does not count, as the
+    /// question is asked outside any span.
+    pub fn writes_libtorrent_log(&self, level: LogLevel, log_filter: Option<&str>) -> bool {
+        build_filter(level, log_filter, self.rust_log.as_deref()).is_ok_and(|filter| {
+            tracing::subscriber::with_default(
+                tracing_subscriber::registry().with(filter),
+                || tracing::enabled!(target: LIBTORRENT_LOG_TARGET, Level::DEBUG),
+            )
+        })
+    }
 }
 
 /// The tracing target of every crate in the workspace, each of which
@@ -659,10 +681,9 @@ where
 /// nothing, and the record it leaves stands. Every WARN and ERROR callsite
 /// is one every filter passes at the default level, so one that followed a
 /// check its thread made was dropped by each layer whose filter had refused
-/// the check: from the log, the count and the trace at once. The check
-/// `startup::profiles::session_settings` makes at boot, of a DEBUG target all
-/// three refuse at `info`, lost the ERROR line naming why a VPN profile did
-/// not come up.
+/// the check: from the log, the count and the trace at once. One such check
+/// at boot, of a DEBUG target all three refuse at `info`, lost the ERROR line
+/// naming why a VPN profile did not come up.
 ///
 /// Spans and events at INFO and below already had `sometimes`, as some layer
 /// refuses each of them, so this costs the WARN and ERROR ones a filter pass
@@ -939,6 +960,37 @@ where
     )
 }
 
+/// Set, to the value [`run_in_a_process_of_its_own`] was given, in the process
+/// it starts, the only one in which the ignored test it names does anything.
+#[cfg(test)]
+pub(crate) const OWN_PROCESS: &str = "TORRENTD_TEST_TRACING_OWN_PROCESS";
+
+/// Run the ignored test `name` in a process of its own, this test binary
+/// again, where it can install the global subscriber as [`init`] does, with
+/// [`OWN_PROCESS`] set to `value` and no `RUST_LOG`. Panics unless it passes.
+#[cfg(test)]
+pub(crate) fn run_in_a_process_of_its_own(name: &str, value: &str) {
+    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            name,
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OWN_PROCESS, value)
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("run this test binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{value}: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "the filter ran no test: {stdout}"
+    );
+}
+
 /// An in-memory log a test hands to `fmt_layer` and reads back.
 #[cfg(test)]
 #[derive(Clone, Default)]
@@ -1146,14 +1198,8 @@ mod tests {
         );
     }
 
-    /// Set in the process
-    /// [`an_event_after_an_enabled_check_is_written_and_counted`] starts, the
-    /// only one in which [`an_enabled_check_in_a_process_of_its_own`] runs.
-    const OWN_PROCESS: &str = "TORRENTD_TEST_TRACING_OWN_PROCESS";
-
     /// A WARN or ERROR event that follows a `tracing::enabled!` check on its
-    /// thread, as `startup::profiles::session_settings` makes one at boot, is
-    /// written and counted.
+    /// thread is written and counted.
     ///
     /// The events run in a process of their own: this test binary again,
     /// filtered to [`an_enabled_check_in_a_process_of_its_own`], with the
@@ -1164,24 +1210,9 @@ mod tests {
     /// event is filtered afresh and the fault does not show.
     #[test]
     fn an_event_after_an_enabled_check_is_written_and_counted() {
-        let name = "tracing_init::tests::an_enabled_check_in_a_process_of_its_own";
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                name,
-                "--exact",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(OWN_PROCESS, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{stdout}\n{stderr}");
-        assert!(
-            stdout.contains("test result: ok. 1 passed"),
-            "the filter ran no test: {stdout}"
+        run_in_a_process_of_its_own(
+            "tracing_init::tests::an_enabled_check_in_a_process_of_its_own",
+            "1",
         );
     }
 
@@ -1203,13 +1234,12 @@ mod tests {
             Telemetry::ids_only().tracer(),
         );
         tracing::subscriber::set_global_default(subscriber).expect("the first subscriber here");
-        // `session_settings`' check: a target and level every layer's filter
-        // refuses at `info`. Nothing is dispatched after it.
-        let alert_logs =
-            || tracing::enabled!(target: "torrentd_engine::handler::log", Level::DEBUG);
-        alert_logs();
+        // A check of a target and level every layer's filter refuses at
+        // `info`. Nothing is dispatched after it.
+        let refused = || tracing::enabled!(target: LIBTORRENT_LOG_TARGET, Level::DEBUG);
+        refused();
         tracing::error!(target: "torrentd::startup", "an error after a refused check");
-        alert_logs();
+        refused();
         tracing::warn!(target: "torrentd::vpn", "a warning after a refused check");
         // A check the counting layer's filter refuses and the others pass.
         tracing::enabled!(target: "torrentd::vpn", Level::INFO);
@@ -1235,6 +1265,39 @@ mod tests {
         };
         assert_eq!(n("error", "torrentd::startup"), 1, "the error is counted");
         assert_eq!(n("warn", "torrentd::vpn"), 2, "both warnings are counted");
+    }
+
+    #[test]
+    fn libtorrents_log_is_written_only_where_its_target_is_at_debug() {
+        use LogLevel::Debug;
+        use LogLevel::Info;
+        let own = "torrentd_engine::handler::log";
+        for (level, log_filter, rust_log, want) in [
+            (Info, None, None, false),
+            (Debug, None, None, true),
+            (Info, Some(format!("{own}=debug")), None, true),
+            (Info, Some(format!("{own}=trace")), None, true),
+            (Info, Some("torrentd::vpn=trace".into()), None, false),
+            (Debug, Some(format!("{own}=info")), None, false),
+            // `RUST_LOG` stands in for `log_level` and wins over `log_filter`.
+            (Debug, None, Some("info"), false),
+            (Info, None, Some("torrentd_engine=debug"), true),
+            (
+                Info,
+                Some(format!("{own}=debug")),
+                Some("torrentd_engine::handler::log=warn"),
+                false,
+            ),
+        ] {
+            let log_filter = log_filter.as_deref();
+            let (handle, _subscriber) =
+                for_tests_filtered(level, log_filter, rust_log, std::io::sink);
+            assert_eq!(
+                handle.writes_libtorrent_log(level, log_filter),
+                want,
+                "{level:?}, log_filter {log_filter:?}, RUST_LOG {rust_log:?}"
+            );
+        }
     }
 
     /// Emit one event per (target, level) the filter tests judge, each with
