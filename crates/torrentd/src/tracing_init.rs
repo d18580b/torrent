@@ -104,9 +104,11 @@ use opentelemetry::trace::TraceId;
 use opentelemetry_sdk::trace::SdkTracer;
 use tracing::dispatcher::WeakDispatch;
 use tracing::span;
+use tracing::subscriber::Interest;
 use tracing::Dispatch;
 use tracing::Event;
 use tracing::Level;
+use tracing::Metadata;
 use tracing::Subscriber;
 use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -643,11 +645,42 @@ where
     Ok(handle)
 }
 
+/// Gives every callsite the interest `sometimes`, so each event and span is
+/// put to the layers' own filters before it is dispatched, never only when
+/// one of them refuses its callsite.
+///
+/// A per-layer filter's verdict is per-thread state that tracing-subscriber
+/// keeps from the filtering of an event to its dispatch: each filter records
+/// whether it passes the event, and its layer reads that record, and clears
+/// it, when the event is dispatched. A callsite every filter passes would
+/// have the interest `always`, and tracing dispatches such a callsite
+/// without filtering it, so its layers read the record the thread's last
+/// filtering left. A `tracing::enabled!` check filters and dispatches
+/// nothing, and the record it leaves stands. Every WARN and ERROR callsite
+/// is one every filter passes at the default level, so one that followed a
+/// check its thread made was dropped by each layer whose filter had refused
+/// the check: from the log, the count and the trace at once. The check
+/// `startup::profiles::session_settings` makes at boot, of a DEBUG target all
+/// three refuse at `info`, lost the ERROR line naming why a VPN profile did
+/// not come up.
+///
+/// Spans and events at INFO and below already had `sometimes`, as some layer
+/// refuses each of them, so this costs the WARN and ERROR ones a filter pass
+/// each and no others.
+struct FilterEveryCallsite;
+
+impl<S: Subscriber> Layer<S> for FilterEveryCallsite {
+    fn register_callsite(&self, _metadata: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+}
+
 /// The daemon's subscriber: the OpenTelemetry layer giving spans at INFO
 /// and above their ids (and exporting them, where `tracer`'s provider
 /// does), the JSON layer behind the reloadable `filter` writing those ids
 /// into each line, and beside them the layer counting WARN and ERROR events
-/// into `counts`, which `filter` does not hold back.
+/// into `counts`, which `filter` does not hold back. Every event and span
+/// is filtered afresh ([`FilterEveryCallsite`]).
 fn subscriber<W>(
     filter: EnvFilter,
     rust_log: Option<String>,
@@ -673,7 +706,8 @@ where
         )
         .with(RecordTraceIds::default())
         .with(RecordRequestIds)
-        .with(CountLogEvents(counts).with_filter(LevelFilter::WARN));
+        .with(CountLogEvents(counts).with_filter(LevelFilter::WARN))
+        .with(FilterEveryCallsite);
     (
         LogReloadHandle {
             inner: handle,
@@ -1110,6 +1144,97 @@ mod tests {
             counts.snapshot().len(),
             LOG_EVENT_LEVELS.len() * LOG_EVENT_TARGETS.len()
         );
+    }
+
+    /// Set in the process
+    /// [`an_event_after_an_enabled_check_is_written_and_counted`] starts, the
+    /// only one in which [`an_enabled_check_in_a_process_of_its_own`] runs.
+    const OWN_PROCESS: &str = "TORRENTD_TEST_TRACING_OWN_PROCESS";
+
+    /// A WARN or ERROR event that follows a `tracing::enabled!` check on its
+    /// thread, as `startup::profiles::session_settings` makes one at boot, is
+    /// written and counted.
+    ///
+    /// The events run in a process of their own: this test binary again,
+    /// filtered to [`an_enabled_check_in_a_process_of_its_own`], with the
+    /// subscriber installed as the global default, as [`init`] installs it.
+    /// Only there is each callsite's interest this subscriber's alone. In a
+    /// test that scopes it, the dispatcher `with_subscriber` pins (and any
+    /// other test's) makes every callsite's interest `sometimes`, so every
+    /// event is filtered afresh and the fault does not show.
+    #[test]
+    fn an_event_after_an_enabled_check_is_written_and_counted() {
+        let name = "tracing_init::tests::an_enabled_check_in_a_process_of_its_own";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                name,
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(OWN_PROCESS, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("test result: ok. 1 passed"),
+            "the filter ran no test: {stdout}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by an_event_after_an_enabled_check_is_written_and_counted"]
+    fn an_enabled_check_in_a_process_of_its_own() {
+        // The netns tasks run every ignored test in this binary; outside the
+        // process its parent starts, it installs nothing and passes.
+        if std::env::var_os(OWN_PROCESS).is_none() {
+            return;
+        }
+        let counts: &'static LogEventCounts = Box::leak(Box::new(LogEventCounts::new()));
+        let buf = Buf::default();
+        let (_handle, subscriber) = subscriber(
+            build_filter(LogLevel::Info, None, None).unwrap(),
+            None,
+            buf.clone(),
+            counts,
+            Telemetry::ids_only().tracer(),
+        );
+        tracing::subscriber::set_global_default(subscriber).expect("the first subscriber here");
+        // `session_settings`' check: a target and level every layer's filter
+        // refuses at `info`. Nothing is dispatched after it.
+        let alert_logs =
+            || tracing::enabled!(target: "torrentd_engine::handler::log", Level::DEBUG);
+        alert_logs();
+        tracing::error!(target: "torrentd::startup", "an error after a refused check");
+        alert_logs();
+        tracing::warn!(target: "torrentd::vpn", "a warning after a refused check");
+        // A check the counting layer's filter refuses and the others pass.
+        tracing::enabled!(target: "torrentd::vpn", Level::INFO);
+        tracing::warn!(target: "torrentd::vpn", "a warning after a passed check");
+
+        let out = buf.text();
+        for message in [
+            "an error after a refused check",
+            "a warning after a refused check",
+            "a warning after a passed check",
+        ] {
+            assert!(
+                out.contains(message),
+                "{message:?} is not in the log:\n{out}"
+            );
+        }
+        let n = |level: &str, target: &str| {
+            counts
+                .snapshot()
+                .into_iter()
+                .find(|(l, t, _)| *l == level && *t == target)
+                .map_or(0, |(_, _, n)| n)
+        };
+        assert_eq!(n("error", "torrentd::startup"), 1, "the error is counted");
+        assert_eq!(n("warn", "torrentd::vpn"), 2, "both warnings are counted");
     }
 
     /// Emit one event per (target, level) the filter tests judge, each with
