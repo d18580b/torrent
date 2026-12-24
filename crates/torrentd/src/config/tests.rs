@@ -1866,6 +1866,73 @@ fn a_database_behind_a_dangling_symlink_into_a_root_is_refused() {
 }
 
 #[test]
+fn a_root_behind_a_dangling_symlink_is_resolved_to_its_target() {
+    // Creating the state creates the link's target, so the root then holds it.
+    for root in ["{a}/rootlink", "{a}/rootlink/sub"] {
+        let msg = refusal_through_a_symlink(
+            |real| {
+                std::os::unix::fs::symlink(real.join("disk/pool"), real.join("rootlink")).unwrap()
+            },
+            [
+                &format!("roots = [\"{root}\"]"),
+                "resume_dir = \"{d}/disk/pool/sub/resume\"",
+                "",
+                "",
+            ],
+        );
+        assert!(msg.contains("resume_dir ("), "{root}: {msg}");
+        assert!(msg.contains("inside the managed root"), "{root}: {msg}");
+    }
+}
+
+#[test]
+fn a_symlink_loop_inside_a_root_is_refused_and_does_not_hang() {
+    // On a thread of its own, so an endless walk fails here, not at the
+    // suite's timeout.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let msg = refusal_through_a_symlink(
+            |real| {
+                std::fs::create_dir(real.join("pool")).unwrap();
+                std::os::unix::fs::symlink("two", real.join("pool/one")).unwrap();
+                std::os::unix::fs::symlink("one", real.join("pool/two")).unwrap();
+            },
+            [
+                "roots = [\"{d}/pool\"]",
+                "resume_dir = \"{d}/pool/one/resume\"",
+                "",
+                "",
+            ],
+        );
+        tx.send(msg).unwrap();
+    });
+    let msg = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("config validation returns on a symlink loop");
+    assert!(msg.contains("inside the managed root"), "got: {msg}");
+}
+
+#[test]
+fn relative_state_not_yet_created_is_refused_under_a_root_holding_the_working_directory() {
+    // Validation creates nothing, so the working directory stays as it is.
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    for root in [cwd.as_path(), cwd.parent().unwrap()] {
+        let msg = refusal_through_a_symlink(
+            |_| {},
+            [
+                &format!("roots = [\"{}\"]", root.display()),
+                "resume_dir = \"absent/resume\"",
+                "",
+                "",
+            ],
+        );
+        let named = format!("resume_dir ({})", cwd.join("absent/resume").display());
+        assert!(msg.contains(&named), "{}: {msg}", root.display());
+        assert!(msg.contains("inside the managed root"), "got: {msg}");
+    }
+}
+
+#[test]
 fn profiles_sharing_a_store_directory_not_yet_created_are_refused_through_a_symlink() {
     let second = r#"resume_dir = "{a}/shared"
 
@@ -1874,7 +1941,16 @@ id = "second"
 network = "host"
 listen_interfaces = "0.0.0.0:6882"
 resume_dir = "{d}/shared""#;
-    let msg = refusal_through_a_symlink(|_| {}, ["roots = [\"{d}/pool\"]", "", second, ""]);
+    let roots = "roots = [\"{d}/pool\"]";
+    let msg = refusal_through_a_symlink(|_| {}, [roots, "", second, ""]);
+    assert!(msg.contains("/shared"), "got: {msg}");
+    assert!(!msg.contains("managed root"), "got: {msg}");
+
+    // One profile's own link, dangling until the other's directory is made.
+    let msg = refusal_through_a_symlink(
+        |real| std::os::unix::fs::symlink("shared", real.join("link")).unwrap(),
+        [roots, "", &second.replace("{a}/shared", "{a}/link"), ""],
+    );
     assert!(msg.contains("/shared"), "got: {msg}");
     assert!(!msg.contains("managed root"), "got: {msg}");
 }

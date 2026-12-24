@@ -15,43 +15,47 @@ use super::mounts::check_roots_do_not_alias;
 use super::Config;
 use super::HttpListen;
 
-/// `path` made absolute with every symlink in its existing part resolved, and
-/// the components that do not exist yet appended: where a directory created at
-/// `path` would land. Equal to [`Path::canonicalize`] for a path that exists.
-fn resolve_existing(path: &Path) -> PathBuf {
-    let Ok(absolute) = std::path::absolute(path) else {
+/// Where a file or directory created at `path` would land: `path` made
+/// absolute, every symlink followed whether or not its target exists yet, and
+/// the components that do not exist appended. Equal to [`Path::canonicalize`]
+/// for a path that exists.
+///
+/// A dangling symlink is followed because it stops dangling once something is
+/// created at its target: SQLite creates a database there, and a store made
+/// under a root's target makes the root's own link lead to it.
+fn resolve_creatable(path: &Path) -> PathBuf {
+    let Ok(mut rest) = std::path::absolute(path) else {
         return path.to_path_buf();
     };
     let mut resolved = PathBuf::new();
-    for component in absolute.components() {
+    // The kernel's own bound. A loop reaches it, and is then kept as written.
+    let mut links_left = 40;
+    loop {
+        let mut components = rest.components();
+        let Some(component) = components.next() else {
+            return resolved;
+        };
+        let after = components.as_path().to_path_buf();
         if component == Component::ParentDir {
             // Of a resolved directory, or of one that will be created as a
             // plain directory, so the lexical parent is the real one.
             resolved.pop();
+            rest = after;
             continue;
         }
         resolved.push(component);
         if let Ok(real) = resolved.canonicalize() {
             resolved = real;
+        } else if links_left > 0 {
+            if let Ok(target) = fs::read_link(&resolved) {
+                links_left -= 1;
+                resolved.pop();
+                rest = target.join(after);
+                continue;
+            }
         }
+        rest = after;
     }
-    resolved
-}
-
-/// [`resolve_existing`], also following a final symlink whose target does not
-/// exist yet: SQLite creates a database through such a link, at its target.
-fn resolve_creatable(path: &Path) -> PathBuf {
-    let mut resolved = resolve_existing(path);
-    // What exists is already resolved, so a link left here dangles or loops.
-    // The bound, the kernel's own, ends a loop.
-    for _ in 0..40 {
-        let Ok(target) = fs::read_link(&resolved) else {
-            break;
-        };
-        resolved.pop();
-        resolved = resolve_existing(&resolved.join(target));
-    }
-    resolved
 }
 
 impl Config {
@@ -229,7 +233,7 @@ impl Config {
             // the very same protected payload as unclaimed under the other —
             // and that is what a delete plan acts on. Compare resolved paths,
             // so a symlinked or non-normalised alias cannot slip past.
-            let resolved: Vec<PathBuf> = pool.roots.iter().map(|r| resolve_existing(r)).collect();
+            let resolved: Vec<PathBuf> = pool.roots.iter().map(|r| resolve_creatable(r)).collect();
             for (i, a) in resolved.iter().enumerate() {
                 for b in resolved.iter().skip(i + 1) {
                     if a.starts_with(b) || b.starts_with(a) {
@@ -506,7 +510,7 @@ impl Config {
             .iter()
             .map(|p| {
                 let (r, t) = self.effective_store_dirs(p);
-                (p.id.as_str(), resolve_existing(&r), resolve_existing(&t))
+                (p.id.as_str(), resolve_creatable(&r), resolve_creatable(&t))
             })
             .collect();
 
