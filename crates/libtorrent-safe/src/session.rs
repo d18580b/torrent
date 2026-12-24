@@ -1734,4 +1734,30 @@ pub(crate) mod tests {
         std::net::TcpListener::bind(("127.0.0.1", port))
             .unwrap_or_else(|e| panic!("{port} is free once the session is dropped: {e}"));
     }
+
+    /// A listen port another socket holds, for TCP or for UDP alone, is a
+    /// listen failure at that port: the session opens no socket on the next
+    /// port up, nor on one the system picks.
+    #[test]
+    fn a_taken_listen_port_fails_rather_than_moving() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a TCP port");
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("hold a UDP port");
+        for (transport, taken) in [
+            ("tcp", tcp.local_addr().unwrap().to_string()),
+            ("udp", udp.local_addr().unwrap().to_string()),
+        ] {
+            let mut settings = loopback_settings();
+            settings.listen_interfaces = Some(taken.clone());
+            let s = Session::new(&settings).expect("session");
+            let outcome = wait_for(Duration::from_secs(10), || {
+                s.drain_alerts().into_iter().find_map(|a| match a {
+                    Alert::ListenSucceeded { endpoint, .. } => Some(("up", endpoint)),
+                    Alert::ListenFailed { endpoint, .. } => Some(("failed", endpoint)),
+                    _ => None,
+                })
+            })
+            .expect("a listen outcome");
+            assert_eq!(outcome, ("failed", taken), "{transport} port held");
+        }
+    }
 }
