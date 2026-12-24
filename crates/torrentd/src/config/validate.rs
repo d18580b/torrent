@@ -39,9 +39,7 @@ fn resolve_existing(path: &Path) -> PathBuf {
 }
 
 /// [`resolve_existing`], also following a final symlink whose target does not
-/// exist yet. SQLite creates a database through such a link, at its target;
-/// creating a directory through one fails, so the store directories a session
-/// is given keep the link.
+/// exist yet: SQLite creates a database through such a link, at its target.
 fn resolve_creatable(path: &Path) -> PathBuf {
     let mut resolved = resolve_existing(path);
     // What exists is already resolved, so a link left here dangles or loops.
@@ -486,9 +484,10 @@ impl Config {
             let raw = explicit
                 .cloned()
                 .unwrap_or_else(|| base.join(p.id.as_str()));
-            // On a first run the directory may not exist yet: this is then
-            // where startup creates it.
-            resolve_existing(&raw)
+            // On a first run the directory may not exist yet, so fall back to
+            // the literal value and let startup create it. A check that
+            // compares it resolves what does exist of it.
+            raw.canonicalize().unwrap_or(raw)
         };
         (
             resolve(p.resume_dir.as_ref(), &self.resume_dir),
@@ -507,7 +506,7 @@ impl Config {
             .iter()
             .map(|p| {
                 let (r, t) = self.effective_store_dirs(p);
-                (p.id.as_str(), r, t)
+                (p.id.as_str(), resolve_existing(&r), resolve_existing(&t))
             })
             .collect();
 
