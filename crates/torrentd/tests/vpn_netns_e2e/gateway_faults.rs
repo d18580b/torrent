@@ -326,8 +326,7 @@ impl Rig {
     }
 
     /// Start the daemon on a boot that ends by itself, as a failure, with its
-    /// tunnel lowered. The log is not asked why: the line naming it is lost at
-    /// the default level (#861).
+    /// tunnel lowered and its log, at the default level, naming why.
     fn boot_fails(&self) {
         let cfg = write_config(self.dir.path(), &natpmp());
         let bin = std::path::Path::new(env!("CARGO_BIN_EXE_torrentd"));
@@ -337,6 +336,9 @@ impl Rig {
         });
         assert!(!status.success(), "the boot exited {status}");
         assert!(!tunnel_standing(), "the failed boot lowered its tunnel");
+        let text = std::fs::read_to_string(&daemon.log).unwrap();
+        let why = "NAT-PMP negotiation failed at startup";
+        log_line(&text, "why the boot failed", why);
     }
 
     fn stop(&self, mut daemon: Daemon) {
