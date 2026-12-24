@@ -334,31 +334,46 @@ const SPECIAL_SCHEMES: [&str; 6] = ["ftp", "file", "http", "https", "ws", "wss"]
 ///
 /// The authority is read as the URL Standard reads it: for a special scheme,
 /// after the scheme's colon and any run of `/` and `\`, up to the first `/`,
-/// `\`, `?` or `#`; for another scheme followed by `//`, after the `//`, up to
-/// the first `/`, `?` or `#`. With no scheme, or another scheme not followed
-/// by `//`, it is read from the start, as a URL typed without its scheme:
-/// in `user:pass@host` the "scheme" is the user name. The userinfo is the
-/// authority up to its last `@`.
+/// `\`, `?` or `#`; for text that starts with `//`, or whose first `/`, `?`
+/// or `#` is that of a `://`, after the `//`, up to the next `/`, `?` or `#`,
+/// even where no valid scheme precedes it, as in `1x://user:pass@host`. Other
+/// text is read from the start, as a URL typed without its scheme: in
+/// `user:pass@host` the "scheme" is the user name. The userinfo is the
+/// authority up to its last `@`, together with what precedes a `://` where
+/// that holds an `@` too.
 fn userinfo(url: &str) -> Option<(std::ops::Range<usize>, usize)> {
     let lead = url.len() - url.trim_start_matches(|c: char| c <= ' ').len();
     let text = &url[lead..];
-    let scheme = text.split_once(':').map(|(scheme, _)| scheme).filter(|s| {
-        s.starts_with(|c: char| c.is_ascii_alphabetic())
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    let special = text.split_once(':').filter(|(scheme, _)| {
+        SPECIAL_SCHEMES
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
     });
-    let special = scheme.is_some_and(|s| SPECIAL_SCHEMES.iter().any(|x| s.eq_ignore_ascii_case(x)));
-    let start = match scheme {
-        Some(s) if special => url.len() - text[s.len() + 1..].trim_start_matches(['/', '\\']).len(),
-        Some(s) if text[s.len() + 1..].starts_with("//") => lead + s.len() + 3,
-        _ => lead,
+    // The text before a `://` (or before a leading `//`: none), and what
+    // follows it.
+    let opened = text
+        .strip_prefix("//")
+        .map(|rest| ("", rest))
+        .or_else(|| text.split_once("://"))
+        .filter(|(prefix, _)| !prefix.contains(['/', '?', '#']));
+    // Where the userinfo starts, and where the search for the authority's end
+    // does.
+    let (start, from) = match (special, opened) {
+        (Some((_, rest)), _) => {
+            let start = url.len() - rest.trim_start_matches(['/', '\\']).len();
+            (start, start)
+        }
+        (None, Some((prefix, rest))) => {
+            let from = url.len() - rest.len();
+            (if prefix.contains('@') { lead } else { from }, from)
+        }
+        (None, None) => (lead, lead),
     };
-    let authority = &url[start..];
-    let end = authority
-        .find(|c| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
-        .unwrap_or(authority.len());
-    let at = authority[..end].rfind('@')?;
-    (at > 0).then_some((start..start + at, start + end))
+    let end = url[from..]
+        .find(|c| matches!(c, '/' | '?' | '#') || (special.is_some() && c == '\\'))
+        .map_or(url.len(), |i| from + i);
+    let at = url[start..end].rfind('@')?;
+    (at > 0).then_some((start..start + at, end))
 }
 
 /// `base_url` with its userinfo, where it carries one, replaced by `***`.
@@ -845,6 +860,8 @@ mod tests {
             ("file://alice:hunter2@host/p", "file://***@host/p"),
             ("foo://alice:hunter2@host/p", "foo://***@host/p"),
             ("alice:hunter2@host/p://q", "***@host/p://q"),
+            ("alice@host?p://q", "***@host?p://q"),
+            ("alice@host#p://q", "***@host#p://q"),
             ("http://host/a@b", "http://host/a@b"),
             ("http://@host", "http://@host"),
             ("unix:/run/a@b.sock", "unix:/run/a@b.sock"),
@@ -852,6 +869,30 @@ mod tests {
         ] {
             assert_eq!(redact_url(url), shown, "{url}");
         }
+    }
+
+    #[test]
+    fn an_invalid_scheme_is_refused_without_its_userinfo() {
+        for (url, shown) in [
+            ("1x://alice:hunter2@host/", "1x://***@host/"),
+            ("a_b://alice:hunter2@host/", "a_b://***@host/"),
+            (" 1x://alice:hunter2@host?a@b", " 1x://***@host?a@b"),
+            ("://alice:hunter2@host#a@b", "://***@host#a@b"),
+            ("//alice:hunter2@host/a@b", "//***@host/a@b"),
+            ("1x:y://alice:hunter2@host", "1x:y://***@host"),
+            // An `@` before the `://` may end a userinfo of its own.
+            ("alice:hunter2@host://q/a@b", "***@host://q/a@b"),
+            ("a@b://alice:hunter2@host/", "***@host/"),
+        ] {
+            let err = Api::new(url, None).unwrap_err();
+            refused_without(&err, &["alice", "hunter2"]);
+            assert!(err.contains(&format!("{shown:?}")), "{err}");
+
+            let err = invalid(url, &format!("cannot use {url}"));
+            refused_without(&err, &["alice", "hunter2"]);
+            assert!(err.ends_with(&format!("cannot use {shown}")), "{err}");
+        }
+        assert_eq!(redact_url("1x://host/a@b"), "1x://host/a@b");
     }
 
     #[test]
