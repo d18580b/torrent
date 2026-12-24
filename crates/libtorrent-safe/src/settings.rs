@@ -66,6 +66,13 @@ pub struct Settings {
     // ---- Listen / network identity ----
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen_interfaces: Option<String>,
+    /// How many ports above the one asked for libtorrent tries, one after the
+    /// other, while each is taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_retry_port_bind: Option<u32>,
+    /// Let the system pick a port once every port tried is taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen_system_port_fallback: Option<bool>,
     /// Comma-separated devices or addresses outgoing TCP peer connections bind
     /// to.
     ///
@@ -244,6 +251,11 @@ impl Settings {
     /// "tidying" it, so the reasons live here rather than in a design
     /// document:
     ///
+    /// * `max_retry_port_bind` (settings default 10, not set by the preset) and
+    ///   `listen_system_port_fallback` (default true) — 0 and false: a taken
+    ///   port is a `listen_failed` alert for that port. Port forwards and
+    ///   firewall rules name the configured port, so a session moved to
+    ///   another one reads healthy and takes no peer from outside.
     /// * `connections_limit` (preset 8000) — scales with the hardware;
     ///   operator-configurable.
     /// * `file_pool_size` (preset 500) — the open-file-descriptor cache. A
@@ -313,6 +325,8 @@ impl Settings {
     /// SIGHUP both go through it, so the two cannot drift.
     pub fn server_seed_overrides() -> Self {
         Self {
+            max_retry_port_bind: Some(0),
+            listen_system_port_fallback: Some(false),
             connections_limit: Some(10_000),
             file_pool_size: Some(1_000),
             max_peerlist_size: Some(1_000),
@@ -367,6 +381,8 @@ mod tests {
     #[test]
     fn the_server_overrides_set_each_documented_value() {
         let s = Settings::server_seed_overrides();
+        assert_eq!(s.max_retry_port_bind, Some(0));
+        assert_eq!(s.listen_system_port_fallback, Some(false));
         assert_eq!(s.connections_limit, Some(10_000));
         assert_eq!(s.file_pool_size, Some(1_000));
         assert_eq!(s.max_peerlist_size, Some(1_000));

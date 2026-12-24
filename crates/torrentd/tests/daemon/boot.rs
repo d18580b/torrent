@@ -905,27 +905,19 @@ fn a_boot_without_the_kill_switch_removes_a_stale_kill_switch_table() {
     );
 }
 
-/// A daemon with one profile whose listen socket cannot be opened has nothing
-/// left that listens, so the failure stops it, non-zero, for the unit to
-/// restart, rather than leaving it up and healthy and seeding nothing.
-///
-/// The profile listens on an address of TEST-NET-1, which no interface here
-/// holds, so the bind fails on every port libtorrent tries. A port that is
-/// merely taken would not do: libtorrent moves to the next one up.
-#[test]
-#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
-fn a_sole_profile_that_cannot_listen_stops_the_daemon_with_exit_70() {
+/// Boots a daemon whose only profile listens on `listen`, where no socket can
+/// be opened, and requires it to stop with exit 70 and say why. That leaves
+/// nothing listening, so it stops, non-zero, for the unit to restart, rather
+/// than staying up and healthy and seeding nothing. Returns what it logged.
+fn stops_with_exit_70_unable_to_listen_on(listen: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let log = DaemonLog::new(dir.path());
     let port = free_port();
     let cfg = write_config(dir.path(), port, &free_http());
     let text = std::fs::read_to_string(&cfg).unwrap();
-    let unheld = text.replace(
-        &format!("\"127.0.0.1:{port}\""),
-        &format!("\"192.0.2.1:{port}\""),
-    );
-    assert_ne!(unheld, text, "write_config listens on loopback");
-    std::fs::write(&cfg, unheld).unwrap();
+    let unopenable = text.replace(&format!("\"127.0.0.1:{port}\""), &format!("\"{listen}\""));
+    assert_ne!(unopenable, text, "write_config listens on loopback");
+    std::fs::write(&cfg, unopenable).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_torrentd"))
         .arg("--config")
         .arg(&cfg)
@@ -944,5 +936,34 @@ fn a_sole_profile_that_cannot_listen_stops_the_daemon_with_exit_70() {
     assert!(
         said.contains("exiting non-zero: listen socket failed"),
         "and says why: {said}"
+    );
+    said
+}
+
+/// The address is one of TEST-NET-1, which no interface here holds.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_sole_profile_that_cannot_listen_stops_the_daemon_with_exit_70() {
+    stops_with_exit_70_unable_to_listen_on(&format!("192.0.2.1:{}", free_port()));
+}
+
+/// A configured port another process holds is the same failure, reported for
+/// that port. Left to its defaults, libtorrent would listen on the next port
+/// up, which no port forward or firewall rule names, and the daemon would
+/// serve there reading healthy.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_sole_profile_whose_listen_port_is_taken_stops_the_daemon_with_exit_70() {
+    let taken = format!("127.0.0.1:{}", free_port());
+    let _tcp = std::net::TcpListener::bind(&taken).expect("hold the port for TCP");
+    let _udp = std::net::UdpSocket::bind(&taken).expect("hold the port for UDP");
+    let said = stops_with_exit_70_unable_to_listen_on(&taken);
+    assert!(
+        said.contains(&format!("\"endpoint\":\"{taken}\"")),
+        "the failure names the configured port: {said}"
+    );
+    assert!(
+        !said.contains("listen socket up"),
+        "and no other port was listened on: {said}"
     );
 }

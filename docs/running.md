@@ -291,13 +291,13 @@ Every profile takes `id` plus `network`, and then:
 
 | `network = "host"` | |
 | --- | --- |
-| `listen_interfaces` | **required**, e.g. `"eth0:6881"` or `"0.0.0.0:6881,[::]:6881"`. The unspecified address is refused when any `vpn` profile is configured — see [Account isolation](#account-isolation). |
+| `listen_interfaces` | **required**, e.g. `"eth0:6881"` or `"0.0.0.0:6881,[::]:6881"`. The unspecified address is refused when any `vpn` profile is configured — see [Account isolation](#account-isolation). A port another process holds is a listen failure: see below. |
 | `dht` | default `false`. DHT is a public announcement of what this host holds, so it is opt-in. It applies to a magnet only once its metadata shows it public: see below. |
 
 | `network = "vpn"` | |
 | --- | --- |
 | `vpn_type`, `vpn_config`, `vpn_interface` | **required**. For WireGuard, `vpn_config` must be `/etc/wireguard/<vpn_interface>.conf`, the file `wg-quick` reads for that interface (§5). |
-| `listen_port` | required for `port_forward = "static"` (the default) and for `port_forward_mapping = "listen_port"`; otherwise omitted for `"natpmp"` |
+| `listen_port` | required for `port_forward = "static"` (the default) and for `port_forward_mapping = "listen_port"`; otherwise omitted for `"natpmp"`. A port another process holds is a listen failure: see below. |
 | `port_forward`, `port_forward_gateway` | default `static`, and `10.2.0.1` |
 | `port_forward_mapping` | with `port_forward = "natpmp"` only: `"proton"` (the default), or `"listen_port"` for a standard RFC 6886 gateway — see [ProtonVPN](#protonvpn-a-forwarded-port-over-nat-pmp) |
 | `identity` | **required**, with no default: `"honest"` or `"custom"` — see [Client identity](#client-identity). |
@@ -307,6 +307,19 @@ Every profile takes `id` plus `network`, and then:
 
 DHT, PEX and LSD are disabled unconditionally on a `vpn` profile; no key turns
 them on.
+
+A profile listens on the port it is given or not at all. Where another process
+holds that port, for TCP or for UDP, the daemon does not move to another one,
+since no port forward or firewall rule would name it. It logs the listen
+failure with the port. Where that profile is the only one with a live session,
+the daemon then stops and exits `70`; otherwise the others keep seeding, and
+`torrentd_listen_failure_active` reads 1 for that profile.
+
+The exception is a `natpmp` profile whose gateway hands out a new port while
+the daemon runs. Where that new port is taken, the session goes back to its
+previous port and the daemon keeps running, even with no other live session.
+`torrentd_profile_port_forward_up` reads 0 for that profile until a retried
+renewal succeeds.
 
 #### Client identity
 
