@@ -315,6 +315,12 @@ failure with the port. Where that profile is the only one with a live session,
 the daemon then stops and exits `70`; otherwise the others keep seeding, and
 `torrentd_listen_failure_active` reads 1 for that profile.
 
+The exception is a `natpmp` profile whose gateway hands out a new port while
+the daemon runs. Where that new port is taken, the session goes back to its
+previous port and the daemon keeps running, even with no other live session.
+`torrentd_profile_port_forward_up` reads 0 for that profile until a retried
+renewal succeeds.
+
 #### Client identity
 
 `identity` is what a profile's session calls itself to peers and trackers, and
