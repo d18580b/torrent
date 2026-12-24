@@ -622,6 +622,7 @@ pub async fn boot(
     // one serves every profile's startup negotiation.
     let (profile_entries, failed_profiles) = build_profiles(
         &cfg,
+        &log_handle,
         &mut cleanup,
         &vpn::NatpmpForwarder::for_startup(),
         &*metrics,

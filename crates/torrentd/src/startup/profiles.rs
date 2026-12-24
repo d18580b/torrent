@@ -26,6 +26,7 @@ use crate::profile_registry::BootFailure;
 use crate::profile_registry::FailedProfile;
 use crate::profile_registry::ForwardedLease;
 use crate::profile_registry::ProfileEntry;
+use crate::tracing_init::LogReloadHandle;
 use crate::vpn_cmd::Verdict;
 
 /// The settings a profile's session is built with: the config's, plus whether
@@ -35,12 +36,9 @@ use crate::vpn_cmd::Verdict;
 /// `handlers::log_msg`'s debug lines, so a session subscribes to them only
 /// when that target is at debug as the daemon starts. Raising the level at
 /// runtime does not subscribe a running session.
-fn session_settings(cfg: &Config) -> torrentd_engine::Settings {
+fn session_settings(cfg: &Config, log_handle: &LogReloadHandle) -> torrentd_engine::Settings {
     let mut s = cfg.libtorrent_settings();
-    s.alert_logs = Some(tracing::enabled!(
-        target: "torrentd_engine::handler::log",
-        tracing::Level::DEBUG
-    ));
+    s.alert_logs = Some(log_handle.writes_libtorrent_log(cfg.log_level, cfg.log_filter.as_deref()));
     s
 }
 
@@ -104,6 +102,7 @@ pub(super) fn boot_engine(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_profiles<F, E>(
     cfg: &Config,
+    log_handle: &LogReloadHandle,
     cleanup: &mut BootCleanup,
     forwarder: &dyn PortForwarder,
     metrics: &dyn MetricsSink,
@@ -162,7 +161,7 @@ where
 
         match build_profile(
             p,
-            session_settings(cfg),
+            session_settings(cfg, log_handle),
             &cfg.session_state_path(&p.id),
             cleanup,
             forwarder,
@@ -736,6 +735,7 @@ mod profile_construction_tests {
     use torrentd_engine::Settings;
 
     use super::*;
+    use crate::config::LogLevel;
     use crate::startup::test_support::cfg_with;
     use crate::startup::test_support::host;
     use crate::startup::test_support::vpn;
@@ -776,6 +776,76 @@ mod profile_construction_tests {
                 .find(|f| f.config.id.as_str() == id)
                 .unwrap_or_else(|| panic!("{id} is not reported failed: {:?}", self.failed))
         }
+    }
+
+    /// The log handle of a daemon started with no `RUST_LOG`.
+    fn log_handle() -> LogReloadHandle {
+        crate::tracing_init::for_tests(LogLevel::Info, std::io::sink).0
+    }
+
+    /// Under the daemon's own subscriber, a session is subscribed to
+    /// libtorrent's log alerts at `log_level = "debug"` and not at `"info"`.
+    ///
+    /// Each level runs in a process of its own, where `init` installs that
+    /// subscriber globally as the daemon does. A scoped subscriber would not
+    /// do: with a second dispatcher pinned beside it, a callsite's interest
+    /// is not the one it has in the daemon.
+    #[test]
+    fn a_session_subscribes_to_log_alerts_only_at_debug() {
+        for level in ["info", "debug"] {
+            crate::tracing_init::run_in_a_process_of_its_own(
+                "startup::profiles::profile_construction_tests::\
+                 a_session_built_under_the_installed_subscriber",
+                level,
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "run by a_session_subscribes_to_log_alerts_only_at_debug"]
+    async fn a_session_built_under_the_installed_subscriber() {
+        // The netns tasks run every ignored test in this binary; outside the
+        // process its parent starts, it installs nothing and passes.
+        let Ok(level) = std::env::var(crate::tracing_init::OWN_PROCESS) else {
+            return;
+        };
+        let (level, subscribed) = match level.as_str() {
+            "info" => (LogLevel::Info, false),
+            "debug" => (LogLevel::Debug, true),
+            other => panic!("no case for {other}"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_with(dir.path(), &[host("public", false)]);
+        cfg.log_level = level;
+        let log_handle = crate::tracing_init::init(
+            cfg.log_level,
+            cfg.log_filter.as_deref(),
+            &crate::telemetry::Telemetry::ids_only(),
+            std::io::sink,
+        )
+        .expect("the first subscriber here");
+        let mut cleanup = BootCleanup::new(cfg.state_dir());
+        let (_tx, mut boot_shutdown) = broadcast::channel(8);
+        let mut built = Vec::new();
+        let (up, _) = build_profiles(
+            &cfg,
+            &log_handle,
+            &mut cleanup,
+            &MockForwarder::new(),
+            &torrentd_engine::NoopSink,
+            &mut boot_shutdown,
+            &crate::profile_state::Record::default(),
+            |_: &ProfileConfig| None,
+            no_sysctls,
+            |settings: &Settings, _| -> Result<Arc<dyn TorrentEngine>, String> {
+                built.push(settings.alert_logs);
+                Ok(Arc::new(MockEngine::new()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(up.len(), 1);
+        assert_eq!(built, [Some(subscribed)]);
     }
 
     /// Run `build_profiles` over `cfg` with every seam mocked. The engine
@@ -819,6 +889,7 @@ mod profile_construction_tests {
         let mut calls = 0usize;
         let (up, failed) = build_profiles(
             cfg,
+            &log_handle(),
             &mut cleanup,
             forwarder,
             &torrentd_engine::NoopSink,
@@ -1579,6 +1650,7 @@ mod profile_construction_tests {
 
         let r = build_profiles(
             &cfg,
+            &log_handle(),
             &mut cleanup,
             &MockForwarder::new(),
             &torrentd_engine::NoopSink,
@@ -1620,6 +1692,7 @@ mod profile_construction_tests {
 
         let r = build_profiles(
             &cfg,
+            &log_handle(),
             &mut cleanup,
             &MockForwarder::new(),
             &torrentd_engine::NoopSink,
@@ -1667,6 +1740,7 @@ mod profile_construction_tests {
         let made = Arc::clone(&engines);
         let (up, failed) = build_profiles(
             &cfg,
+            &log_handle(),
             &mut cleanup,
             &MockForwarder::new(),
             &torrentd_engine::NoopSink,
@@ -1718,6 +1792,7 @@ mod profile_construction_tests {
         let seen = Arc::clone(&built);
         let (up, failed) = build_profiles(
             &cfg,
+            &log_handle(),
             &mut cleanup,
             &MockForwarder::new(),
             &torrentd_engine::NoopSink,
@@ -1756,6 +1831,7 @@ mod profile_construction_tests {
         let (_tx, mut boot_shutdown) = broadcast::channel(8);
         let (up, failed) = build_profiles(
             &cfg,
+            &log_handle(),
             &mut cleanup,
             &MockForwarder::new(),
             &torrentd_engine::NoopSink,
