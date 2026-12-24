@@ -3,6 +3,7 @@
 //! and the HTTP listener's, all reached through [`Config::validate`].
 
 use std::fs;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -13,6 +14,47 @@ use torrentd_engine::ProfileConfigError;
 use super::mounts::check_roots_do_not_alias;
 use super::Config;
 use super::HttpListen;
+
+/// `path` made absolute with every symlink in its existing part resolved, and
+/// the components that do not exist yet appended: where a directory created at
+/// `path` would land. Equal to [`Path::canonicalize`] for a path that exists.
+fn resolve_existing(path: &Path) -> PathBuf {
+    let Ok(absolute) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        if component == Component::ParentDir {
+            // Of a resolved directory, or of one that will be created as a
+            // plain directory, so the lexical parent is the real one.
+            resolved.pop();
+            continue;
+        }
+        resolved.push(component);
+        if let Ok(real) = resolved.canonicalize() {
+            resolved = real;
+        }
+    }
+    resolved
+}
+
+/// [`resolve_existing`], also following a final symlink whose target does not
+/// exist yet. SQLite creates a database through such a link, at its target;
+/// creating a directory through one fails, so the store directories a session
+/// is given keep the link.
+fn resolve_creatable(path: &Path) -> PathBuf {
+    let mut resolved = resolve_existing(path);
+    // What exists is already resolved, so a link left here dangles or loops.
+    // The bound, the kernel's own, ends a loop.
+    for _ in 0..40 {
+        let Ok(target) = fs::read_link(&resolved) else {
+            break;
+        };
+        resolved.pop();
+        resolved = resolve_existing(&resolved.join(target));
+    }
+    resolved
+}
 
 impl Config {
     /// Refuse a configuration that does not state its authentication posture
@@ -189,11 +231,7 @@ impl Config {
             // the very same protected payload as unclaimed under the other —
             // and that is what a delete plan acts on. Compare resolved paths,
             // so a symlinked or non-normalised alias cannot slip past.
-            let resolved: Vec<PathBuf> = pool
-                .roots
-                .iter()
-                .map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()))
-                .collect();
+            let resolved: Vec<PathBuf> = pool.roots.iter().map(|r| resolve_existing(r)).collect();
             for (i, a) in resolved.iter().enumerate() {
                 for b in resolved.iter().skip(i + 1) {
                     if a.starts_with(b) || b.starts_with(a) {
@@ -233,7 +271,7 @@ impl Config {
                 state.push((format!("[[profile]] id = \"{id}\" torrent_dir"), torrent));
             }
             for (name, path) in state {
-                let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                let path = resolve_creatable(&path);
                 for root in &resolved {
                     if path.starts_with(root) {
                         anyhow::bail!(
@@ -448,9 +486,9 @@ impl Config {
             let raw = explicit
                 .cloned()
                 .unwrap_or_else(|| base.join(p.id.as_str()));
-            // On a first run the directory may not exist yet, so fall back to
-            // the literal value and let startup create it.
-            raw.canonicalize().unwrap_or(raw)
+            // On a first run the directory may not exist yet: this is then
+            // where startup creates it.
+            resolve_existing(&raw)
         };
         (
             resolve(p.resume_dir.as_ref(), &self.resume_dir),
