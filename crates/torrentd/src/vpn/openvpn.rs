@@ -68,7 +68,9 @@
 //!
 //! The pid is verified against `/proc/<pid>/cmdline` before it is signalled, so
 //! a stale pid file whose number has been recycled cannot make the daemon kill
-//! an unrelated process.
+//! an unrelated process. A manager also remembers the pid its own bring-up
+//! started, so that where another process (a daemon beside a `vpn check
+//! --bring-up`) has since overwritten the file, each stops its own.
 //!
 //! # Where the pid file lives
 //!
@@ -113,6 +115,7 @@
 //!   through, and would leave a hook to fail at runtime with a warning
 //!   rather than at load with the line that names it.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -120,6 +123,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use torrentd_engine::VpnError;
 use torrentd_engine::VpnManager;
 use torrentd_engine::VpnTunnel;
@@ -598,6 +602,28 @@ const TERM_GRACE: Duration = Duration::from_secs(5);
 /// How long a SIGKILLed process gets to be reaped before the pid file is left
 /// standing for the next teardown.
 const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long an openvpn that has just daemonised gets to write its pid file,
+/// and how often it is looked for.
+const PID_FILE_GRACE: Duration = Duration::from_secs(1);
+const PID_FILE_POLL: Duration = Duration::from_millis(5);
+
+/// Whether `pid` is a running openvpn whose arguments name `iface`.
+fn is_openvpn_on(pid: u32, iface: &str) -> bool {
+    // /proc/<pid>/cmdline is NUL-separated; the interface is its own
+    // argument, so compare against the arguments rather than a substring
+    // of the whole line.
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    let is_openvpn = args
+        .first()
+        .and_then(|a| std::str::from_utf8(a).ok())
+        .is_some_and(|a| a.rsplit('/').next() == Some("openvpn"));
+    let names_iface = args
+        .iter()
+        .filter_map(|a| std::str::from_utf8(a).ok())
+        .any(|a| a == iface);
+    is_openvpn && names_iface
+}
 
 #[derive(Debug)]
 pub struct OpenvpnManager {
@@ -606,6 +632,10 @@ pub struct OpenvpnManager {
     /// `openvpn-<iface>.table` record to the boot that wrote it. `None` when
     /// it could not be read, and then no record is believed.
     boot_id: Option<String>,
+    /// The pid of the openvpn this manager's last bring-up of each interface
+    /// started. The pid file names the last one *any* process started, so
+    /// where the two differ, what it names is another's ([`Self::stop`]).
+    started: Mutex<HashMap<String, u32>>,
 }
 
 impl OpenvpnManager {
@@ -613,6 +643,7 @@ impl OpenvpnManager {
         Self {
             run_dir,
             boot_id: super::wireguard::current_boot_id(),
+            started: Mutex::default(),
         }
     }
 
@@ -621,6 +652,7 @@ impl OpenvpnManager {
         Self {
             run_dir,
             boot_id: boot_id.map(str::to_string),
+            started: Mutex::default(),
         }
     }
 
@@ -725,22 +757,35 @@ impl OpenvpnManager {
     /// that interface. Returns `None` for a missing, unparseable or stale file
     /// rather than reporting a pid that must not be signalled.
     fn live_pid(&self, iface: &str) -> Option<u32> {
+        self.recorded_pid(iface)
+            .filter(|pid| is_openvpn_on(*pid, iface))
+    }
+
+    /// The pid the pid file holds, whatever became of the process.
+    fn recorded_pid(&self, iface: &str) -> Option<u32> {
         let raw = std::fs::read_to_string(self.pid_file(iface)).ok()?;
-        let pid: u32 = raw.trim().parse().ok()?;
-        // /proc/<pid>/cmdline is NUL-separated; the interface is its own
-        // argument, so compare against the arguments rather than a substring
-        // of the whole line.
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-        let is_openvpn = args
-            .first()
-            .and_then(|a| std::str::from_utf8(a).ok())
-            .is_some_and(|a| a.rsplit('/').next() == Some("openvpn"));
-        let names_iface = args
-            .iter()
-            .filter_map(|a| std::str::from_utf8(a).ok())
-            .any(|a| a == iface);
-        (is_openvpn && names_iface).then_some(pid)
+        raw.trim().parse().ok()
+    }
+
+    /// Note which process the start that has just returned made, once the pid
+    /// file holds something other than `before`. openvpn writes it as the
+    /// first thing it does once it has daemonised, a moment after the parent
+    /// reaped here exited. One that never does is not noted, and `stop` then
+    /// goes by the file alone.
+    fn note_started(&self, iface: &str, before: Option<u32>) {
+        let deadline = Instant::now() + PID_FILE_GRACE;
+        let pid = loop {
+            let now = self.recorded_pid(iface).filter(|pid| Some(*pid) != before);
+            if now.is_some() || Instant::now() >= deadline {
+                break now;
+            }
+            thread::sleep(PID_FILE_POLL);
+        };
+        let mut started = self.started.lock();
+        match pid {
+            Some(pid) => started.insert(iface.to_string(), pid),
+            None => started.remove(iface),
+        };
     }
 
     /// Send one signal. `false` means it could not be delivered, and the
@@ -778,15 +823,15 @@ impl OpenvpnManager {
         }
     }
 
-    /// Poll until `live_pid` reports the process gone, or `grace` elapses.
+    /// Poll until `pid` is no openvpn on `iface`, or `grace` elapses.
     ///
-    /// `live_pid` and not a bare `/proc/<pid>` existence check, so a pid
+    /// `is_openvpn_on` and not a bare `/proc/<pid>` existence check, so a pid
     /// recycled by an unrelated process inside the grace period still reads
     /// as gone rather than as openvpn refusing to die.
-    fn wait_for_exit(&self, iface: &str, grace: Duration) -> bool {
+    fn wait_for_exit(&self, iface: &str, pid: u32, grace: Duration) -> bool {
         let deadline = Instant::now() + grace;
         loop {
-            if self.live_pid(iface).is_none() {
+            if !is_openvpn_on(pid, iface) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -835,6 +880,7 @@ impl VpnManager for OpenvpnManager {
         // way of the new one's. The path is this daemon's alone.
         // ignore-result: a socket that is not there is what this wants.
         let _ = std::fs::remove_file(&socket);
+        let before = self.recorded_pid(iface);
         let out = exec::run(
             "openvpn",
             &openvpn_args(&config, iface, &pid_path, &socket_path),
@@ -849,6 +895,7 @@ impl VpnManager for OpenvpnManager {
                 String::from_utf8_lossy(&out.stderr).trim(),
             )));
         }
+        self.note_started(iface, before);
 
         let deadline = Instant::now() + BRING_UP_TIMEOUT;
         loop {
@@ -966,8 +1013,40 @@ impl OpenvpnManager {
     /// exited there is no link to derive it from. The recorded table's rules
     /// go even when no openvpn is left to signal — one that died on its own
     /// leaves them otherwise.
+    ///
+    /// Where another process has since started an openvpn on `iface`, the pid
+    /// file, the rules and the records are that one's, and only the openvpn
+    /// this manager started is stopped. By SIGKILL: on SIGTERM openvpn unlinks
+    /// its management socket's path, which is the other's socket by then, and
+    /// the health monitor would lose sight of a tunnel that is up. Nothing is
+    /// left for it to clean up, for the kernel removes a tun device with the
+    /// process that holds it and `--route-noexec` leaves it no routes.
     fn stop(&self, iface: &str) {
-        let pid = self.live_pid(iface);
+        let recorded = self.live_pid(iface);
+        let own = self.started.lock().get(iface).copied();
+        if let (Some(own), Some(other)) = (own, recorded.filter(|pid| Some(*pid) != own)) {
+            warn!(
+                target: "torrentd::vpn::openvpn",
+                vpn_iface = %iface,
+                pid = own,
+                other_pid = other,
+                "another process started an openvpn on this interface since; leaving it, and \
+                 stopping only the one started here",
+            );
+            if is_openvpn_on(own, iface)
+                && self.signal(iface, own, "-KILL")
+                && !self.wait_for_exit(iface, own, KILL_GRACE)
+            {
+                warn!(
+                    target: "torrentd::vpn::openvpn",
+                    vpn_iface = %iface,
+                    pid = own,
+                    "openvpn outlived SIGKILL, and no pid file names it; stop it by hand",
+                );
+            }
+            return;
+        }
+        let pid = recorded.or(own.filter(|pid| is_openvpn_on(*pid, iface)));
         self.unroute(iface, pid);
         let Some(pid) = pid else {
             // No pid file, or it does not describe a live openvpn on this
@@ -989,7 +1068,7 @@ impl OpenvpnManager {
         if !self.signal(iface, pid, "-TERM") {
             return;
         }
-        if self.wait_for_exit(iface, TERM_GRACE) {
+        if self.wait_for_exit(iface, pid, TERM_GRACE) {
             // ignore-result: a stale pid file is harmless; `live_pid` checks
             // the process's command line before trusting it.
             let _ = std::fs::remove_file(self.pid_file(iface));
@@ -1005,7 +1084,7 @@ impl OpenvpnManager {
         if !self.signal(iface, pid, "-KILL") {
             return;
         }
-        if self.wait_for_exit(iface, KILL_GRACE) {
+        if self.wait_for_exit(iface, pid, KILL_GRACE) {
             // ignore-result: a stale pid file is harmless; `live_pid` checks
             // the process's command line before trusting it.
             let _ = std::fs::remove_file(self.pid_file(iface));
@@ -1686,7 +1765,8 @@ mod tests {
     fn a_process_that_is_already_gone_is_not_waited_for() {
         let (_d, m) = mgr();
         let t = Instant::now();
-        assert!(m.wait_for_exit("tun0", TERM_GRACE));
+        // Far above the default pid_max; nothing is running here.
+        assert!(m.wait_for_exit("tun0", 4_294_967_294, TERM_GRACE));
         assert!(
             t.elapsed() < TERM_GRACE,
             "teardown must not spend the grace period on a tunnel that is down",
@@ -1756,36 +1836,104 @@ mod tests {
         assert_eq!(m.recorded_interfaces().unwrap(), vec!["tun-live"]);
     }
 
-    /// A retired profile's openvpn that is still running is stopped, and its
-    /// records go with it. The stand-in is a shell run under the name
-    /// `openvpn` with the interface among its arguments, which is all
-    /// `live_pid` verifies.
-    #[test]
-    fn a_retired_profiles_running_openvpn_is_stopped() {
-        let (d, m) = mgr();
-        let fake = d.path().join("openvpn");
-        std::os::unix::fs::symlink("/bin/sh", &fake).unwrap();
+    /// A running stand-in for an openvpn on `iface`: a shell run under that
+    /// name with the interface among its arguments, which is all
+    /// `is_openvpn_on` verifies. The thread reaps it once it exits, so that it
+    /// reads as gone rather than as a zombie the test process still holds.
+    fn stand_in(
+        dir: &Path,
+        iface: &str,
+    ) -> (
+        u32,
+        thread::JoinHandle<std::io::Result<std::process::ExitStatus>>,
+    ) {
+        let fake = dir.join("openvpn");
+        if !fake.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &fake).unwrap();
+        }
         // `; :` keeps the shell from exec'ing into `sleep`, which would drop
         // the interface from the command line.
         let mut child = std::process::Command::new(&fake)
-            .args(["-c", "sleep 30; :", "tun-gone"])
+            .args(["-c", "sleep 30; :", iface])
             .spawn()
             .unwrap();
-        std::fs::write(m.pid_file("tun-gone"), format!("{}\n", child.id())).unwrap();
-        // Reap the shell once it exits, so `live_pid` sees it gone rather
-        // than a zombie the test process still holds.
+        let pid = child.id();
         let reaper = thread::spawn(move || child.wait());
         // `spawn` returns once execve has closed the child's close-on-exec
         // pipe, which is before the kernel records the new image's
         // arguments: /proc/<pid>/cmdline can read empty for a moment after.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while m.live_pid("tun-gone").is_none() && std::time::Instant::now() < deadline {
-            thread::sleep(std::time::Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !is_openvpn_on(pid, iface) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            m.live_pid("tun-gone").is_some(),
-            "the stand-in reads as live"
-        );
+        assert!(is_openvpn_on(pid, iface), "the stand-in reads as live");
+        (pid, reaper)
+    }
+
+    /// A daemon that starts its openvpn while a `vpn check` waits for an
+    /// address takes the pid file over. The check's teardown stops the one the
+    /// check started, and leaves the daemon's with its records.
+    #[test]
+    fn a_teardown_leaves_an_openvpn_another_process_started_since() {
+        let (d, m) = mgr();
+        let (own, own_reaper) = stand_in(d.path(), "tun0");
+        let (other, other_reaper) = stand_in(d.path(), "tun0");
+        let table = route::TABLE_BASE.wrapping_add(0xFFFE);
+        std::fs::write(m.table_file("tun0"), format!("{BOOT}\n{table}\n")).unwrap();
+        std::fs::write(m.pid_file("tun0"), format!("{own}\n")).unwrap();
+        m.note_started("tun0", None);
+        std::fs::write(m.pid_file("tun0"), format!("{other}\n")).unwrap();
+
+        m.bring_down("tun0");
+        assert!(!is_openvpn_on(own, "tun0"), "its own was left running");
+        assert!(is_openvpn_on(other, "tun0"), "the other's was stopped");
+        assert_eq!(m.recorded_pid("tun0"), Some(other));
+        assert!(m.table_file("tun0").exists(), "the other's record");
+
+        // Its own gone too, the file still names what is not its to stop.
+        m.bring_down("tun0");
+        assert!(is_openvpn_on(other, "tun0"));
+
+        // A later process has only the file to go by.
+        OpenvpnManager::with_boot_id(m.run_dir.clone(), Some(BOOT)).bring_down("tun0");
+        assert!(!is_openvpn_on(other, "tun0"));
+        own_reaper.join().unwrap().unwrap();
+        other_reaper.join().unwrap().unwrap();
+    }
+
+    /// The other process stopped its own and took the pid file with it: the
+    /// one started here is still stopped.
+    #[test]
+    fn a_teardown_stops_its_own_openvpn_with_no_pid_file_left() {
+        let (d, m) = mgr();
+        let (own, reaper) = stand_in(d.path(), "tun0");
+        std::fs::write(m.pid_file("tun0"), format!("{own}\n")).unwrap();
+        m.note_started("tun0", None);
+        std::fs::remove_file(m.pid_file("tun0")).unwrap();
+        m.bring_down("tun0");
+        assert!(!is_openvpn_on(own, "tun0"));
+        reaper.join().unwrap().unwrap();
+    }
+
+    /// What the pid file held before the start is not what the start made.
+    #[test]
+    fn a_pid_file_the_start_never_wrote_names_nothing_started() {
+        let (_d, m) = mgr();
+        std::fs::write(m.pid_file("tun0"), "4294967294\n").unwrap();
+        m.note_started("tun0", Some(4_294_967_294));
+        assert!(m.started.lock().is_empty());
+        m.note_started("tun0", Some(7));
+        assert_eq!(m.started.lock().get("tun0"), Some(&4_294_967_294));
+    }
+
+    /// A retired profile's openvpn that is still running is stopped, and its
+    /// records go with it.
+    #[test]
+    fn a_retired_profiles_running_openvpn_is_stopped() {
+        let (d, m) = mgr();
+        let (pid, reaper) = stand_in(d.path(), "tun-gone");
+        std::fs::write(m.pid_file("tun-gone"), format!("{pid}\n")).unwrap();
+        assert_eq!(m.live_pid("tun-gone"), Some(pid));
 
         let released = m.release_recorded(|_| false).unwrap();
         assert_eq!(released, vec![("tun-gone".to_string(), Released::Stopped)]);

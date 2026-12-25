@@ -1251,8 +1251,9 @@ fn profile_checks(
                 Err(e) => {
                     // The bring-up's address wait ended with openvpn started
                     // and no link made: it is still trying its server, and
-                    // would raise the tunnel once this command has gone. Its
-                    // pid file is the one this start wrote.
+                    // would raise the tunnel once this command has gone. The
+                    // manager stops the one it started, and not one a daemon
+                    // has started since.
                     let waiting = !raised_here
                         && vpn_type == VpnType::Openvpn
                         && matches!(e, VpnError::BringUpTimeout { .. });
@@ -1697,7 +1698,8 @@ fn teardown(host: &dyn CheckHost, manager: &dyn VpnManager, iface: &str) -> Chec
                 "bring_down",
                 format!(
                     "{iface} still stands{addr} after bring_down: this command raised the tunnel \
-                     and could not lower it again, so the host has been left changed"
+                     and could not lower it again, so the host has been left changed, or another \
+                     process has raised its own since"
                 ),
             )
         }
@@ -1727,8 +1729,9 @@ fn judge_stopped(
         (Some(true), _) | (_, Ok(_)) => Check::fail(
             "bring_down",
             format!(
-                "the openvpn this command started for {iface} still runs, or {iface} stands, \
-                 after bring_down: the host has been left changed"
+                "an openvpn for {iface} still runs, or {iface} stands, after bring_down: the \
+                 one this command started, or one a daemon started meanwhile, which this \
+                 command leaves alone"
             ),
         ),
         _ => Check::unknown(
