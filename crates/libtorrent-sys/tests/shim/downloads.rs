@@ -4,6 +4,7 @@
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpStream;
+use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
@@ -176,14 +177,18 @@ fn flags_of(s: *mut lt_session, h: lt_handle) -> u32 {
     status_of(s, h).flags
 }
 
+fn apply_settings(s: *mut lt_session, json: &str) {
+    let json = CString::new(json).unwrap();
+    let mut err = [0 as c_char; 512];
+    let rc = unsafe { lt_session_apply_settings(s, json.as_ptr(), err.as_mut_ptr(), 512) };
+    assert_eq!(rc, LT_OK as i32, "{}", c_buf(&err));
+}
+
 /// Keep a connection neither side wants data from: a torrent in upload mode
 /// and a seed would otherwise drop it, and a test that shows nothing is
 /// downloaded would show it of a torrent with no peer.
 fn keep_idle_connections(s: *mut lt_session) {
-    let json = CString::new(r#"{"close_redundant_connections":false}"#).unwrap();
-    let mut err = [0 as c_char; 512];
-    let rc = unsafe { lt_session_apply_settings(s, json.as_ptr(), err.as_mut_ptr(), 512) };
-    assert_eq!(rc, LT_OK as i32, "{}", c_buf(&err));
+    apply_settings(s, r#"{"close_redundant_connections":false}"#);
 }
 
 fn counters(s: *mut lt_session, h: lt_handle) -> lt_download_counters {
@@ -219,9 +224,16 @@ fn listen_port(u: &lt_alert_union) -> Option<u16> {
     port.filter(|p| *p != 0)
 }
 
-/// A session seeding `names`' complete, checked payloads, and its port.
+/// A session seeding `names`' complete, checked payloads, and its TCP port.
 fn seeder(names: &[&str], dir: &Scratch) -> (*mut lt_session, u16) {
     let s = make_session();
+    let port = seed_from(s, names, dir);
+    (s, port)
+}
+
+/// Seed `names`' payloads from `s`, whose alerts nothing has read yet, and
+/// wait until they are checked: `s`'s TCP port, which libtorrent names first.
+fn seed_from(s: *mut lt_session, names: &[&str], dir: &Scratch) -> u16 {
     keep_idle_connections(s);
     for name in names {
         std::fs::write(dir.0.join(name), payload()).unwrap();
@@ -236,12 +248,18 @@ fn seeder(names: &[&str], dir: &Scratch) -> (*mut lt_session, u16) {
         (port.is_some() && checked == names.len()).then_some(())
     })
     .expect("the seeder listens and has checked its payloads");
-    (s, port.unwrap())
+    port.unwrap()
 }
 
 /// Dial the seeder from `h` until `done`, for up to 20 seconds. Whether it
 /// came to hold.
+///
+/// Over TCP alone. libtorrent tries uTP first, at the port it was given, but
+/// the system picked that port for the seeder's TCP socket: where another
+/// socket holds it for UDP, the seeder's uTP listens on a later port, and the
+/// dial waits on that other socket for longer than these 20 seconds.
 fn pump(s: *mut lt_session, h: lt_handle, port: u16, done: impl Fn() -> bool) -> bool {
+    apply_settings(s, r#"{"enable_outgoing_utp":false}"#);
     let ip = CString::new("127.0.0.1").unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
@@ -253,6 +271,33 @@ fn pump(s: *mut lt_session, h: lt_handle, port: u16, done: impl Fn() -> bool) ->
         std::thread::sleep(Duration::from_millis(100));
     }
     done()
+}
+
+/// [`pump`] reaches a seeder whose port another socket holds for UDP.
+#[test]
+fn a_seeder_whose_udp_port_is_taken_is_still_reached() {
+    let seed_dir = Scratch::new("taken-seed");
+    let dir = Scratch::new("taken");
+    let (_taken, seed, port) = loop {
+        let taken = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let wanted = taken.local_addr().unwrap().port();
+        let settings = NO_NET.replace("127.0.0.1:0", &format!("127.0.0.1:{wanted}"));
+        let settings = CString::new(settings).unwrap();
+        let seed = unsafe { lt_session_create(settings.as_ptr(), ptr::null_mut(), 0) };
+        assert!(!seed.is_null(), "session create failed");
+        let port = seed_from(seed, &["p"], &seed_dir);
+        if port == wanted {
+            break (taken, seed, port);
+        }
+        // The port was taken for TCP too, so the seeder listens on another.
+        unsafe { lt_session_destroy(seed) };
+    };
+    let s = make_session();
+    let h = add(s, &payload_torrent("p"), &dir, 0, true).unwrap();
+    let finished = pump(s, h, port, || counters(s, h).total_done == LEN as u64);
+    assert!(finished, "{:?}", counters(s, h));
+    unsafe { lt_session_destroy(s) };
+    unsafe { lt_session_destroy(seed) };
 }
 
 /// Beside a willing seeder, with the same flags from the caller, the opted-in
