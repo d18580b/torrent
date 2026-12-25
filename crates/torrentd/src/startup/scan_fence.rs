@@ -1043,6 +1043,8 @@ mod tests {
     /// its torrent with nothing to resume it.
     #[tokio::test(start_paused = true)]
     async fn a_scan_that_reaches_the_kill_switch_fence_mid_lift_is_resumed_by_the_lift() {
+        use torrentd_engine::mock::HELD_CALL_BOUND;
+
         use crate::vpn::killswitch::Fence as _;
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
@@ -1070,13 +1072,22 @@ mod tests {
                 crate::vpn::killswitch::Fence::lift(fence.as_ref());
             }
         });
-        entered_rx.recv().unwrap();
+        // Both waits are bounded, so a lift that never probes the tunnel, or
+        // an add that never returns, fails the test instead of hanging it.
+        entered_rx
+            .recv_timeout(HELD_CALL_BOUND)
+            .expect("the lift probes the tunnel");
         // The add completes while the lift's check is still held: were the
-        // lock held across the check, this join would never return.
+        // lock held across the check, it would never return.
         let (profiles, metrics, a) = (t.profiles.clone(), t.metrics.clone(), t.a.clone());
-        std::thread::spawn(move || scan.added(&profiles, &metrics, &a, h2))
-            .join()
-            .unwrap();
+        let (added_tx, added_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            scan.added(&profiles, &metrics, &a, h2);
+            added_tx.send(()).unwrap();
+        });
+        added_rx
+            .recv_timeout(HELD_CALL_BOUND)
+            .expect("the add does not wait out the lift's check");
         assert_eq!(t.pauses(), [h1, h2], "the add finds the profile fenced");
 
         release_tx.send(()).unwrap();
