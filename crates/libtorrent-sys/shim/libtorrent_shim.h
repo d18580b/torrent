@@ -739,7 +739,10 @@ void        lt_torrent_file_list_free(struct lt_torrent_file_list* l);
  * no error, and its `started` event was acknowledged). A tracker reached over
  * one endpoint and failing over another works: it is announcing the torrent.
  * `last_error` then carries nothing, since the error of another pair is not
- * the tracker's; with no working pair it falls back to any pair's error. */
+ * the tracker's; with no working pair it falls back to any pair's error. It is
+ * the tracker's own `failure reason` where it sent one in an HTTP 200 reply,
+ * else the error code's text. libtorrent drops a reason sent with any other
+ * HTTP status or over UDP, so such a refusal always reads as the code's text. */
 struct lt_tracker_entry {
     char     url[LT_PATH_MAX];
     char     message[LT_MSG_MAX];     /* tracker's last message; "" when none */

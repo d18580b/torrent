@@ -126,7 +126,10 @@ pub struct TrackerEntry {
     pub fails: u32,
     /// The tracker's last `warning message` / status text.
     pub message: Option<String>,
-    /// The error of the last failed announce.
+    /// Why the last announce failed: the tracker's own `failure reason` where
+    /// it sent one in an HTTP 200 reply, else the error's text. libtorrent
+    /// drops a reason sent with any other HTTP status or over UDP, so such a
+    /// refusal is always the error's text.
     pub last_error: Option<String>,
     /// When the next announce is due, in unix seconds. `None` if unscheduled.
     pub next_announce: Option<i64>,
