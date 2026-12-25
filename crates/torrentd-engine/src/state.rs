@@ -161,7 +161,8 @@ pub struct DiskErrors {
     pub checks: u32,
     /// The last `file_error_alert`.
     pub last: Option<Instant>,
-    /// The retry has been given up, and that was reported.
+    /// The retry has been given up, and that was reported, with no check
+    /// completed since.
     pub gave_up: bool,
 }
 
@@ -257,21 +258,23 @@ pub struct TorrentState {
 
 impl TorrentState {
     /// Record a `file_error` and arm the retry, unless it is armed already or
-    /// has no check left to start. Returns whether this is the error it was
-    /// given up at: the first with none left.
+    /// has no check left to start. Returns whether to report it given up: at
+    /// the first error with none left, and at the first after each check that
+    /// completed since, an operator's recheck whose repair did not last.
     ///
     /// The checks already spent are forgotten only where a check completed
     /// after the last error and a day has passed since it without another. A
     /// torrent that stays broken completes none, however long it goes without
     /// an error.
     pub(crate) fn note_disk_error(&mut self, now: Instant) -> bool {
-        let sound = self.disk_errors.last.is_some_and(|last| {
-            self.checked_at.is_some_and(|checked| {
-                checked > last && now.saturating_duration_since(checked) >= RetryState::MAX_DELAY
-            })
-        });
-        if sound {
-            self.disk_errors = DiskErrors::default();
+        let passed = self
+            .checked_at
+            .filter(|checked| self.disk_errors.last.is_some_and(|last| *checked > last));
+        if let Some(checked) = passed {
+            if now.saturating_duration_since(checked) >= RetryState::MAX_DELAY {
+                self.disk_errors = DiskErrors::default();
+            }
+            self.disk_errors.gave_up = false;
         }
         self.disk_errors.last = Some(now);
         if self.retry.is_some() {

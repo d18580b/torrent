@@ -532,7 +532,8 @@ and `.torrent` adds in turn:
   an error (`disk-error retry: the disk error outlasted every check …`) and
   leaves the torrent to you: resume it, or recheck it if it is not paused, once
   its storage is repaired. It starts afresh after a restart, or for an error
-  that comes a day or more after a check that completed.
+  that comes a day or more after a check that completed. An error sooner than
+  that is logged as given up again.
 
 The daemon runs the queue without `[pool]` too, at the default of `4`.
 Raise the limit only before the first adopt (§2: changing it needs a

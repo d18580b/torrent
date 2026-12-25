@@ -452,3 +452,27 @@ fn retry_backoff_doubles_to_cap() {
     assert_eq!(RetryState::delay_for_attempt(12), RetryState::MAX_DELAY);
     assert_eq!(RetryState::delay_for_attempt(20), RetryState::MAX_DELAY);
 }
+
+#[test]
+fn a_disk_error_is_reported_given_up_once_until_a_check_completes() {
+    let now = Instant::now();
+    let at = |minutes: u64| now + Duration::from_secs(minutes * 60);
+    let mut s = TorrentState::newly_added(handle(1, 1), ProfileId::new("p"), now);
+    assert!(!s.note_disk_error(now), "the first error arms the retry");
+    for _ in 0..RetryState::MAX_CHECKS {
+        assert!(s.note_retry_check(now), "a check of an armed retry");
+    }
+    assert!(s.retry.is_none(), "the last check leaves nothing armed");
+
+    assert!(s.note_disk_error(at(1)), "the first with no check left");
+    assert!(!s.note_disk_error(at(2)), "said already");
+
+    // The operator's recheck passed, and the disk failed again within the day.
+    s.checked_at = Some(at(3));
+    assert!(
+        s.note_disk_error(at(4)),
+        "a repair that did not last is said"
+    );
+    assert!(!s.note_disk_error(at(5)), "and said once");
+    assert!(s.retry.is_none(), "no more checks within the day");
+}
