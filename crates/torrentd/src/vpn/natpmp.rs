@@ -54,6 +54,8 @@ const RENEWAL_TIMEOUTS_MS: &[u64] = &[250, 500, 1000, 2000]; // 3.75s
 const STARTUP_TIMEOUTS_MS: &[u64] = &[250, 500, 1000, 2000, 4000, 8000]; // 15.75s
 /// Teardown is best-effort on the shutdown path; keep it quick.
 const TEARDOWN_TIMEOUTS_MS: &[u64] = &[250, 500];
+/// How often a client that can be abandoned looks whether it was.
+const ABANDON_POLL: Duration = Duration::from_millis(50);
 
 /// Native RFC 6886 NAT-PMP client. Stateless; each `map` call opens a fresh
 /// socket, so it is safe to renew from a background task on every tick.
@@ -77,6 +79,10 @@ pub struct NatpmpForwarder {
     /// A wrapper around `map` cannot prevent this, because the delete is
     /// inside `map`. It has to be a property of the client.
     release_divergent_udp: bool,
+    /// Asked before each send and at least every [`ABANDON_POLL`] of a wait:
+    /// once it says so, nothing more is sent and the exchange ends as one
+    /// that was not answered. `None` for the daemon's own clients.
+    abandoned: Option<fn() -> bool>,
 }
 
 impl Default for NatpmpForwarder {
@@ -105,8 +111,15 @@ impl NatpmpForwarder {
     /// expire with its lease instead of issuing the wildcard delete. A
     /// diagnostic that can take a running daemon's forward down is not a
     /// diagnostic.
-    pub fn for_probe() -> Self {
-        Self::with_timeouts_ms(STARTUP_TIMEOUTS_MS, false)
+    ///
+    /// `abandoned` cuts it short: once it says so, `map` sends nothing more
+    /// and returns within [`ABANDON_POLL`], so that whoever was asking can
+    /// take down the tunnel it asked over.
+    pub fn for_probe(abandoned: fn() -> bool) -> Self {
+        Self {
+            abandoned: Some(abandoned),
+            ..Self::with_timeouts_ms(STARTUP_TIMEOUTS_MS, false)
+        }
     }
 
     /// Whether this client will issue NAT-PMP's wildcard delete for a
@@ -135,6 +148,7 @@ impl NatpmpForwarder {
             gateway_port: NATPMP_PORT,
             timeouts: ms.iter().map(|&m| Duration::from_millis(m)).collect(),
             release_divergent_udp,
+            abandoned: None,
         }
     }
 
@@ -165,7 +179,9 @@ impl NatpmpForwarder {
             req.lifetime_secs,
         );
         let asked = Instant::now();
-        let answer = exchange(sock, &msg, &self.timeouts, deadline, |b| answers(b, opcode))?;
+        let answer = exchange(sock, &msg, &self.timeouts, deadline, self.abandoned, |b| {
+            answers(b, opcode)
+        })?;
         match answer {
             Some(buf) => {
                 let mapped = decode_response(&buf, opcode)?;
@@ -210,7 +226,9 @@ impl NatpmpForwarder {
             .iter()
             .map(|&m| Duration::from_millis(m))
             .collect();
-        match exchange(sock, &msg, &timeouts, None, |b| answers_delete(b, opcode))? {
+        match exchange(sock, &msg, &timeouts, None, None, |b| {
+            answers_delete(b, opcode)
+        })? {
             Some(buf) => decode_delete(&buf, opcode),
             None => Err(PortForwardError::Timeout {
                 gateway: req.gateway,
@@ -232,7 +250,8 @@ struct Mapped {
 /// Send `msg` on the retransmission schedule `timeouts` and return the first
 /// datagram that answers it, or `None` when every attempt timed out. The
 /// schedule is cut short at `deadline`: no attempt is sent after it, and none
-/// waits past it.
+/// waits past it. Once `abandoned` says so it ends the same way, within
+/// [`ABANDON_POLL`].
 ///
 /// **A datagram that does not answer this request is skipped, not returned.**
 /// The socket is `connect`ed, so only the gateway's address reaches it, but
@@ -256,11 +275,16 @@ fn exchange(
     msg: &[u8; 12],
     timeouts: &[Duration],
     deadline: Option<Instant>,
+    abandoned: Option<fn() -> bool>,
     is_answer: impl Fn(&[u8]) -> bool,
 ) -> Result<Option<[u8; 16]>, PortForwardError> {
+    let given_up = || abandoned.is_some_and(|abandoned| abandoned());
     let mut unreachable = None;
     for &t in timeouts {
         let sent = Instant::now();
+        if given_up() {
+            return Ok(None);
+        }
         if deadline.is_some_and(|d| d <= sent) {
             break;
         }
@@ -279,10 +303,11 @@ fn exchange(
         }
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero() || given_up() {
                 break;
             }
-            sock.set_read_timeout(Some(left))
+            let wait = abandoned.map_or(left, |_| left.min(ABANDON_POLL));
+            sock.set_read_timeout(Some(wait))
                 .map_err(|e| PortForwardError::Io(e.to_string()))?;
             let mut buf = [0u8; 16];
             match sock.recv(&mut buf) {
@@ -295,7 +320,8 @@ fn exchange(
                         "skipping a NAT-PMP datagram that does not answer this request",
                     );
                 }
-                Err(e) if is_timeout(&e) => break,
+                // The attempt's, or one look at `abandoned`: `left` says which.
+                Err(e) if is_timeout(&e) => {}
                 // Read on: it may be to the attempt before, or to a retry.
                 Err(e) if is_unreachable(&e) => unreachable = Some(e.to_string()),
                 Err(e) => return Err(PortForwardError::Io(e.to_string())),
@@ -782,6 +808,7 @@ mod tests {
             gateway_port,
             timeouts: vec![Duration::from_millis(500), Duration::from_millis(500)],
             release_divergent_udp: true,
+            abandoned: None,
         }
     }
 
@@ -1071,13 +1098,13 @@ mod tests {
         // asserted on the constructors rather than inferred from a call site.
         assert!(NatpmpForwarder::new().deletes_divergent_udp());
         assert!(NatpmpForwarder::for_startup().deletes_divergent_udp());
-        assert!(!NatpmpForwarder::for_probe().deletes_divergent_udp());
+        assert!(!NatpmpForwarder::for_probe(|| false).deletes_divergent_udp());
     }
 
     #[test]
     fn the_probe_client_keeps_the_startup_retransmit_budget() {
         assert_eq!(
-            NatpmpForwarder::for_probe().timeouts,
+            NatpmpForwarder::for_probe(|| false).timeouts,
             NatpmpForwarder::for_startup().timeouts,
         );
     }
@@ -1169,6 +1196,37 @@ mod tests {
         }
     }
 
+    /// `vpn check` lowers the tunnel it asked over once a signal cut it short,
+    /// so nothing may be sent from that tunnel's address after `map` returns.
+    #[test]
+    fn an_abandoned_probe_sends_nothing_more_and_returns() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        static ABANDONED: AtomicBool = AtomicBool::new(false);
+        let gw = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gw.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let fwd = NatpmpForwarder {
+            gateway_port: gw.local_addr().unwrap().port(),
+            ..NatpmpForwarder::for_probe(|| ABANDONED.load(Ordering::SeqCst))
+        };
+        let probe = thread::spawn(move || fwd.map(&loopback_req()));
+        // The third attempt: the wait it is in lasts another second, and three
+        // more attempts, then UDP's, would follow it.
+        let mut buf = [0u8; 12];
+        for _ in 0..3 {
+            gw.recv_from(&mut buf).unwrap();
+        }
+        ABANDONED.store(true, Ordering::SeqCst);
+        let at = Instant::now();
+        assert!(matches!(
+            probe.join().unwrap(),
+            Err(PortForwardError::Timeout { .. })
+        ));
+        assert!(at.elapsed() < Duration::from_millis(900), "not at once");
+        gw.set_nonblocking(true).unwrap();
+        assert!(gw.recv_from(&mut buf).is_err(), "sent once abandoned");
+    }
+
     /// A gateway whose port is unbound for the first attempts answers those
     /// with port unreachable, and the later ones once it is bound: each
     /// refusal is an attempt lost. One never bound is the error it answers
@@ -1235,7 +1293,9 @@ mod tests {
             gw.send_to(&success_response(buf[1], 40001), peer).unwrap();
         });
         let attempt = [Duration::from_secs(2)];
-        let answer = exchange(&sock, &msg, &attempt, None, |b| answers(b, OP_MAP_TCP));
+        let answer = exchange(&sock, &msg, &attempt, None, None, |b| {
+            answers(b, OP_MAP_TCP)
+        });
         assert_eq!(answer.unwrap(), Some(success_response(OP_MAP_TCP, 40001)));
         server.join().unwrap();
     }

@@ -258,6 +258,19 @@ groups:
         annotations:
           summary: "Profile {{ $labels.profile_id }} has no working NAT-PMP forward: the lease was not renewed, or its session is not confirmed listening on the forwarded port; incoming connections may not reach it"
 
+      - alert: TorrentdPortForwardUdpUnmapped
+        # The gateway forwards TCP and not UDP: it refused the UDP request,
+        # did not answer it, or put it on another port. A forward that is down
+        # altogether is TorrentdPortForwardDown, and not this one.
+        expr: >
+          torrentd_profile_port_forward_udp_mapped == 0
+          and torrentd_profile_port_forward_up == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Profile {{ $labels.profile_id }}'s NAT-PMP gateway forwards TCP and not UDP; uTP peers cannot reach it"
+
       - alert: TorrentdPortForwardRenewFailed
         # Provider side: the gateway did not answer or refused the lease. The
         # renewal is retried within seconds and one failure leaves the lease

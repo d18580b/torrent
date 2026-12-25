@@ -21,6 +21,11 @@
 //!   daemon's own stdin. Stdin carries private keys in one caller, so it never
 //!   appears in an error.
 //!
+//! * **A process group of its own.** A terminal's Ctrl-C goes to the whole
+//!   foreground group: it would kill the `wg` or `ip` a raise or a teardown is
+//!   waiting on, and leave the link half-made or its record without the key
+//!   that licenses removing it. The caller handles the signal; the tool runs on.
+//!
 //! * **`CAP_NET_ADMIN` where it would not be inherited.** A daemon that holds
 //!   it only from its binary's file capability passes nothing on across
 //!   `execve`, so each tool's child raises it to ambient between `fork` and
@@ -246,6 +251,7 @@ fn spawn_and_wait(
     command
         .args(args)
         .env("LC_ALL", "C")
+        .process_group(0)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -402,6 +408,21 @@ mod tests {
     fn a_tool_runs_in_the_c_locale() {
         let out = run("sh", &["-c", "printf %s \"$LC_ALL\""], None, QUICK).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "C");
+    }
+
+    /// Whoever signals this process's group, as a terminal's Ctrl-C does, does
+    /// not signal the tool.
+    #[test]
+    fn a_tool_runs_in_a_process_group_of_its_own() {
+        let out = run(
+            "sh",
+            &["-c", "read -r p c s pp pg r </proc/$$/stat; echo $p $pg"],
+            None,
+            QUICK,
+        );
+        let out = String::from_utf8(out.unwrap().stdout).unwrap();
+        let (pid, group) = out.trim().split_once(' ').unwrap();
+        assert_eq!(pid, group);
     }
 
     #[test]

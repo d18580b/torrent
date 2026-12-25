@@ -37,10 +37,24 @@ fn stands(h: &ProfileHealth) -> bool {
 }
 
 /// Publish what the forward reads as the monitor starts, which is what the
-/// boot left of it.
+/// boot left of it. UDP is mapped where its lease is the pair's: one that ends
+/// before TCP's is what an earlier exchange mapped and the last did not.
 pub(super) fn seed_up(e: &ProfileEntry, metrics: &dyn MetricsSink) {
-    let up = reads_up(&e.health());
+    let h = e.health();
+    let up = reads_up(&h);
+    if up {
+        let udp = h
+            .forwarded_lease
+            .is_some_and(|l| l.udp.is_some_and(|udp| udp >= l.tcp));
+        super::record_udp(metrics, &[("profile_id", e.id().as_str())], udp);
+    }
     set(e, metrics, up);
+}
+
+/// Record that a renewal ended without the forward: the gateway did not grant
+/// it, or the session was not confirmed listening on it.
+pub(super) fn record_down(e: &ProfileEntry, metrics: &dyn MetricsSink) {
+    set(e, metrics, false);
 }
 
 /// Record that a renewal succeeded: the forward reads up, unless what it was
@@ -83,13 +97,19 @@ fn record_lapse(e: &ProfileEntry, metrics: &dyn MetricsSink) {
     );
 }
 
-/// The gauge and the health the API reports say the same.
+/// The gauge and the health the API reports say the same. A forward that reads
+/// down maps nothing over UDP; its gauge is lowered second and raised first,
+/// so that no scrape in between shows a forward up over TCP alone.
 fn set(e: &ProfileEntry, metrics: &dyn MetricsSink, up: bool) {
+    let labels = [("profile_id", e.id().as_str())];
     metrics.set_gauge(
         "profile_port_forward_up",
         if up { 1.0 } else { 0.0 },
-        &[("profile_id", e.id().as_str())],
+        &labels,
     );
+    if !up {
+        super::record_udp(metrics, &labels, false);
+    }
     e.update_health(|h| h.port_forward_ok = up);
 }
 
@@ -289,6 +309,106 @@ mod tests {
             let rendered = String::from_utf8(sink.render()).unwrap();
             let line = format!("torrentd_profile_port_forward_up{{profile_id=\"acct_a\"}} {up}");
             assert!(rendered.lines().any(|l| l == line), "want {line}");
+        }
+    }
+
+    /// The gauges as last set, TCP's then UDP's, and never a UDP-only gap
+    /// between the two on the way down, which reads as a partial mapping.
+    fn both(sink: &RecordingSink) -> (f64, f64) {
+        let (mut up, mut udp) = (f64::NAN, f64::NAN);
+        for c in sink.calls() {
+            match c {
+                MetricCall::SetGauge { name, value, .. } if name == "profile_port_forward_up" => {
+                    up = value;
+                }
+                MetricCall::SetGauge { name, value, .. }
+                    if name == "profile_port_forward_udp_mapped" =>
+                {
+                    assert!(value == 1.0 || up != 1.0, "UDP lowered with the forward up");
+                    udp = value;
+                }
+                _ => {}
+            }
+        }
+        (up, udp)
+    }
+
+    /// One renewal of a session that listens on its port, with no alert loop
+    /// to confirm a rebind.
+    fn renew(
+        e: &ProfileEntry,
+        fwd: &MockForwarder,
+        sink: &RecordingSink,
+        taken: &BTreeSet<u16>,
+    ) -> bool {
+        let listen = ListenEvents::with_probe(|_, _| Ok(true));
+        refresh_with(e, fwd, sink, taken, &listen)
+    }
+
+    /// However a renewal ends with the forward down, nothing is mapped over
+    /// UDP either. The gauge kept what the last successful renewal found.
+    #[tokio::test]
+    async fn a_failed_renewal_lowers_the_udp_gauge() {
+        let sink = RecordingSink::new();
+        let (entry, _) = natpmp_entry("acct_a", 6881);
+        let fwd = MockForwarder::new();
+        fwd.push_ok(6881);
+        fwd.push_err(PortForwardError::Gateway(3));
+        let free = BTreeSet::new();
+        assert!(renew(&entry, &fwd, &sink, &free));
+        assert_eq!(both(&sink), (1.0, 1.0));
+        assert!(!renew(&entry, &fwd, &sink, &free));
+        assert_eq!(both(&sink), (0.0, 0.0));
+
+        // Renewed, onto a port another profile holds; and onto one that
+        // nothing can confirm a rebind to yet.
+        for taken in [BTreeSet::from([40001]), BTreeSet::new()] {
+            let sink = RecordingSink::new();
+            let (entry, _) = natpmp_entry("acct_a", 6881);
+            let fwd = MockForwarder::with_ports([6881, 40001]);
+            assert!(renew(&entry, &fwd, &sink, &taken));
+            assert!(!renew(&entry, &fwd, &sink, &taken));
+            assert_eq!(both(&sink), (0.0, 0.0));
+        }
+    }
+
+    /// The gauge outlived the mapping where no renewal ended at all: while one
+    /// waited past the lease, and on a fenced profile, which is not renewed.
+    #[tokio::test]
+    async fn a_lapsed_lease_lowers_the_udp_gauge() {
+        let sink = Arc::new(RecordingSink::new());
+        let (entry, _) = natpmp_entry("acct_a", 6881);
+        let fwd = MockForwarder::new();
+        fwd.push_ok_lifetime(6881, 1);
+        let free = BTreeSet::new();
+        assert!(renew(&entry, &fwd, &sink, &free));
+        assert_eq!(both(&sink), (1.0, 1.0));
+        entry.update_health(|h| h.status = ProfileStatus::VpnDown);
+        loop_until(entry, Arc::new(fwd), &sink, 2).await;
+        assert_eq!(both(&sink), (0.0, 0.0));
+    }
+
+    /// The gauge is there from the boot, so an alert on it needs no renewal
+    /// first: what the negotiation mapped, and 0 where the forward is down.
+    #[tokio::test]
+    async fn the_monitor_starts_from_what_the_boot_mapped_over_udp() {
+        let until = Instant::now() + Duration::from_secs(60);
+        let earlier = until - Duration::from_secs(30);
+        for (udp, ok, want) in [
+            (Some(until), true, (1.0, 1.0)),
+            (None, true, (1.0, 0.0)),
+            // The last renewal was answered for TCP alone.
+            (Some(earlier), true, (1.0, 0.0)),
+            (Some(until), false, (0.0, 0.0)),
+        ] {
+            let (entry, _) = natpmp_entry("acct_a", 6881);
+            entry.update_health(|h| {
+                h.forwarded_lease = Some(ForwardedLease { tcp: until, udp });
+                h.port_forward_ok = ok;
+            });
+            let sink = RecordingSink::new();
+            seed_up(&entry, &sink);
+            assert_eq!(both(&sink), want, "udp {udp:?}, ok {ok}");
         }
     }
 
