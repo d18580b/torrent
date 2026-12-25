@@ -313,14 +313,14 @@ impl TorrentState {
         }
     }
 
-    /// Record that the retry started a check, and back an armed timer off
-    /// one attempt, or disarm it where that was the last. Returns whether it
-    /// was armed; a disarmed one is left disarmed.
+    /// Record that the retry started a check, and back its timer off one
+    /// attempt, or disarm it where that was the last. Returns whether it was
+    /// armed; for a disarmed one nothing is recorded.
     pub(crate) fn note_retry_check(&mut self, now: Instant) -> bool {
-        self.disk_errors.checks += 1;
         let Some(retry) = self.retry.take() else {
             return false;
         };
+        self.disk_errors.checks += 1;
         if self.disk_errors.checks < RetryState::MAX_CHECKS {
             self.retry = Some(RetryState::next(now, retry.attempts));
         }

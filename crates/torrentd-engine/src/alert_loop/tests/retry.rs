@@ -862,6 +862,11 @@ fn a_retry_disarmed_during_its_resume_pauses_the_torrent_again() {
         "the backoff re-armed a disarmed retry",
     );
     assert_eq!(
+        state.get(&h.infohash).unwrap().disk_errors.checks,
+        0,
+        "an undone resume spent one of the retry's checks",
+    );
+    assert_eq!(
         *slots.released.lock().unwrap(),
         [h.infohash],
         "the re-paused torrent's slot was not given back",
@@ -1138,6 +1143,19 @@ fn giving_up_is_logged_as_an_error_once() {
         disk.file_error();
         assert_eq!(logged(), [MAX_CHECKS as u64], "said again");
     });
+}
+
+/// Unlike a resume, a re-check is not undone where the retry was disarmed as
+/// it started: it reads the payload, so it is one of the retry's checks.
+#[test]
+fn a_recheck_whose_retry_was_disarmed_as_it_started_is_spent() {
+    let disk = FailingDisk::new();
+    let clock: Arc<dyn Clock> = Arc::clone(&disk.clock) as Arc<dyn Clock>;
+    let profile = ProfileId::new("p");
+    recheck_unpaused_disk_error(disk.engine.as_ref(), &disk.state, &clock, disk.h, &profile);
+    let st = disk.state();
+    assert_eq!((disk.checks(), st.disk_errors.checks), (1, 1));
+    assert!(st.retry.is_none(), "a disarmed retry was re-armed");
 }
 
 #[test]

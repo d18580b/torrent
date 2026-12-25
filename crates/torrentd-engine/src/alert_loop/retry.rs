@@ -283,7 +283,7 @@ pub(super) fn execute_due_retries(
 /// Not counted in `disk_error_retry_attempts_total` or
 /// `disk_error_retry_errors_total`, which count resumes; the check it starts
 /// is counted in `torrents_checked_total` when it completes.
-fn recheck_unpaused_disk_error(
+pub(super) fn recheck_unpaused_disk_error(
     engine: &dyn TorrentEngine,
     state: &StateMap,
     clock: &Arc<dyn Clock>,
@@ -310,7 +310,11 @@ fn recheck_unpaused_disk_error(
         // A retry disarmed while the re-check was starting stays disarmed.
         if outcome.is_ok() {
             s.phase = TorrentPhase::Checking;
-            s.note_retry_check(clock.now());
+            if !s.note_retry_check(clock.now()) {
+                // Nothing undoes this check, as the resume's is undone, so
+                // it reads the payload and is spent all the same.
+                s.disk_errors.checks += 1;
+            }
         } else if let Some(r) = s.retry.as_ref() {
             s.retry = Some(crate::state::RetryState::next(clock.now(), r.attempts));
         }
