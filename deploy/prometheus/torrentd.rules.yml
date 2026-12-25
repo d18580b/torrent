@@ -514,7 +514,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ $value }} torrents in profile {{ $labels.profile_id }} are down on a disk error the daemon no longer retries; repair the storage, then recheck and resume each one the journal names as having outlasted every check (phase disk_error also lists torrents still being retried)"
+          summary: "{{ $value }} torrents in profile {{ $labels.profile_id }} are down on a disk error the daemon no longer retries; repair the storage, then recheck and resume those the journal names as having outlasted every check that are still in phase disk_error (the phase alone also lists torrents still being retried, and the journal alone torrents since recovered or removed)"
 
       # ---- boot and persistence ----------------------------------------
       - alert: TorrentdBootLoadFailures

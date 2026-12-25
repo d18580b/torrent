@@ -1663,7 +1663,7 @@ tests:
               severity: warning
               profile_id: acct_a
             exp_annotations:
-              summary: "2 torrents in profile acct_a are down on a disk error the daemon no longer retries; repair the storage, then recheck and resume each one the journal names as having outlasted every check (phase disk_error also lists torrents still being retried)"
+              summary: "2 torrents in profile acct_a are down on a disk error the daemon no longer retries; repair the storage, then recheck and resume those the journal names as having outlasted every check that are still in phase disk_error (the phase alone also lists torrents still being retried, and the journal alone torrents since recovered or removed)"
       - eval_time: 45m
         alertname: TorrentdDiskRetryGivenUp
         exp_alerts: []
