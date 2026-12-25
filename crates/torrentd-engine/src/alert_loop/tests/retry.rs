@@ -1095,6 +1095,108 @@ fn a_torrent_given_up_on_is_reported_in_disk_error_until_a_recheck() {
     assert_eq!(disk.state().reported_phase(), TorrentPhase::Paused);
 }
 
+/// The last `disk_error_retry_given_up` recorded for `profile`.
+fn given_up_gauge(metrics: &RecordingSink, profile: &str) -> Option<f64> {
+    metrics.calls().into_iter().rev().find_map(|c| match c {
+        MetricCall::SetGauge {
+            name,
+            value,
+            labels,
+        } if name == "disk_error_retry_given_up"
+            && labels == [("profile_id".to_string(), profile.to_string())] =>
+        {
+            Some(value)
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn a_torrent_given_up_on_is_counted_until_it_is_no_longer_down() {
+    // Nothing but one log line said the retry was over, and the file-error
+    // alert resolves while the torrent is still down.
+    let disk = FailingDisk::new();
+    let engine = |e: &Arc<MockEngine>| Arc::clone(e) as Arc<dyn TorrentEngine>;
+    let source: Arc<dyn AlertSource> = Arc::new(ProfileSource::new(vec![
+        (ProfileId::new("p"), engine(&disk.engine)),
+        (ProfileId::new("q"), Arc::new(MockEngine::new())),
+    ]));
+    let given_up = || {
+        let recording = Arc::new(RecordingSink::new());
+        let metrics: Arc<dyn MetricsSink> = Arc::clone(&recording) as Arc<dyn MetricsSink>;
+        publish_given_up_retries(&source, &disk.state, &metrics);
+        assert_eq!(given_up_gauge(&recording, "q"), Some(0.0), "another's");
+        given_up_gauge(&recording, "p").expect("published for every profile")
+    };
+
+    disk.file_error();
+    disk.paused(true);
+    for _ in 0..MAX_CHECKS {
+        assert_eq!(given_up(), 0.0, "the retry is still working on it");
+        assert!(disk.pass(HOUR * 24));
+        disk.file_error();
+        disk.paused(true);
+    }
+    assert_eq!(given_up(), 1.0);
+    disk.clock.advance(HOUR * 24 * 30);
+    assert_eq!(given_up(), 1.0, "for as long as it is down");
+
+    // An operator's recheck that fails leaves it down, and one that passes
+    // does not.
+    let recheck = || {
+        disk.state.update(&disk.h.infohash, |s| {
+            s.phase = TorrentPhase::Checking;
+            s.has_error = false;
+        });
+    };
+    recheck();
+    assert_eq!(given_up(), 0.0, "being checked");
+    disk.file_error();
+    disk.paused(true);
+    assert_eq!(given_up(), 1.0, "the recheck failed");
+    recheck();
+    disk.clock.advance(HOUR);
+    disk.check_passes();
+    assert_eq!(given_up(), 0.0, "recovered");
+
+    // One libtorrent keeps serving past failed peer reads is down as well,
+    // and one removed is not.
+    disk.file_error();
+    disk.still_serving();
+    assert_eq!(disk.state().phase, TorrentPhase::DiskError);
+    assert_eq!(given_up(), 1.0);
+    disk.state
+        .remove(&disk.h.infohash, &ProfileId::new("p"), None);
+    assert_eq!(given_up(), 0.0, "removed");
+}
+
+#[test]
+fn the_loop_publishes_how_many_torrents_are_given_up_on() {
+    let disk = FailingDisk::new();
+    disk.state.update(&disk.h.infohash, |s| {
+        s.phase = TorrentPhase::DiskError;
+        s.disk_errors.gave_up = true;
+    });
+    let recording = Arc::new(RecordingSink::new());
+    let handle = AlertLoopBuilder::new(
+        Arc::new(single_profile_source(Arc::new(
+            MockEngine::new().with_auto_save_resume(true),
+        ))),
+        Arc::clone(&disk.state),
+        Arc::new(MemoryResumeStore::new()),
+        Arc::new(MemoryTorrentStore::new()),
+        Arc::clone(&recording) as Arc<dyn MetricsSink>,
+        Arc::clone(&disk.clock) as Arc<dyn Clock>,
+    )
+    .spawn();
+    assert!(
+        wait_for(|| given_up_gauge(&recording, "p") == Some(1.0)),
+        "the loop never published the count",
+    );
+    assert!(handle.signal_shutdown(ShutdownReason::Test));
+    handle.join().expect("loop thread panicked");
+}
+
 /// The `checks` field of each `error` event dispatched on this thread.
 #[derive(Default)]
 struct GiveUps(std::sync::Mutex<Vec<u64>>);

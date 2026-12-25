@@ -304,13 +304,30 @@ impl TorrentState {
     /// ask it whether libtorrent would hash the torrent or a fence's lift
     /// should resume it.
     pub fn reported_phase(&self) -> TorrentPhase {
-        let given_up = self.disk_errors.gave_up && self.checked_since_disk_error().is_none();
         match self.phase {
-            TorrentPhase::Paused | TorrentPhase::Errored if self.has_error && given_up => {
+            TorrentPhase::Paused | TorrentPhase::Errored
+                if self.has_error && self.disk_retry_given_up() =>
+            {
                 TorrentPhase::DiskError
             }
             phase => phase,
         }
+    }
+
+    /// Whether the disk-error retry has given up on the torrent, with no
+    /// check completed since.
+    fn disk_retry_given_up(&self) -> bool {
+        self.disk_errors.gave_up && self.checked_since_disk_error().is_none()
+    }
+
+    /// Whether the torrent is down on a disk error that only an operator can
+    /// clear: the retry has given up on it, and it is still in
+    /// [`TorrentPhase::DiskError`] as an operator is shown it. These are only
+    /// some of the torrents shown in that phase: one still serving after a
+    /// failed peer read is in it with its retry armed, and is not down until
+    /// rechecked. Nor is one being rechecked, until that check fails too.
+    pub fn down_until_rechecked(&self) -> bool {
+        self.disk_retry_given_up() && self.reported_phase() == TorrentPhase::DiskError
     }
 
     /// Record that the retry started a check, and back its timer off one
@@ -827,6 +844,17 @@ impl StateMap {
                     .map(|_| e.handle)
             })
             .collect()
+    }
+
+    /// How many of each profile's torrents are
+    /// [down until rechecked](TorrentState::down_until_rechecked). A profile
+    /// with none has no entry. Walks every torrent.
+    pub fn down_until_rechecked(&self) -> HashMap<ProfileId, usize> {
+        let mut down = HashMap::new();
+        for e in self.inner.iter().filter(|e| e.down_until_rechecked()) {
+            *down.entry(e.profile_id.clone()).or_insert(0) += 1;
+        }
+        down
     }
 
     /// How many retry-schedule entries are held, stale ones included.
