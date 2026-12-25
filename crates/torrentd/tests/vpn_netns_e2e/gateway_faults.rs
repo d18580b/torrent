@@ -182,11 +182,8 @@ impl Provider {
             let live = |m: Held| m[slot].is_some_and(|(_, until)| until > from);
             live(before) || live(after)
         });
-        if tcp == 1.0 {
-            assert!(held[1], "reads up with the TCP mapping lapsed");
-            // Read down, this gauge is the last renewal's (#820).
-            assert!(udp == 0.0 || held[0], "and UDP mapped with it lapsed");
-        }
+        assert!(tcp == 0.0 || held[1], "up with the TCP mapping lapsed");
+        assert!(udp == 0.0 || held[0], "UDP mapped with it lapsed");
         (tcp, udp)
     }
 

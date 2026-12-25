@@ -17,6 +17,10 @@
 //! Needs `openvpn` 2.6 or later and `openssl` beside what the rest of the
 //! suite needs, and a `/dev/net/tun` this user may open.
 
+use super::check_beside_daemon::check;
+use super::check_beside_daemon::ended;
+use super::check_beside_daemon::signal_group;
+use super::check_beside_daemon::verdict;
 use super::*;
 
 /// The daemon's OpenVPN device.
@@ -516,4 +520,105 @@ fn vpn_netns_e2e_openvpn_dead_tunnel_is_fenced_and_lifts_once_it_reconnects() {
     peer.assert_no_leak(base, "with openvpn gone");
 
     daemon.stop();
+}
+
+/// `vpn check --bring-up` against a server that does not answer, interrupted
+/// while openvpn tries it: openvpn makes no link, and is stopped once the
+/// bring-up times out. Left running, it raised the tunnel when the server
+/// came back.
+#[test]
+#[ignore = "needs ip, nft, openvpn, openssl, unshare and nsenter, and user namespaces; run by mise run test-netns"]
+fn vpn_netns_e2e_an_interrupted_check_stops_an_openvpn_with_no_link() {
+    if !in_own_namespace(
+        "openvpn::vpn_netns_e2e_an_interrupted_check_stops_an_openvpn_with_no_link",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let (_peer, server) = openvpn_topology(p);
+    openvpn_config(p, false);
+    server.stop();
+
+    let mut child = check(p, &["--json", "--bring-up"]).spawn().unwrap();
+    poll(
+        "openvpn to be trying its server",
+        Duration::from_secs(20),
+        || client_state(p),
+    );
+    let pid = std::fs::read_to_string(p.join(format!("openvpn-{OVPN}.pid"))).unwrap();
+    let running = || std::path::Path::new(&format!("/proc/{}", pid.trim())).exists();
+    assert!(running());
+    signal_group(&child, libc::SIGTERM);
+    poll("the bring-up to time out", Duration::from_secs(60), || {
+        child.try_wait().unwrap()
+    });
+    let out = ended(child, "the check to end on the signal");
+    assert_eq!(out.status.code(), Some(143), "{:?}", out.status);
+    assert_eq!(verdict(&out, "bring_up"), "fail");
+    assert_eq!(verdict(&out, "bring_down"), "pass");
+    assert_eq!(verdict(&out, "interrupted"), "unknown");
+    assert!(!running(), "openvpn was left running");
+}
+
+/// A daemon that starts its openvpn while a check waits for one of its own
+/// takes the pid file and the management socket over. The check stops its own
+/// and leaves the daemon's, and does not claim that nothing was left. The
+/// daemon's is stood in for by the same command line, which is what it runs.
+#[test]
+#[ignore = "needs ip, nft, openvpn, openssl, unshare and nsenter, and user namespaces; run by mise run test-netns"]
+fn vpn_netns_e2e_a_check_leaves_an_openvpn_started_since_its_own() {
+    if !in_own_namespace("openvpn::vpn_netns_e2e_a_check_leaves_an_openvpn_started_since_its_own") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let (_peer, server) = openvpn_topology(p);
+    openvpn_config(p, false);
+    server.stop();
+    let pid_file = p.join(format!("openvpn-{OVPN}.pid"));
+    let recorded = || {
+        std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let running = |pid: &str| std::path::Path::new(&format!("/proc/{pid}")).exists();
+
+    let mut check = check(p, &["--json", "--bring-up"]).spawn().unwrap();
+    poll(
+        "openvpn to be trying its server",
+        Duration::from_secs(20),
+        || client_state(p),
+    );
+    let own = recorded();
+    let line = std::fs::read(format!("/proc/{own}/cmdline")).unwrap();
+    let args: Vec<_> = line
+        .strip_suffix(&[0])
+        .unwrap()
+        .split(|b| *b == 0)
+        .map(|a| std::str::from_utf8(a).unwrap())
+        .collect();
+    std::fs::remove_file(p.join(format!("openvpn-{OVPN}.mgmt"))).unwrap();
+    let started = Command::new(args[0]).args(&args[1..]).status().unwrap();
+    assert!(started.success(), "{started}");
+    poll(
+        "the second openvpn to take the pid file over",
+        Duration::from_secs(10),
+        || (recorded() != own).then_some(()),
+    );
+    let other = recorded();
+
+    poll("the bring-up to time out", Duration::from_secs(60), || {
+        check.try_wait().unwrap()
+    });
+    let out = ended(check, "the check to end");
+    assert_eq!(out.status.code(), Some(1), "{:?}", out.status);
+    assert_eq!(verdict(&out, "bring_up"), "fail");
+    assert_eq!(verdict(&out, "bring_down"), "fail");
+    assert!(!running(&own), "the check's own was left running");
+    assert!(running(&other), "the daemon's was stopped");
+    assert_eq!(recorded(), other, "its pid file");
+    assert!(client_state(p).is_some(), "and its management socket");
+    sh(&format!("kill -KILL {other}"));
 }

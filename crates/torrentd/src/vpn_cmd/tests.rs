@@ -5,6 +5,7 @@ use torrentd_engine::MockVpn;
 
 use super::*;
 
+mod bring_down;
 mod openvpn;
 
 /// The transport [`FakeHost`] reports for a link listening on `port`: one
@@ -70,6 +71,10 @@ struct FakeHost {
     /// What `preflight` answers. Empty by default, so the checks around it
     /// read as they did before it existed.
     preflight: Vec<vpn::preflight::Outcome>,
+    /// What `link_exists` answers: gone by default, as a teardown leaves it.
+    link: Option<bool>,
+    /// The event a SIGINT arrives with: from it on, the run is interrupted.
+    signal_at: Option<&'static str>,
 }
 
 impl FakeHost {
@@ -94,6 +99,8 @@ impl FakeHost {
             route: Ok(vpn::route::RouteProbe::ViaTunnel),
             route_from: Vec::new(),
             preflight: Vec::new(),
+            link: Some(false),
+            signal_at: None,
         }
     }
 
@@ -223,6 +230,16 @@ impl CheckHost for FakeHost {
         } else {
             g.remove(0)
         }
+    }
+
+    fn link_exists(&self, _: &str) -> Option<bool> {
+        self.link
+    }
+
+    fn interrupted(&self) -> Option<interrupt::Signal> {
+        let at = self.signal_at?;
+        let came = self.events().iter().any(|e| e.starts_with(at));
+        came.then_some(interrupt::Signal::Int)
     }
 
     fn read_sysctl(&self, path: &str) -> Option<String> {
@@ -674,10 +691,11 @@ fn a_bring_down_that_left_the_tunnel_up_is_reported_as_a_failure() {
     // The address is still there after the teardown: the host was left
     // changed, and the report must say so.
     let cfg = cfg_with_profile("");
-    let host = FakeHost::new().with_exists_seq([false, true]).with_addrs([
+    let mut host = FakeHost::new().with_exists_seq([false, true]).with_addrs([
         ("wg-acct-a", Some(Ipv4Addr::new(10, 2, 0, 2))),
         ("wg-acct-a", Some(Ipv4Addr::new(10, 2, 0, 2))),
     ]);
+    host.link = Some(true);
     host.vpn
         .set_ip("wg-acct-a", IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)));
 
@@ -695,7 +713,7 @@ fn a_bring_down_that_left_the_tunnel_up_is_reported_as_a_failure() {
 }
 
 #[test]
-fn a_bring_down_that_worked_is_reported_only_once_the_address_is_gone() {
+fn a_bring_down_that_worked_is_reported_only_once_the_link_is_gone() {
     let cfg = cfg_with_profile("");
     let host = FakeHost::new().with_exists_seq([false, true]).with_addrs([
         ("wg-acct-a", Some(Ipv4Addr::new(10, 2, 0, 2))),
@@ -1703,9 +1721,9 @@ fn a_bring_up_that_failed_after_raising_the_interface_lowers_it_again() {
 }
 
 #[test]
-fn a_bring_up_that_failed_and_left_nothing_standing_says_what_it_cannot_see() {
-    // Nothing appeared, so nothing is lowered; only OpenVPN's caveat
-    // mentions a process it may have left.
+fn a_bring_up_that_failed_and_left_nothing_standing_says_so() {
+    // Nothing appeared, so nothing is lowered. An OpenVPN profile's openvpn is
+    // stopped all the same: `bring_down`'s tests.
     let cfg = cfg_with_profile("");
     let host = FakeHost::new().with_exists_seq([false, false]);
 
@@ -1723,27 +1741,6 @@ fn a_bring_up_that_failed_and_left_nothing_standing_says_what_it_cannot_see() {
     assert!(
         bu.detail.contains("leaves no process behind"),
         "the operator is told what was and was not left standing: {}",
-        bu.detail,
-    );
-
-    // The openvpn profile, where the caveat is true and belongs.
-    let mut cfg = cfg_with_profile("");
-    match &mut cfg.profile[0].network {
-        torrentd_engine::ProfileNetwork::Vpn { vpn_type, .. } => {
-            *vpn_type = VpnType::Openvpn;
-        }
-        torrentd_engine::ProfileNetwork::Host { .. } => unreachable!("a vpn profile"),
-    }
-    let host = FakeHost::new().with_exists_seq([false, false]);
-
-    let r = profile_checks(&cfg, &cfg.profile[0], true, None, &host);
-
-    let bu = find(&r.checks, "bring_up").expect("a bring_up line");
-    assert_eq!(bu.verdict, Verdict::Fail, "detail: {}", bu.detail);
-    assert!(
-        bu.detail.contains("may have left a process running")
-            && bu.detail.contains("openvpn daemonises"),
-        "the one thing it cannot observe is named, for the manager that can do it: {}",
         bu.detail,
     );
 }

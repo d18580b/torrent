@@ -129,14 +129,15 @@ pub enum VpnCmd {
     /// running daemon's, so the client used here issues none on any branch. No libtorrent session is
     /// constructed and no tracker is contacted, so this is safe to run against
     /// real credentials. Against a live daemon its one interaction is that
-    /// NAT-PMP request, from the same client identity the daemon uses; whether
-    /// a gateway coalesces it with the daemon's existing mapping or answers
-    /// with a second one is gateway-dependent and is not tested here.
+    /// NAT-PMP request, from the same client identity the daemon uses: a
+    /// gateway that keys mappings as RFC 6886 says renews the daemon's. A
+    /// provider's that answers with a second one is not tested here.
     ///
     /// Exit status: 0 when every check passed, 1 when any check failed, and 2
     /// when nothing failed but at least one check could not be performed. A
     /// check reported `?cap`, which nothing this invocation could settle, does
-    /// not raise it to 2. docs/running.md §9 says what each status establishes.
+    /// not raise it to 2. `--bring-up` cut short by SIGINT or SIGTERM exits
+    /// 130 or 143. docs/running.md §9 says what each status establishes.
     Check {
         /// Check only this profile. Default: every configured profile.
         #[arg(long, value_name = "ID")]
