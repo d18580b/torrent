@@ -342,9 +342,10 @@ impl RealHost {
     /// The NAT-PMP client this command negotiates with.
     ///
     /// Named rather than inlined so the one property that matters about it —
-    /// that it deletes nothing — is assertable without a gateway.
+    /// that it deletes nothing — is assertable without a gateway. A signal
+    /// ends its exchange, so nothing is sent while the tunnel is lowered.
     pub fn probe_forwarder() -> vpn::NatpmpForwarder {
-        vpn::NatpmpForwarder::for_probe()
+        vpn::NatpmpForwarder::for_probe(|| interrupt::received().is_some())
     }
 }
 
@@ -1473,11 +1474,17 @@ fn tunnel_checks(
                 // anyone changed it.
                 let req = profile.port_map_request(gateway, bind_ip, lease);
                 let forwarder = host.forwarder();
-                let mapped = interrupt::unless(interrupted, move || forwarder.map(&req));
+                if interrupted() {
+                    return checks;
+                }
+                let mapped = forwarder.map(&req);
+                // Cut short, it reads as a gateway that did not answer.
+                if interrupted() {
+                    return checks;
+                }
                 match mapped {
-                    None => return checks,
-                    Some(Ok(m)) => checks.extend(judge_mapping(gateway, lease, &m)),
-                    Some(Err(e)) => checks.push(Check::fail(
+                    Ok(m) => checks.extend(judge_mapping(gateway, lease, &m)),
+                    Err(e) => checks.push(Check::fail(
                         "port_forward",
                         format!("NAT-PMP against {gateway} failed: {e}"),
                     )),

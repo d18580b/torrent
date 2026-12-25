@@ -83,7 +83,8 @@ pub fn received() -> Option<Signal> {
 
 /// `work`'s result, or `None` as soon as `interrupted` says so, `work` then
 /// being left to end with the process. Only for work that changes nothing on
-/// the host.
+/// the host, and that sends nothing once it has begun to wait: the tunnel is
+/// lowered while it still runs.
 pub fn unless<T: Send + 'static>(
     interrupted: impl Fn() -> bool,
     work: impl FnOnce() -> T + Send + 'static,
