@@ -322,8 +322,10 @@ impl TorrentState {
 
     /// Whether the torrent is down on a disk error that only an operator can
     /// clear: the retry has given up on it, and it is still in
-    /// [`TorrentPhase::DiskError`] as an operator is shown it. One being
-    /// rechecked is not, until that check fails too.
+    /// [`TorrentPhase::DiskError`] as an operator is shown it. These are only
+    /// some of the torrents shown in that phase: one still serving after a
+    /// failed peer read is in it with its retry armed, and is not down until
+    /// rechecked. Nor is one being rechecked, until that check fails too.
     pub fn down_until_rechecked(&self) -> bool {
         self.disk_retry_given_up() && self.reported_phase() == TorrentPhase::DiskError
     }
