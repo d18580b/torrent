@@ -889,6 +889,100 @@ mod tests {
         }
     }
 
+    /// A container engine for run.sh whose torrentd has exited 78 and whose
+    /// `compose up` waits on it, as podman-compose's does. The exit shows only
+    /// once `up` has a child, so the test always sees `up` cut short.
+    const ENGINE_WITH_AN_EXITED_DAEMON: &str = r#"#!/usr/bin/env bash
+stub=$(dirname "$0")
+echo "$*" >>"$stub/calls"
+case "$*" in
+  "compose "*" up -d")
+    sleep 60 &
+    echo $! >"$stub/up-child.pid"
+    wait
+    ;;
+  *hash-password) echo a-hash ;;
+  *new-token*) echo a-token; echo 'sha256 = "a-sha"' >&2 ;;
+  "ps "*status=exited*service=torrentd*)
+    if [ -s "$stub/up-child.pid" ]; then echo a-container; fi
+    ;;
+  "logs "*a-container) echo "the daemon's last words" ;;
+  "inspect "*a-container) echo 78 ;;
+esac
+"#;
+
+    /// Whether `pid` still runs: not gone, and not a zombie nobody reaped.
+    fn runs(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.rsplit(") ").next().unwrap_or("").starts_with('Z'))
+    }
+
+    #[test]
+    fn the_alert_drill_fails_once_its_daemon_has_exited_and_ends_compose_up() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, drill_dir) = (dir.path().join("bin"), dir.path().join("drill"));
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&drill_dir).unwrap();
+        let engine = bin.join("podman");
+        std::fs::write(&engine, ENGINE_WITH_AN_EXITED_DAEMON).unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // To a file: `up` would hold a pipe open if it were left running.
+        let out = dir.path().join("out");
+        let log = std::fs::File::create(&out).unwrap();
+        let mut run = std::process::Command::new("bash")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../deploy/drill/run.sh"
+            ))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("TORRENTD_IMAGE", "a-image")
+            .env("DRILL_DIR", &drill_dir)
+            .env_remove("KEEP")
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("run.sh starts");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = run.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                run.kill().unwrap();
+                run.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let out = std::fs::read_to_string(&out).unwrap();
+        let status = status.unwrap_or_else(|| panic!("run.sh waits on `compose up`: {out}"));
+        assert_eq!(status.code(), Some(1), "{out}");
+        assert!(out.contains("the daemon's last words"), "{out}");
+        assert!(out.contains("torrentd exited 78"), "{out}");
+
+        let up_child = std::fs::read_to_string(bin.join("up-child.pid")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runs(up_child.trim()) {
+            assert!(Instant::now() < deadline, "`compose up` outlived run.sh");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let calls = std::fs::read_to_string(bin.join("calls")).unwrap();
+        let last = calls.lines().last().unwrap();
+        assert!(
+            last.ends_with(" down -v"),
+            "the stack is left up after: {last}"
+        );
+    }
+
     #[test]
     fn the_alert_drill_opts_its_fault_injection_build_in() {
         // The drill's daemon is the one fault-injection build meant to run;
