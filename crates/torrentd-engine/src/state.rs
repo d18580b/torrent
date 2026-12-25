@@ -50,7 +50,9 @@ pub enum TorrentPhase {
     Idle,
     /// Actively seeding (or paused while ready to seed).
     Seeding,
-    /// Paused via the API or by the alert loop after a disk error.
+    /// Paused via the API, by the VPN fence, or by libtorrent on an error.
+    /// [`TorrentState::reported_phase`] shows the last as `DiskError` once
+    /// the disk-error retry has given up on it.
     Paused,
     /// libtorrent reported a `file_error_alert`, and no state update has
     /// said otherwise since. Not upload mode: every torrent here is in
@@ -58,7 +60,8 @@ pub enum TorrentPhase {
     /// failure while checking, also sets an error and pauses the torrent, so
     /// the next state update usually shows `Paused` (and the accompanying
     /// `torrent_error_alert` `Errored`) instead. The disk-error retry timer
-    /// resumes the torrent, which clears that error, while one is held.
+    /// resumes the torrent, which clears that error, while one is held, until
+    /// it gives up ([`RetryState::MAX_CHECKS`]).
     DiskError,
     /// libtorrent set an error on the torrent (`torrent_error_alert`). Not
     /// terminal when a disk error caused it: that one follows a
@@ -101,14 +104,17 @@ impl TorrentPhase {
     }
 }
 
-/// Retry schedule for recovering a torrent after a disk error: 60→120→240→…
-/// →3600s. Armed by `file_error_alert`; each due attempt resumes the torrent
-/// while libtorrent still holds an error on it, and the timer is retired
-/// once none is left and the torrent is not checking; a due timer on a
-/// torrent still checking waits another delay with its attempt count kept,
-/// one whose profile is fenced or has no session is looked at again after
-/// `INITIAL_DELAY` with its count kept, and a failed resume backs off like a
-/// successful one (`alert_loop::execute_due_retries`).
+/// Retry schedule for recovering a torrent after a disk error: a minute,
+/// then twice the last delay each time, up to [`RetryState::MAX_DELAY`], and
+/// none once it has started [`RetryState::MAX_CHECKS`] checks. Armed by
+/// `file_error_alert`; each due attempt resumes the torrent while libtorrent
+/// still holds an error on it, or re-checks one it kept serving, and the
+/// timer is retired once neither is so and the torrent is not checking; a due
+/// timer on a torrent still checking waits another delay with its attempt
+/// count kept, one whose profile is fenced or has no session is looked at
+/// again after `INITIAL_DELAY` with its count kept, and a failed resume backs
+/// off like a successful one but spends no check
+/// (`alert_loop::execute_due_retries`).
 #[derive(Clone, Debug)]
 pub struct RetryState {
     pub next_attempt: Instant,
@@ -117,7 +123,19 @@ pub struct RetryState {
 
 impl RetryState {
     pub const INITIAL_DELAY: Duration = Duration::from_secs(60);
-    pub const MAX_DELAY: Duration = Duration::from_secs(3600);
+    pub const MAX_DELAY: Duration = Duration::from_secs(24 * 3600);
+
+    /// How many checks the retry starts for one run of disk errors before it
+    /// leaves the torrent to the operator.
+    ///
+    /// Each can read the whole payload. A re-check forgets every piece. A
+    /// check resumed after it failed restarts from the first piece and skips
+    /// only those the failed one verified (vendor/libtorrent/src/torrent.cpp,
+    /// `start_checking`), so it reads again every piece that is missing or
+    /// does not match. This bounds what a torrent on a disk that stays broken
+    /// reads to this many times its size, over the 58 hours the doubling
+    /// delays span before the last of them.
+    pub const MAX_CHECKS: u32 = 12;
 
     pub fn first(now: Instant) -> Self {
         Self {
@@ -128,7 +146,7 @@ impl RetryState {
 
     pub fn delay_for_attempt(attempts: u32) -> Duration {
         // 60s * 2^(attempts-1), capped at MAX_DELAY.
-        let secs = 60u64.saturating_mul(1u64 << attempts.saturating_sub(1).min(6));
+        let secs = 60u64.saturating_mul(1u64 << attempts.saturating_sub(1).min(11));
         Duration::from_secs(secs).min(Self::MAX_DELAY)
     }
 
@@ -138,6 +156,20 @@ impl RetryState {
             attempts: attempts + 1,
         }
     }
+}
+
+/// What the disk-error retry has spent on a torrent. It outlives the timer,
+/// which a check that passes retires: a disk that fails again after every
+/// check would otherwise be re-read on a fresh backoff for as long.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiskErrors {
+    /// Checks the retry started since the torrent was last sound.
+    pub checks: u32,
+    /// The last `file_error_alert`.
+    pub last: Option<Instant>,
+    /// The retry has been given up, and that was reported, with no check
+    /// completed since.
+    pub gave_up: bool,
 }
 
 /// Where an asynchronous `move_storage` has got to.
@@ -168,6 +200,7 @@ pub struct TorrentState {
     pub phase: TorrentPhase,
     pub last_alert: Instant,
     pub retry: Option<RetryState>,
+    pub disk_errors: DiskErrors,
     /// libtorrent's own "needs save resume" flag, last we saw it in a
     /// state_update_alert. Read by the resume scheduler.
     pub needs_save_resume: bool,
@@ -230,6 +263,70 @@ pub struct TorrentState {
 }
 
 impl TorrentState {
+    /// Record a `file_error` and arm the retry, unless it is armed already or
+    /// has no check left to start. Returns whether to report it given up: at
+    /// the first error with none left, and at the first after each check that
+    /// completed since, an operator's recheck whose repair did not last.
+    ///
+    /// The checks already spent are forgotten only where a check completed
+    /// after the last error and a day has passed since it without another. A
+    /// torrent that stays broken completes none, however long it goes without
+    /// an error.
+    pub(crate) fn note_disk_error(&mut self, now: Instant) -> bool {
+        if let Some(checked) = self.checked_since_disk_error() {
+            if now.saturating_duration_since(checked) >= RetryState::MAX_DELAY {
+                self.disk_errors = DiskErrors::default();
+            }
+            self.disk_errors.gave_up = false;
+        }
+        self.disk_errors.last = Some(now);
+        if self.retry.is_some() {
+            return false;
+        }
+        let spent = self.disk_errors.checks;
+        if spent >= RetryState::MAX_CHECKS {
+            return !std::mem::replace(&mut self.disk_errors.gave_up, true);
+        }
+        self.retry = Some(RetryState::next(now, spent));
+        false
+    }
+
+    /// When a check last completed, where one has since the last disk error.
+    fn checked_since_disk_error(&self) -> Option<Instant> {
+        self.checked_at
+            .filter(|checked| self.disk_errors.last.is_some_and(|last| *checked > last))
+    }
+
+    /// The phase to show an operator: [`TorrentState::phase`], except that a
+    /// torrent libtorrent holds paused on an error the disk-error retry has
+    /// given up on is in `DiskError`, until a recheck or a resume clears the
+    /// error. `phase` itself goes on saying `Paused`, for the callers that
+    /// ask it whether libtorrent would hash the torrent or a fence's lift
+    /// should resume it.
+    pub fn reported_phase(&self) -> TorrentPhase {
+        let given_up = self.disk_errors.gave_up && self.checked_since_disk_error().is_none();
+        match self.phase {
+            TorrentPhase::Paused | TorrentPhase::Errored if self.has_error && given_up => {
+                TorrentPhase::DiskError
+            }
+            phase => phase,
+        }
+    }
+
+    /// Record that the retry started a check, and back its timer off one
+    /// attempt, or disarm it where that was the last. Returns whether it was
+    /// armed; for a disarmed one nothing is recorded.
+    pub(crate) fn note_retry_check(&mut self, now: Instant) -> bool {
+        let Some(retry) = self.retry.take() else {
+            return false;
+        };
+        self.disk_errors.checks += 1;
+        if self.disk_errors.checks < RetryState::MAX_CHECKS {
+            self.retry = Some(RetryState::next(now, retry.attempts));
+        }
+        true
+    }
+
     /// An entry for `handle` with nothing reported yet, in phase `Idle`
     /// whatever the torrent is doing: for a caller that sets the phase it
     /// needs. A torrent a session adds is tracked through
@@ -242,6 +339,7 @@ impl TorrentState {
             phase: TorrentPhase::Idle,
             last_alert: now,
             retry: None,
+            disk_errors: DiskErrors::default(),
             needs_save_resume: false,
             resume_write_failed: false,
             upload_rate: 0,

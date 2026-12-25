@@ -32,6 +32,8 @@ mod boot;
 mod boot_scans;
 #[path = "daemon/cli.rs"]
 mod cli;
+#[path = "daemon/faults.rs"]
+mod faults;
 #[path = "daemon/hybrid.rs"]
 mod hybrid;
 #[path = "daemon/import.rs"]

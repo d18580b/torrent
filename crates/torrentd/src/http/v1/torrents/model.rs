@@ -27,10 +27,14 @@ pub enum TorrentPhase {
     Idle,
     /// Seeding.
     Seeding,
-    /// Paused, by an operator or by the VPN fence.
+    /// Paused, by an operator, by the VPN fence, or by libtorrent on an
+    /// error, as a check that fails on a file error leaves it until the
+    /// disk-error retry resumes it.
     Paused,
-    /// libtorrent's last word was a file error; the disk-error retry is
-    /// working on it.
+    /// libtorrent's last word was a file error. The disk-error retry works
+    /// on it until it has started 12 checks, then gives up, and the torrent
+    /// stays `disk_error`, paused or not: once its storage is repaired,
+    /// recheck it, then resume it.
     DiskError,
     /// libtorrent set an error on the torrent.
     Errored,
@@ -44,7 +48,7 @@ pub enum TorrentPhase {
 impl TorrentPhase {
     pub(super) fn of(state: Option<&TorrentState>) -> Self {
         use torrentd_engine::TorrentPhase as P;
-        match state.map(|s| s.phase) {
+        match state.map(TorrentState::reported_phase) {
             Some(P::Checking) => Self::Checking,
             Some(P::AwaitingMetadata) => Self::AwaitingMetadata,
             Some(P::Incomplete) => Self::Incomplete,

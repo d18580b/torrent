@@ -336,6 +336,11 @@ TORRENTD_UPGRADE_FROM="$root/$name" \
 # TORRENTD_REQUIRE_NETNS=1 turns listen_device's "cannot create a namespace
 # here, skipped" into a failure: this task exists to run it.
 #
+# It runs test-lifecycle's failing-disk tests too: they mount in a user
+# namespace, and skip where AppArmor forbids it, saying so. No CI job sets
+# TORRENTD_REQUIRE_USERNS=1 for test-lifecycle, as the integration job does
+# for test-daemon, so this is the run that fails where they cannot run.
+#
 # vpn_netns_e2e also drives the daemon against miniupnpd and compares it with
 # natpmpc. No distribution's packages are relied on for those: `netns-tools`
 # builds both from release tarballs pinned by digest, with the two netfilter
@@ -416,6 +421,9 @@ unshare --user --map-user=998 --map-group=998 --net --keep-caps -- \
   cargo test --offline -p torrentd --bin torrentd -- --ignored --test-threads=1 live_link
 TORRENTD_REQUIRE_NETNS=1 cargo test --offline -p torrentd --test listen_device
 cargo test --offline -p torrentd --test vpn_netns_e2e -- --ignored --test-threads=1
+cargo test -p torrentd-engine --test lifecycle --no-run
+TORRENTD_REQUIRE_USERNS=1 cargo test --offline -p torrentd-engine --test lifecycle -- \
+  --ignored failing_disk
 '''
 
 [tasks.test-alerts]
