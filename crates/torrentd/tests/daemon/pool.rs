@@ -27,8 +27,8 @@ struct PageTime {
 
 impl PageTime {
     /// The most of a page the host answers for. The longest page measured
-    /// took 2.4 s, all told: six of these tests side by side, short of
-    /// memory, on a disk kept busy (issue #886).
+    /// took 2.6 s, all told: four of these tests and a build side by side,
+    /// short of memory, on a disk kept busy (issue #886).
     const MOST_HELD: Duration = Duration::from_secs(3);
 
     /// What is left to the daemon.
@@ -212,7 +212,7 @@ fn major_faults(pid: u32) -> u64 {
 ///
 /// What is judged, before the scan and during it, is a page's time less what
 /// the host held it up for ([`HostProbe`]). Issue #886 measured pages of 280
-/// ms to 2.4 s during the scan, and one of 776 ms with no scan running,
+/// ms to 2.6 s during the scan, and one of 776 ms with no scan running,
 /// where other processes kept the disk busy and memory pressure had evicted
 /// memory the daemon or this test had to read back. A read of this process's
 /// own is as slow at that moment, so that time is discounted. A page the
