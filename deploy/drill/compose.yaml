@@ -47,9 +47,8 @@ services:
       - ${DRILL_DIR:?run through run.sh}/torrentd.toml:/etc/torrentd/torrentd.toml:z
       # Holds a .torrent that is not one, which the boot scan fails to load.
       - ${DRILL_DIR:?run through run.sh}/torrents:/drill/torrents:ro,z
-      # The resume store, on the host so run.sh can put a directory where
-      # one resume file's temporary file goes, and that write fails.
-      - ${DRILL_DIR:?run through run.sh}/resume:/drill/resume:z
+      # The state directory: the resume store and the registry. The daemon
+      # refuses to boot with its state in the container's writable layer.
       - state:/var/lib/torrentd
     ports:
       - "127.0.0.1:18180:8080"

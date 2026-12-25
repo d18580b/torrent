@@ -852,18 +852,54 @@ mod tests {
         assert!(fault_injection_refusal(true, Some(OsStr::new("1"))).is_none());
     }
 
+    /// A file of the alert drill's, `deploy/drill/<file>`.
+    fn drill(file: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/drill")
+            .join(file);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// The daemon refuses state in a container's writable layer with exit 78,
+    /// and `--check-config` does not look, so the drill's config must keep
+    /// every state directory on the volume compose.yaml mounts, and must not
+    /// reach for the escape hatch a real deployment should not need.
+    #[test]
+    fn the_alert_drill_keeps_its_state_on_the_state_volume() {
+        let run = drill("run.sh");
+        let (_, rest) = run
+            .split_once("cat >\"$DRILL_DIR/torrentd.toml\" <<EOF\n")
+            .expect("run.sh writes torrentd.toml from a heredoc");
+        let (body, _) = rest.split_once("\nEOF\n").expect("the heredoc ends");
+        let cfg = cfg_from(body);
+        assert!(!cfg.allow_unsupported_state_fs);
+
+        let compose = drill("compose.yaml");
+        let volume = compose
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("- state:"))
+            .expect("compose.yaml mounts the state volume");
+        for path in [
+            cfg.resume_dir.clone(),
+            cfg.registry_path(),
+            cfg.pool_db_path(),
+        ] {
+            // Its directory, which is what the boot check asks about.
+            let dir = path.parent().expect("a state path has a directory");
+            assert!(
+                dir.starts_with(volume),
+                "{} is not on the volume at {volume}",
+                dir.display(),
+            );
+        }
+    }
+
     #[test]
     fn the_alert_drill_opts_its_fault_injection_build_in() {
         // The drill's daemon is the one fault-injection build meant to run;
         // without the variable it would exit 78 and the drill would fail on
         // a dead API rather than on a missing alert. run.sh's `--check-config`
         // of the generated config runs the same build outside compose.
-        let drill = |file: &str| {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../deploy/drill")
-                .join(file);
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-        };
         assert!(
             drill("compose.yaml").contains(&format!("{FAULT_INJECTION_ENV}: \"1\"")),
             "deploy/drill/compose.yaml must set {FAULT_INJECTION_ENV}: \"1\" on torrentd",

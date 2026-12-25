@@ -133,7 +133,7 @@ printf '%s' "$metrics_token_out" >"$DRILL_DIR/metrics.token"
 # ---- the daemon's config, faults included --------------------------------
 cat >"$DRILL_DIR/torrentd.toml" <<EOF
 default_save_path = "/data/torrents"
-resume_dir = "/drill/resume"
+resume_dir = "/var/lib/torrentd/resume"
 torrent_dir = "/drill/torrents"
 http_listen = "0.0.0.0:8080"
 log_level = "info"
@@ -187,16 +187,10 @@ tool_check() {
 }
 # Named for an info-hash, so the boot scan tries to add it, and not a torrent.
 printf 'not bencode' >"$DRILL_DIR/torrents/drill/$(printf 'd%.0s' {1..40}).torrent"
-# The resume store writes <hash>.resume.tmp and renames it into place; a
-# directory by that name makes the write fail. The boot scan reads only
-# *.resume, so it passes over it.
-blocked_ih=$(printf 'e%.0s' {1..40})
-mkdir -p "$DRILL_DIR/resume/drill/$blocked_ih.resume.tmp"
 # The good config, kept for the reload that panics the reload task: that one
 # has to parse, and change a setting, to reach apply_settings.
 cp "$DRILL_DIR/torrentd.toml" "$DRILL_DIR/torrentd.good.toml"
 chmod -R a+rX "$DRILL_DIR"
-chmod -R a+rwX "$DRILL_DIR/resume"
 chmod a+rw "$DRILL_DIR/torrentd.toml"
 tool_check || { echo "drill: the generated config does not load" >&2; exit 2; }
 
@@ -213,8 +207,8 @@ fail_if_daemon_exited() {
   exit 1
 }
 
-# A stack an earlier KEEP=1 run left could hold an exited daemon, which the check
-# above would take for this run's.
+# A stack an earlier KEEP=1 run left would bring its old state volume, and an
+# exited daemon the check above would take for this run's.
 "${compose[@]}" -f "$here/compose.yaml" down -v >/dev/null 2>&1 || true
 
 # In the background, because podman-compose waits without limit for a
@@ -256,6 +250,13 @@ done
 scraped || { echo "drill: Prometheus never scraped the daemon" >&2; exit 1; }
 
 # ---- runtime faults ------------------------------------------------------
+# The resume store writes <hash>.resume.tmp and renames it into place; a
+# directory by that name makes the write fail. Made inside the container,
+# whose user owns the state volume.
+blocked_ih=$(printf 'e%.0s' {1..40})
+"${compose[@]}" -f "$here/compose.yaml" exec -T torrentd \
+  mkdir -p "/var/lib/torrentd/resume/drill/$blocked_ih.resume.tmp" \
+  || { echo "drill: could not block the resume write" >&2; exit 1; }
 for _ in 1 2 3 4 5 6; do
   curl -s -o /dev/null -H 'Content-Type: application/json' \
     -d '{"password":"wrong"}' "$api/v1/sessions"
