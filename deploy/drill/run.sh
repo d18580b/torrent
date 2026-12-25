@@ -72,7 +72,13 @@ compose=("$engine" compose)
 # Whether the image is the caller's, read before the default fills it in.
 image_given=${TORRENTD_IMAGE:+1}
 export TORRENTD_IMAGE=${TORRENTD_IMAGE:-localhost/torrentd:drill}
-export DRILL_DIR=${DRILL_DIR:-$(mktemp -d)}
+if [ -z "${DRILL_DIR:-}" ]; then
+  # mktemp makes it 0700, which the containers, running as other users,
+  # cannot enter.
+  DRILL_DIR=$(mktemp -d)
+  chmod a+rx "$DRILL_DIR"
+fi
+export DRILL_DIR
 # The stall and task alerts each hold for a minute before firing, after
 # Prometheus has seen the condition, so the default leaves room for both.
 deadline_secs=${DEADLINE_SECS:-240}
