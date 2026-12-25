@@ -61,7 +61,7 @@ use crate::signals::{self};
 use crate::vpn;
 
 mod cleanup;
-mod fs_check;
+pub(crate) mod fs_check;
 mod http_stage;
 mod limits;
 mod listen_check;

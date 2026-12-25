@@ -879,13 +879,8 @@ mod tests {
             .lines()
             .find_map(|l| l.trim().strip_prefix("- state:"))
             .expect("compose.yaml mounts the state volume");
-        for path in [
-            cfg.resume_dir.clone(),
-            cfg.registry_path(),
-            cfg.pool_db_path(),
-        ] {
-            // Its directory, which is what the boot check asks about.
-            let dir = path.parent().expect("a state path has a directory");
+        // The list the boot check itself asks about.
+        for dir in startup::fs_check::state_dirs(&cfg) {
             assert!(
                 dir.starts_with(volume),
                 "{} is not on the volume at {volume}",
