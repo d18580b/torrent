@@ -12754,7 +12754,7 @@
             "maximum": 4294967295.0,
             "minimum": 0.0,
             "format": "uint32",
-            "description": "Torrents whose last word from libtorrent was a file error; the\ndisk-error retry is working on them."
+            "description": "Torrents whose last word from libtorrent was a file error. The\ndisk-error retry works on each until it has started 12 checks of it;\nit may have given up on one, which then needs a recheck once its\nstorage is repaired."
           },
           "errored": {
             "type": "integer",
