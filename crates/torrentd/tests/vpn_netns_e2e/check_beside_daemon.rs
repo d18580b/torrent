@@ -252,6 +252,28 @@ fn vpn_netns_e2e_an_interrupted_check_lowers_only_what_it_raised() {
         assert!(!record.exists());
     }
 
+    // Started ignoring SIGINT, as `nohup` or a script's `&` starts a command:
+    // it is not cut short, and runs until the gateway has timed out.
+    peer.sh("nft reset counter inet hush heard");
+    let mut ignoring = check(p, &["--json", "--bring-up"]);
+    // SAFETY: `signal` is async-signal-safe and touches no memory of ours.
+    unsafe {
+        ignoring.pre_exec(|| match libc::signal(libc::SIGINT, libc::SIG_IGN) {
+            libc::SIG_ERR => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let child = ignoring.spawn().unwrap();
+    asking();
+    signal_group(&child, libc::SIGINT);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{:?}", out.status);
+    assert_eq!(verdict(&out, "port_forward"), "fail");
+    assert_eq!(verdict(&out, "bring_down"), "pass");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("interrupted"), "{text}");
+    assert!(!tunnel_standing());
+
     // Wherever in the raise or the teardown it lands. One too early to be
     // caught ends the check before it raised anything.
     for ms in (0..600).step_by(20) {

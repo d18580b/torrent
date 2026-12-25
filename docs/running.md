@@ -2023,7 +2023,8 @@ one check could not be performed — an unreadable sysctl, a `wg` probe that
 failed. A caller that treats only `0` as success gets the strict reading; one
 that accepts `0` and `2` gets "nothing is known to be broken". `--bring-up` cut
 short by a signal exits `130` (SIGINT) or `143` (SIGTERM), whatever the checks
-before it said.
+before it said and whether or not the tunnel could be lowered: the
+`bring_down` line says that.
 
 A check that *nothing this invocation could be given would settle* is reported
 `[?cap]` and does **not** raise the status to `2`. Counting it would make `2`
@@ -2071,10 +2072,13 @@ profile's tunnel fences that profile ([Recovering a fenced
 profile](operations.md#recovering-a-fenced-profile)). SIGINT and SIGTERM end it
 early and lower what it raised all the same: at once while it waits for the
 gateway or for `--egress`, and otherwise once the command under way, or an
-OpenVPN tunnel's bring-up, ends. A SIGKILL leaves the tunnel standing. An
-`openvpn` that made no link before its bring-up timed out is stopped too. The
-`bring_down` line passes once the link, or that `openvpn`, is gone, fails while
-it stands, and is `unknown` where that could not be read.
+OpenVPN tunnel's bring-up, ends. One the command was started ignoring, as
+`nohup` and a script's `&` have it, stays ignored. A SIGKILL leaves the tunnel
+standing. An `openvpn` that made no link before its bring-up timed out is
+stopped too. One that a daemon started for the same interface in the meantime
+is left running, and the `bring_down` line then fails. That line passes once
+the link, or that `openvpn`, is gone, fails while it stands, and is `unknown`
+where that could not be read.
 
 **`--bring-up` needs `CAP_NET_ADMIN`.** It raises a WireGuard link exactly as
 the daemon does, with `ip` and `wg`, and routes it by source address; run it
