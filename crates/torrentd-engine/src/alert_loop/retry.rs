@@ -77,17 +77,18 @@ pub(super) fn execute_due_retries(
         //
         // A torrent in neither state has nothing for the retry to do — it
         // recovered, or an operator paused or resumed it — and acting on it
-        // anyway would undo an operator's pause every hour, forever, because
-        // nothing else ever clears the timer. Retire it.
+        // anyway would undo an operator's pause at every attempt the timer
+        // has left. Retire it.
         //
         // Except while the torrent is checking. `clear_error` empties the
         // error before the re-check it starts, so a check still running when
         // the timer comes due shows no error although it has not recovered
         // yet. Retiring then would let the check's own `file_error` re-arm
-        // the timer from `RetryState::first`, and a torrent whose check
-        // outlasts the delay would re-check every minute instead of backing
-        // off to hourly. Hold the timer, attempt count unchanged, for another
-        // delay at the current backoff, and decide once the check has ended.
+        // the timer from the checks spent, losing the attempts that started
+        // none, and a torrent whose check outlasts the delay would be looked
+        // at sooner than its backoff says. Hold the timer, attempt count
+        // unchanged, for another delay at the current backoff, and decide once
+        // the check has ended.
         if !st.has_error && st.phase == TorrentPhase::Checking {
             debug!(
                 target: "torrentd_engine::alert_loop",
@@ -211,7 +212,7 @@ pub(super) fn execute_due_retries(
             // it gone and pauses again whichever came first. The resume was
             // undone and the retry stays disarmed, so it is neither an attempt
             // nor rescheduled.
-            Ok(()) if !back_off_if_armed(state, clock, &handle.infohash) => {
+            Ok(()) if !note_check_if_armed(state, clock, &handle.infohash) => {
                 match engine.pause_torrent(handle) {
                     Ok(()) => warn!(
                         target: "torrentd_engine::alert_loop",
@@ -282,7 +283,7 @@ pub(super) fn execute_due_retries(
 /// Not counted in `disk_error_retry_attempts_total` or
 /// `disk_error_retry_errors_total`, which count resumes; the check it starts
 /// is counted in `torrents_checked_total` when it completes.
-fn recheck_unpaused_disk_error(
+pub(super) fn recheck_unpaused_disk_error(
     engine: &dyn TorrentEngine,
     state: &StateMap,
     clock: &Arc<dyn Clock>,
@@ -306,11 +307,15 @@ fn recheck_unpaused_disk_error(
         ),
     }
     state.update(&handle.infohash, |s| {
+        // A retry disarmed while the re-check was starting stays disarmed.
         if outcome.is_ok() {
             s.phase = TorrentPhase::Checking;
-        }
-        // A retry disarmed while the re-check was starting stays disarmed.
-        if let Some(r) = s.retry.as_ref() {
+            if !s.note_retry_check(clock.now()) {
+                // Nothing undoes this check, as the resume's is undone, so
+                // it reads the payload and is spent all the same.
+                s.disk_errors.checks += 1;
+            }
+        } else if let Some(r) = s.retry.as_ref() {
             s.retry = Some(crate::state::RetryState::next(clock.now(), r.attempts));
         }
     });
@@ -320,6 +325,18 @@ fn recheck_unpaused_disk_error(
 fn retry_armed(state: &StateMap, ih: &libtorrent_safe::InfoHash) -> bool {
     let mut armed = false;
     state.update(ih, |s| armed = s.retry.is_some());
+    armed
+}
+
+/// Record that the retry's resume started a check, which backs it off one
+/// attempt or ends it, in one update; return whether it was still armed.
+fn note_check_if_armed(
+    state: &StateMap,
+    clock: &Arc<dyn Clock>,
+    ih: &libtorrent_safe::InfoHash,
+) -> bool {
+    let mut armed = false;
+    state.update(ih, |s| armed = s.note_retry_check(clock.now()));
     armed
 }
 
