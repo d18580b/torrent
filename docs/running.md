@@ -413,7 +413,13 @@ tunnel reconnects. `port_forward = "natpmp"` does that for a profile.
    `listen_port`. `port_forward_gateway` defaults to `10.2.0.1`, the gateway
    of Proton's WireGuard configs. The daemon does not derive it; **an OpenVPN
    profile must set it** to its own tunnel's gateway, which `ip route show
-   dev <vpn_interface>` names once the tunnel is up.
+   dev <vpn_interface>` names once the tunnel is up. Whether Proton's OpenVPN
+   username also needs the suffix `+pmp` is unconfirmed. [Proton's client
+   code](https://github.com/ProtonVPN/python-proton-vpn-api-core)
+   (`proton/vpn/connection/vpnconnection.py`) can add that flag to the username
+   of a username/password login when port forwarding is on, but does not name
+   OpenVPN. The username is the one in the credentials file that the `.ovpn`'s
+   `auth-user-pass` names.
 3. **Check it before seeding:** `torrentd vpn check --profile <id>` (§9)
    asks the gateway for a port from the tunnel address, the same exchange
    the daemon makes.
@@ -436,9 +442,10 @@ What the daemon does with the port:
   pauses anything: an expired mapping blocks new inbound peers and nothing
   else.
 - When the gateway answers with a different port, the session is rebound to
-  it and **every torrent in the profile reannounces at once**, so trackers
-  learn the new port within seconds rather than at their next scheduled
-  announce, which may be up to an hour away.
+  it and **every torrent in the profile reannounces, 100 torrents a second**,
+  the first 100 immediately. Reannouncing 10,000 torrents takes about 100
+  seconds, but no torrent waits for its next scheduled announce, which may be
+  up to an hour away.
 - A renewal that answers the same port checks that the session still listens
   on it. Where it does not, `torrentd_profile_port_forward_up` reads 0, and
   the daemon reopens the listener, again every few seconds until it holds.
