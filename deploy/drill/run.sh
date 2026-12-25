@@ -81,7 +81,12 @@ prom=http://127.0.0.1:19090
 sink=http://127.0.0.1:19095
 password="drill-$(date +%s)"
 
+# The process group of a `compose up` still running, for teardown to end.
+up_pid=
+
 teardown() {
+  # Left alone, it could start containers behind the `down`.
+  [ -z "$up_pid" ] || kill -- "-$up_pid" 2>/dev/null || true
   if [ "${KEEP:-0}" = 1 ]; then
     echo "drill: KEEP=1, leaving the stack up (${compose[*]} -f $here/compose.yaml down -v)"
   else
@@ -169,8 +174,9 @@ peer_fingerprint = "-qB5310-"
 user_agent = "qBittorrent/5.3.1"
 allowed_tracker_domains = ["tracker.example.com"]
 EOF
-# Refuse to start a stack whose daemon would exit on its config: a compose
-# dependency on an exited service can wait indefinitely. A fault-injection
+# Refuse to start a stack whose daemon would exit on its config: this names
+# the fault before anything is up. It does not read the state directory's
+# filesystem, which the daemon checks at boot. A fault-injection
 # build refuses --check-config, as it refuses to start, without the opt-in
 # compose.yaml gives the daemon; the operator subcommands `tool` runs need none.
 # NET_ADMIN as compose.yaml adds it: the vpn profile is refused without it.
@@ -194,10 +200,43 @@ chmod -R a+rwX "$DRILL_DIR/resume"
 chmod a+rw "$DRILL_DIR/torrentd.toml"
 tool_check || { echo "drill: the generated config does not load" >&2; exit 2; }
 
-"${compose[@]}" -f "$here/compose.yaml" up -d
+# Fails the drill, with the daemon's log, once its container has exited. Both
+# compose implementations set these labels; their container names differ.
+fail_if_daemon_exited() {
+  local id
+  id=$("$engine" ps -aq --filter status=exited \
+    --filter label=com.docker.compose.project=torrentd-drill \
+    --filter label=com.docker.compose.service=torrentd)
+  [ -n "$id" ] || return 0
+  "$engine" logs --tail 50 "$id" >&2 || true
+  echo "drill: torrentd exited $("$engine" inspect --format '{{.State.ExitCode}}' "$id"); its log is above" >&2
+  exit 1
+}
+
+# A stack an earlier KEEP=1 run left could hold an exited daemon, which the check
+# above would take for this run's.
+"${compose[@]}" -f "$here/compose.yaml" down -v >/dev/null 2>&1 || true
+
+# In the background, because podman-compose waits without limit for a
+# dependency that has exited: Prometheus depends on torrentd. In a process
+# group of its own (`set -m`), so that ending it ends what it runs too.
+set -m
+"${compose[@]}" -f "$here/compose.yaml" up -d &
+up_pid=$!
+set +m
+while kill -0 "$up_pid" 2>/dev/null; do
+  fail_if_daemon_exited
+  sleep 1
+done
+up_status=0
+wait "$up_pid" || up_status=$?
+up_pid=
+fail_if_daemon_exited
+[ "$up_status" = 0 ] || { echo "drill: compose up failed ($up_status)" >&2; exit 1; }
 
 # ---- wait for the daemon -------------------------------------------------
 for _ in $(seq 1 60); do
+  fail_if_daemon_exited
   curl -fsS "$api/healthz" >/dev/null 2>&1 && break
   sleep 1
 done
