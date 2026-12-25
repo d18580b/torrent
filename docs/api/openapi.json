@@ -13211,7 +13211,7 @@
               "string",
               "null"
             ],
-            "description": "Why the last announce failed, when it did: the tracker's own reason\nwhere it sent one over HTTP, else the error's text (a UDP tracker's\nreason is not available). Otherwise the tracker's last status message;\n`null` when there is neither. Every `scheme://` URL in it is shown by\nthe same rule as `url`, and a `://` with no scheme is hidden whole;\neverything else is the tracker's own text, returned as it is."
+            "description": "Why the last announce failed, when it did: the tracker's own reason\nwhere it sent one in an HTTP 200 reply, else the error's text (a reason\nsent with any other HTTP status, or over UDP, is not available).\nOtherwise the tracker's last status message; `null` when there is\nneither. Every `scheme://` URL in it is shown by the same rule as\n`url`, and a `://` with no scheme is hidden whole; everything else is\nthe tracker's own text, returned as it is."
           },
           "next_announce_at": {
             "type": [

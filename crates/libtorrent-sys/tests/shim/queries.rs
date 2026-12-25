@@ -713,6 +713,19 @@ fn an_http_status_keeps_its_number_in_the_tracker_list() {
     assert_eq!(e.last_error, "404 Not Found");
 }
 
+/// libtorrent fails a reply on its status before it reads the body, so a
+/// `failure reason` sent with anything but a 200 is lost.
+#[test]
+fn a_failure_reason_sent_with_an_http_error_status_is_lost() {
+    let body = "d14:failure reason20:unregistered torrente";
+    let e = first_tracker_error_answered(&format!(
+        "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    assert_eq!(e.message, "Forbidden");
+    assert_eq!(e.last_error, "403 Forbidden");
+}
+
 /// A tracker URL longer than the alert's buffer is cut on a character
 /// boundary: the alert names the tracker by a prefix of its URL that is whole
 /// UTF-8, never one ending in the lead byte of a character it cut in half.
