@@ -15,7 +15,7 @@ use super::*;
 
 /// `vpn check` on the config in `dir`, in a process group of its own as a
 /// shell starts a job, with `more` arguments.
-fn check(dir: &std::path::Path, more: &[&str]) -> Command {
+pub(super) fn check(dir: &std::path::Path, more: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_torrentd"));
     cmd.arg("--config")
         .arg(dir.join("cfg.toml"))
@@ -28,7 +28,7 @@ fn check(dir: &std::path::Path, more: &[&str]) -> Command {
 }
 
 /// Signal the whole group of `child`, as a terminal's Ctrl-C does.
-fn signal_group(child: &Child, signal: libc::c_int) {
+pub(super) fn signal_group(child: &Child, signal: libc::c_int) {
     let group = libc::pid_t::try_from(child.id()).unwrap();
     // SAFETY: `kill` takes no memory. The child leads its group and is not
     // reaped yet, so the group is still its own.
@@ -37,13 +37,13 @@ fn signal_group(child: &Child, signal: libc::c_int) {
 }
 
 /// `child`'s exit, which has to come soon.
-fn ended(mut child: Child, what: &str) -> std::process::Output {
+pub(super) fn ended(mut child: Child, what: &str) -> std::process::Output {
     poll(what, Duration::from_secs(20), || child.try_wait().unwrap());
     child.wait_with_output().unwrap()
 }
 
 /// The verdict of the check `name` in a `--json` report.
-fn verdict(out: &std::process::Output, name: &str) -> String {
+pub(super) fn verdict(out: &std::process::Output, name: &str) -> String {
     let text = String::from_utf8_lossy(&out.stdout);
     let report: serde_json::Value = serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("{e}: {text}{}", String::from_utf8_lossy(&out.stderr)));

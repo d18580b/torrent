@@ -17,6 +17,10 @@
 //! Needs `openvpn` 2.6 or later and `openssl` beside what the rest of the
 //! suite needs, and a `/dev/net/tun` this user may open.
 
+use super::check_beside_daemon::check;
+use super::check_beside_daemon::ended;
+use super::check_beside_daemon::signal_group;
+use super::check_beside_daemon::verdict;
 use super::*;
 
 /// The daemon's OpenVPN device.
@@ -516,4 +520,43 @@ fn vpn_netns_e2e_openvpn_dead_tunnel_is_fenced_and_lifts_once_it_reconnects() {
     peer.assert_no_leak(base, "with openvpn gone");
 
     daemon.stop();
+}
+
+/// `vpn check --bring-up` against a server that does not answer, interrupted
+/// while openvpn tries it: openvpn makes no link, and is stopped once the
+/// bring-up times out. Left running, it raised the tunnel when the server
+/// came back.
+#[test]
+#[ignore = "needs ip, nft, openvpn, openssl, unshare and nsenter, and user namespaces; run by mise run test-netns"]
+fn vpn_netns_e2e_an_interrupted_check_stops_an_openvpn_with_no_link() {
+    if !in_own_namespace(
+        "openvpn::vpn_netns_e2e_an_interrupted_check_stops_an_openvpn_with_no_link",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let (_peer, server) = openvpn_topology(p);
+    openvpn_config(p, false);
+    server.stop();
+
+    let mut child = check(p, &["--json", "--bring-up"]).spawn().unwrap();
+    poll(
+        "openvpn to be trying its server",
+        Duration::from_secs(20),
+        || client_state(p),
+    );
+    let pid = std::fs::read_to_string(p.join(format!("openvpn-{OVPN}.pid"))).unwrap();
+    let running = || std::path::Path::new(&format!("/proc/{}", pid.trim())).exists();
+    assert!(running());
+    signal_group(&child, libc::SIGTERM);
+    poll("the bring-up to time out", Duration::from_secs(60), || {
+        child.try_wait().unwrap()
+    });
+    let out = ended(child, "the check to end on the signal");
+    assert_eq!(out.status.code(), Some(143), "{:?}", out.status);
+    assert_eq!(verdict(&out, "bring_up"), "fail");
+    assert_eq!(verdict(&out, "bring_down"), "pass");
+    assert_eq!(verdict(&out, "interrupted"), "unknown");
+    assert!(!running(), "openvpn was left running");
 }
