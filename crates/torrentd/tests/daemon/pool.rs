@@ -27,8 +27,9 @@ struct PageTime {
 
 impl PageTime {
     /// The most of a page the host answers for. The longest page measured
-    /// under memory pressure and disk load took 776 ms, all told (issue #886).
-    const MOST_HELD: Duration = Duration::from_secs(2);
+    /// took 2.4 s, all told: six of these tests side by side, short of
+    /// memory, on a disk kept busy (issue #886).
+    const MOST_HELD: Duration = Duration::from_secs(3);
 
     /// What is left to the daemon.
     fn own(&self) -> Duration {
@@ -210,15 +211,15 @@ fn major_faults(pid: u32) -> u64 {
 /// scan answer in under 20 ms.
 ///
 /// What is judged, before the scan and during it, is a page's time less what
-/// the host held it up for ([`HostProbe`]). Issue #886 measured pages of 500
-/// ms during the scan and 776 ms before it where memory pressure had evicted
-/// the daemon's memory and other processes kept the disk busy: the time went
-/// on reading that memory back, with no scan needed. The same reads from this
-/// process are as slow, so they are discounted. A page the daemon itself
-/// makes wait is not: the probes ask the daemon for nothing, so they go on
-/// at the host's pace while it waits.
+/// the host held it up for ([`HostProbe`]). Issue #886 measured pages of 280
+/// ms to 2.4 s during the scan, and one of 776 ms with no scan running,
+/// where other processes kept the disk busy and memory pressure had evicted
+/// memory the daemon or this test had to read back. A read of this process's
+/// own is as slow at that moment, so that time is discounted. A page the
+/// daemon itself makes wait is not: the probes ask the daemon for nothing, so
+/// they go on at the host's pace while it waits.
 ///
-/// At most two seconds of a page are discounted, however slow the host. On a
+/// At most three seconds of a page are discounted, however slow the host. On a
 /// disk that is busy throughout, the probes are held up for nearly all of any
 /// page, a page that waits for the scan included, and that one waits for far
 /// longer.
@@ -238,7 +239,10 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
     // of those read during it.
     const BASELINE_PAGES: usize = LIBRARY / 100;
     const PACE: Duration = Duration::from_millis(250);
-    const WATCHDOG_USEC: u64 = 2_000_000;
+    // The daemon pings every half of it, so the host may hold one ping up for
+    // the other half, as long as `PageTime::MOST_HELD`, before the test takes
+    // the daemon for stalled. A scan that stalls it does so for longer.
+    const WATCHDOG_USEC: u64 = 6_000_000;
     let files: usize = std::env::var("TORRENTD_SCALE_FILES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -351,16 +355,17 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
     let mut cursor: Option<String> = None;
     let mut read_page = |when: &str| -> PageTime {
         // A generous read timeout, so a slow answer fails on its measured
-        // latency rather than on a socket error.
-        let (code, body) = http_within(addr, "GET", "/healthz", Duration::from_secs(60));
+        // latency rather than on a socket error, even one that waits for a
+        // scan slowed by the host.
+        const PATIENCE: Duration = Duration::from_secs(3600);
+        let (code, body) = http_within(addr, "GET", "/healthz", PATIENCE);
         assert_eq!(code, 200, "/healthz {when}: {body}");
 
         let path = match &cursor {
             Some(c) => format!("/v1/pool/torrents?limit=100&cursor={c}"),
             None => "/v1/pool/torrents?limit=100".to_owned(),
         };
-        let ((code, body), took) =
-            host.watch(|| http_within(addr, "GET", &path, Duration::from_secs(60)));
+        let ((code, body), took) = host.watch(|| http_within(addr, "GET", &path, PATIENCE));
         assert_eq!(code, 200, "{path} {when}: {body}");
         let page: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(page["items"].as_array().map(Vec::len), Some(100), "{body}");
