@@ -212,6 +212,10 @@ pub const CATALOGUE: &[Series] = catalogue! {
     "disk_error_retry_attempts_total" Counter Profile Zero =>
         "Torrents the disk-error retry timer resumed to clear a libtorrent error.";
     "disk_error_retry_errors_total" Counter Profile Zero => "Retry-timer resumes that failed.";
+    "disk_error_retry_given_up" Gauge Profile Zero =>
+        "Torrents in phase disk_error whose error outlasted every check the retry starts, so \
+         nothing tries them again until they are rechecked; one being rechecked is not counted \
+         unless that check fails. Recounted every 30 seconds.";
     "alert_queue_overflows_total" Counter Profile Zero =>
         "Times libtorrent's alert queue overflowed and dropped alerts.";
     "alert_translate_errors_total" Counter Profile Zero =>

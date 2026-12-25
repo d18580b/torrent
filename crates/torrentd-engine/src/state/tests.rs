@@ -454,6 +454,44 @@ fn retry_backoff_doubles_to_cap() {
 }
 
 #[test]
+fn only_a_torrent_given_up_on_and_in_disk_error_is_down_until_rechecked() {
+    let m = StateMap::new();
+    let now = Instant::now();
+    let add = |n: u8, profile: &str, f: &dyn Fn(&mut TorrentState)| {
+        let h = handle(n.into(), n);
+        let mut s = TorrentState::newly_added(h, ProfileId::new(profile), now);
+        f(&mut s);
+        m.insert(h.infohash, s);
+    };
+    let given_up = |phase, has_error| {
+        move |s: &mut TorrentState| {
+            s.phase = phase;
+            s.has_error = has_error;
+            s.disk_errors.gave_up = true;
+            s.disk_errors.last = Some(now);
+        }
+    };
+    add(1, "a", &given_up(TorrentPhase::DiskError, false));
+    add(2, "a", &given_up(TorrentPhase::Paused, true));
+    add(3, "b", &given_up(TorrentPhase::Errored, true));
+    // Rechecked while paused, being checked, and served again.
+    add(4, "a", &given_up(TorrentPhase::Paused, false));
+    add(5, "a", &given_up(TorrentPhase::Checking, false));
+    add(6, "a", &given_up(TorrentPhase::Seeding, false));
+    // A disk error the retry still works on, and one after a check completed.
+    add(7, "c", &|s| s.phase = TorrentPhase::DiskError);
+    add(8, "c", &|s| {
+        given_up(TorrentPhase::Paused, true)(s);
+        s.checked_at = Some(now + Duration::from_secs(1));
+    });
+    let down = m.down_until_rechecked();
+    assert_eq!(
+        down,
+        [(ProfileId::new("a"), 2), (ProfileId::new("b"), 1)].into()
+    );
+}
+
+#[test]
 fn a_disk_error_is_reported_given_up_once_until_a_check_completes() {
     let now = Instant::now();
     let at = |minutes: u64| now + Duration::from_secs(minutes * 60);

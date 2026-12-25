@@ -1603,6 +1603,37 @@ tests:
             exp_annotations:
               summary: "File errors (file_open) in profile acct_a; the journal names the torrent and file"
 
+  # The retry gives up at 2m, on the last file error there will be. By 30m
+  # TorrentdDiskErrors has resolved with the torrents still down; the gauge
+  # keeps this one firing until both are back, at 40m. acct_b stays at the
+  # seeded 0.
+  - interval: 1m
+    input_series:
+      - series: 'torrentd_disk_errors_total{profile_id="acct_a", op="file_read"}'
+        values: '12 12 13x50'
+      - series: 'torrentd_disk_error_retry_given_up{profile_id="acct_a"}'
+        values: '0 0 2x37 0x10'
+      - series: 'torrentd_disk_error_retry_given_up{profile_id="acct_b"}'
+        values: '0x50'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TorrentdDiskRetryGivenUp
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: TorrentdDiskErrors
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: TorrentdDiskRetryGivenUp
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              profile_id: acct_a
+            exp_annotations:
+              summary: "2 torrents in profile acct_a are down on a disk error the daemon no longer retries; repair the storage, then recheck and resume each one in phase disk_error"
+      - eval_time: 45m
+        alertname: TorrentdDiskRetryGivenUp
+        exp_alerts: []
+
   # ---- boot and persistence ---------------------------------------------
   - interval: 1m
     input_series:
