@@ -79,6 +79,9 @@ mod lost_listener;
 #[path = "vpn_netns_e2e/openvpn.rs"]
 mod openvpn;
 
+use check_beside_daemon::held_peer;
+use check_beside_daemon::still_connected;
+
 /// Set in the re-run that is inside the namespace.
 const IN_NAMESPACE: &str = "TORRENTD_TEST_VPN_NETNS_E2E";
 
@@ -2188,19 +2191,6 @@ fn tcp_peer(outside: &Peer, src: &'static str, port: u16) -> Result<TcpStream, S
     })
 }
 
-/// Whether `conn` still stands: nothing to read, or bytes, but no end.
-fn still_connected(conn: &mut TcpStream) -> bool {
-    conn.set_nonblocking(true).unwrap();
-    let mut buf = [0u8; 4096];
-    loop {
-        match conn.read(&mut buf) {
-            Ok(0) => return false,
-            Ok(_) => {}
-            Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock,
-        }
-    }
-}
-
 const UTP_DATA: u8 = 0;
 const UTP_STATE: u8 = 2;
 const UTP_RESET: u8 = 3;
@@ -2315,20 +2305,6 @@ fn add_magnet_outside() {
     let tracker = format!("http://{OUTSIDE_TRACKER}:{TRACKER_PORT}/announce");
     let (code, body) = add_magnet_to(IH, &tracker);
     assert_eq!(code, 201, "add the torrent: {body}");
-}
-
-/// A peer out there, connected to the daemon by its mapping of `port`, and
-/// counted by it. It stays connected while the stream is held.
-fn held_peer(outside: &Peer, port: u16) -> TcpStream {
-    let conn = poll_ok(&format!("an outside peer to connect to {port}"), || {
-        tcp_peer(outside, OUTSIDE_HELD, port)
-    });
-    poll(
-        "the daemon to count the peer",
-        Duration::from_secs(10),
-        || (num_peers() >= 1).then_some(()),
-    );
-    conn
 }
 
 /// The whole of reachability on `port`, from outside and through the NAT:

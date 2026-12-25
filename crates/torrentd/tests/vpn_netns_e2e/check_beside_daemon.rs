@@ -58,6 +58,33 @@ fn verdict(out: &std::process::Output, name: &str) -> String {
         .to_string()
 }
 
+/// A peer out there, connected to the daemon by its mapping of `port`, and
+/// counted by it. It stays connected while the stream is held.
+pub(super) fn held_peer(outside: &Peer, port: u16) -> TcpStream {
+    let conn = poll_ok(&format!("an outside peer to connect to {port}"), || {
+        tcp_peer(outside, OUTSIDE_HELD, port)
+    });
+    poll(
+        "the daemon to count the peer",
+        Duration::from_secs(10),
+        || (num_peers() >= 1).then_some(()),
+    );
+    conn
+}
+
+/// Whether `conn` still stands: nothing to read, or bytes, but no end.
+pub(super) fn still_connected(conn: &mut TcpStream) -> bool {
+    conn.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 4096];
+    loop {
+        match conn.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+}
+
 /// Run the check three times beside the daemon, and assert that it mapped both
 /// halves each time, that an outside peer connected to `port` stayed connected
 /// and that the daemon noticed nothing.
