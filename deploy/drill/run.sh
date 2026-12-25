@@ -72,7 +72,13 @@ compose=("$engine" compose)
 # Whether the image is the caller's, read before the default fills it in.
 image_given=${TORRENTD_IMAGE:+1}
 export TORRENTD_IMAGE=${TORRENTD_IMAGE:-localhost/torrentd:drill}
-export DRILL_DIR=${DRILL_DIR:-$(mktemp -d)}
+if [ -z "${DRILL_DIR:-}" ]; then
+  # mktemp makes it 0700, which the containers, running as other users,
+  # cannot enter.
+  DRILL_DIR=$(mktemp -d)
+  chmod a+rx "$DRILL_DIR"
+fi
+export DRILL_DIR
 # The stall and task alerts each hold for a minute before firing, after
 # Prometheus has seen the condition, so the default leaves room for both.
 deadline_secs=${DEADLINE_SECS:-240}
@@ -81,7 +87,12 @@ prom=http://127.0.0.1:19090
 sink=http://127.0.0.1:19095
 password="drill-$(date +%s)"
 
+# The process group of a `compose up` still running, for teardown to end.
+up_pid=
+
 teardown() {
+  # Left alone, it could start containers behind the `down`.
+  [ -z "$up_pid" ] || kill -- "-$up_pid" 2>/dev/null || true
   if [ "${KEEP:-0}" = 1 ]; then
     echo "drill: KEEP=1, leaving the stack up (${compose[*]} -f $here/compose.yaml down -v)"
   else
@@ -128,7 +139,7 @@ printf '%s' "$metrics_token_out" >"$DRILL_DIR/metrics.token"
 # ---- the daemon's config, faults included --------------------------------
 cat >"$DRILL_DIR/torrentd.toml" <<EOF
 default_save_path = "/data/torrents"
-resume_dir = "/drill/resume"
+resume_dir = "/var/lib/torrentd/resume"
 torrent_dir = "/drill/torrents"
 http_listen = "0.0.0.0:8080"
 log_level = "info"
@@ -169,8 +180,9 @@ peer_fingerprint = "-qB5310-"
 user_agent = "qBittorrent/5.3.1"
 allowed_tracker_domains = ["tracker.example.com"]
 EOF
-# Refuse to start a stack whose daemon would exit on its config: a compose
-# dependency on an exited service can wait indefinitely. A fault-injection
+# Refuse to start a stack whose daemon would exit on its config: this names
+# the fault before anything is up. It does not read the state directory's
+# filesystem, which the daemon checks at boot. A fault-injection
 # build refuses --check-config, as it refuses to start, without the opt-in
 # compose.yaml gives the daemon; the operator subcommands `tool` runs need none.
 # NET_ADMIN as compose.yaml adds it: the vpn profile is refused without it.
@@ -181,23 +193,50 @@ tool_check() {
 }
 # Named for an info-hash, so the boot scan tries to add it, and not a torrent.
 printf 'not bencode' >"$DRILL_DIR/torrents/drill/$(printf 'd%.0s' {1..40}).torrent"
-# The resume store writes <hash>.resume.tmp and renames it into place; a
-# directory by that name makes the write fail. The boot scan reads only
-# *.resume, so it passes over it.
-blocked_ih=$(printf 'e%.0s' {1..40})
-mkdir -p "$DRILL_DIR/resume/drill/$blocked_ih.resume.tmp"
 # The good config, kept for the reload that panics the reload task: that one
 # has to parse, and change a setting, to reach apply_settings.
 cp "$DRILL_DIR/torrentd.toml" "$DRILL_DIR/torrentd.good.toml"
 chmod -R a+rX "$DRILL_DIR"
-chmod -R a+rwX "$DRILL_DIR/resume"
 chmod a+rw "$DRILL_DIR/torrentd.toml"
 tool_check || { echo "drill: the generated config does not load" >&2; exit 2; }
 
-"${compose[@]}" -f "$here/compose.yaml" up -d
+# Fails the drill, with the daemon's log, once its container has exited. Both
+# compose implementations set these labels; their container names differ.
+fail_if_daemon_exited() {
+  local id
+  id=$("$engine" ps -aq --filter status=exited \
+    --filter label=com.docker.compose.project=torrentd-drill \
+    --filter label=com.docker.compose.service=torrentd)
+  [ -n "$id" ] || return 0
+  "$engine" logs --tail 50 "$id" >&2 || true
+  echo "drill: torrentd exited $("$engine" inspect --format '{{.State.ExitCode}}' "$id"); its log is above" >&2
+  exit 1
+}
+
+# A stack an earlier KEEP=1 run left would bring its old state volume, and an
+# exited daemon the check above would take for this run's.
+"${compose[@]}" -f "$here/compose.yaml" down -v >/dev/null 2>&1 || true
+
+# In the background, because podman-compose waits without limit for a
+# dependency that has exited: Prometheus depends on torrentd. In a process
+# group of its own (`set -m`), so that ending it ends what it runs too.
+set -m
+"${compose[@]}" -f "$here/compose.yaml" up -d &
+up_pid=$!
+set +m
+while kill -0 "$up_pid" 2>/dev/null; do
+  fail_if_daemon_exited
+  sleep 1
+done
+up_status=0
+wait "$up_pid" || up_status=$?
+up_pid=
+fail_if_daemon_exited
+[ "$up_status" = 0 ] || { echo "drill: compose up failed ($up_status)" >&2; exit 1; }
 
 # ---- wait for the daemon -------------------------------------------------
 for _ in $(seq 1 60); do
+  fail_if_daemon_exited
   curl -fsS "$api/healthz" >/dev/null 2>&1 && break
   sleep 1
 done
@@ -217,6 +256,13 @@ done
 scraped || { echo "drill: Prometheus never scraped the daemon" >&2; exit 1; }
 
 # ---- runtime faults ------------------------------------------------------
+# The resume store writes <hash>.resume.tmp and renames it into place; a
+# directory by that name makes the write fail. Made inside the container,
+# whose user owns the state volume.
+blocked_ih=$(printf 'e%.0s' {1..40})
+"${compose[@]}" -f "$here/compose.yaml" exec -T torrentd \
+  mkdir -p "/var/lib/torrentd/resume/drill/$blocked_ih.resume.tmp" \
+  || { echo "drill: could not block the resume write" >&2; exit 1; }
 for _ in 1 2 3 4 5 6; do
   curl -s -o /dev/null -H 'Content-Type: application/json' \
     -d '{"password":"wrong"}' "$api/v1/sessions"

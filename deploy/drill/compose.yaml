@@ -41,15 +41,21 @@ services:
     # boot, as the drill intends: its tunnel config does not exist.
     cap_add:
       - NET_ADMIN
+    # No IPv6 in the container. A podman bridge gives eth0 a link-local address
+    # that cannot be bound until duplicate address detection ends, a second or
+    # two after the daemon starts, and the drill profile's failure to listen
+    # on it stops the daemon (issue #894).
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
     volumes:
       # Rewritten in place by run.sh to make a reload fail, so a file mount
       # rather than :ro.
       - ${DRILL_DIR:?run through run.sh}/torrentd.toml:/etc/torrentd/torrentd.toml:z
       # Holds a .torrent that is not one, which the boot scan fails to load.
       - ${DRILL_DIR:?run through run.sh}/torrents:/drill/torrents:ro,z
-      # The resume store, on the host so run.sh can put a directory where
-      # one resume file's temporary file goes, and that write fails.
-      - ${DRILL_DIR:?run through run.sh}/resume:/drill/resume:z
+      # The state directory: the resume store and the registry. The daemon
+      # refuses to boot with its state in the container's writable layer.
       - state:/var/lib/torrentd
     ports:
       - "127.0.0.1:18180:8080"
