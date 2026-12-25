@@ -26,9 +26,13 @@ struct PageTime {
 }
 
 impl PageTime {
+    /// The most of a page the host answers for. The longest page measured
+    /// under memory pressure and disk load took 776 ms, all told (issue #886).
+    const MOST_HELD: Duration = Duration::from_secs(2);
+
     /// What is left to the daemon.
     fn own(&self) -> Duration {
-        self.took.saturating_sub(self.held)
+        self.took.saturating_sub(self.held.min(Self::MOST_HELD))
     }
 }
 
@@ -214,9 +218,10 @@ fn major_faults(pid: u32) -> u64 {
 /// makes wait is not: the probes ask the daemon for nothing, so they go on
 /// at the host's pace while it waits.
 ///
-/// However slow the host, no page may take a quarter of the scan. That bound
-/// is on the page's whole time, so no discount can hide a page that waited
-/// for the scan.
+/// At most two seconds of a page are discounted, however slow the host. On a
+/// disk that is busy throughout, the probes are held up for nearly all of any
+/// page, a page that waits for the scan included, and that one waits for far
+/// longer.
 ///
 /// `TORRENTD_SCALE_FILES` sets the file count; a million when unset.
 #[test]
@@ -366,6 +371,11 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
     // The same pages, read the same way, by the same daemon on the same host
     // with no scan running: what a page costs here and now, whatever else
     // the host is doing.
+    //
+    // One page first, uncounted: writing a million files is itself what
+    // evicts an idle daemon's memory on a small host, and the page that reads
+    // it all back would set the budget for every other.
+    read_page("before the scan");
     let quiet: Vec<PageTime> = (0..BASELINE_PAGES)
         .map(|_| {
             let took = read_page("before the scan");
@@ -415,10 +425,6 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
         .copied()
         .max_by_key(|page| page.took)
         .unwrap_or_default();
-    assert!(
-        slowest.took < budget.max(took / 4),
-        "a page took over a quarter of the {took:?} scan, whatever the host did: {slowest}",
-    );
 
     // The watchdog kept being pinged throughout: no gap between pings across
     // the scan is longer than the interval systemd would kill the unit at.
