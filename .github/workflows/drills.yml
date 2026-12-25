@@ -29,9 +29,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      # run.sh's scratch directory, made by the step that runs it: the
-      # containers run as other users, and cannot enter the 0700 one mktemp
-      # would make.
+      # run.sh's scratch directory, made by the step that runs it. Named here
+      # rather than left to run.sh, because compose.yaml refuses to load
+      # without it, in the diagnostics below too.
       DRILL_DIR: ${{ github.workspace }}/target/drill-alerts
       # Leaves the stack up when the drill ends, for the diagnostics below.
       # The runner is discarded with it.
