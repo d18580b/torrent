@@ -128,3 +128,38 @@ fn a_signal_lowers_nothing_this_command_did_not_raise() {
     assert!(host.vpn.bring_up_calls().is_empty());
     assert_eq!(verdict(&r, "interrupted"), Some(Verdict::Unknown));
 }
+
+/// An openvpn whose server never answered makes no link and goes on trying,
+/// so it would raise the tunnel after the check had gone: it is stopped, and
+/// its socket, there being no link, says whether it was.
+#[test]
+fn an_openvpn_that_never_raised_its_link_is_stopped() {
+    type Session = Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable>;
+    let gone: Session = Err(vpn::SessionProbeUnavailable::Unreachable);
+    let running: Session = Ok(vpn::OpenvpnSession::Down("WAIT".into()));
+    let mute: Session = Err(vpn::SessionProbeUnavailable::Io);
+    let cfg = openvpn::cfg_with_openvpn_profile();
+    for (link, session, want) in [
+        (Some(false), &gone, Verdict::Pass),
+        (Some(false), &running, Verdict::Fail),
+        (Some(true), &gone, Verdict::Fail),
+        (Some(false), &mute, Verdict::Unknown),
+        (None, &gone, Verdict::Unknown),
+    ] {
+        // No address is scripted, so the bring-up times out.
+        let mut host = FakeHost::new()
+            .with_exists_seq([false, false])
+            .with_session(session.clone());
+        host.link = link;
+        host.signal_at = Some("bring_up");
+        let r = profile_checks(&cfg, &cfg.profile[0], true, None, &host);
+        assert_eq!(host.vpn.bring_down_calls(), ["wg-acct-a"]);
+        assert_eq!(verdict(&r, "bring_up"), Some(Verdict::Fail));
+        assert_eq!(
+            verdict(&r, "bring_down"),
+            Some(want),
+            "{link:?} {session:?}"
+        );
+        assert_eq!(verdict(&r, "interrupted"), Some(Verdict::Unknown));
+    }
+}

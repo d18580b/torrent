@@ -1721,9 +1721,9 @@ fn a_bring_up_that_failed_after_raising_the_interface_lowers_it_again() {
 }
 
 #[test]
-fn a_bring_up_that_failed_and_left_nothing_standing_says_what_it_cannot_see() {
-    // Nothing appeared, so nothing is lowered; only OpenVPN's caveat
-    // mentions a process it may have left.
+fn a_bring_up_that_failed_and_left_nothing_standing_says_so() {
+    // Nothing appeared, so nothing is lowered. An OpenVPN profile's openvpn is
+    // stopped all the same: `bring_down`'s tests.
     let cfg = cfg_with_profile("");
     let host = FakeHost::new().with_exists_seq([false, false]);
 
@@ -1741,27 +1741,6 @@ fn a_bring_up_that_failed_and_left_nothing_standing_says_what_it_cannot_see() {
     assert!(
         bu.detail.contains("leaves no process behind"),
         "the operator is told what was and was not left standing: {}",
-        bu.detail,
-    );
-
-    // The openvpn profile, where the caveat is true and belongs.
-    let mut cfg = cfg_with_profile("");
-    match &mut cfg.profile[0].network {
-        torrentd_engine::ProfileNetwork::Vpn { vpn_type, .. } => {
-            *vpn_type = VpnType::Openvpn;
-        }
-        torrentd_engine::ProfileNetwork::Host { .. } => unreachable!("a vpn profile"),
-    }
-    let host = FakeHost::new().with_exists_seq([false, false]);
-
-    let r = profile_checks(&cfg, &cfg.profile[0], true, None, &host);
-
-    let bu = find(&r.checks, "bring_up").expect("a bring_up line");
-    assert_eq!(bu.verdict, Verdict::Fail, "detail: {}", bu.detail);
-    assert!(
-        bu.detail.contains("may have left a process running")
-            && bu.detail.contains("openvpn daemonises"),
-        "the one thing it cannot observe is named, for the manager that can do it: {}",
         bu.detail,
     );
 }

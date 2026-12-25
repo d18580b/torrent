@@ -6,7 +6,7 @@ use super::*;
 
 /// [`cfg_with_profile`]'s one profile, as an OpenVPN profile on the same
 /// interface.
-fn cfg_with_openvpn_profile() -> Config {
+pub(super) fn cfg_with_openvpn_profile() -> Config {
     let mut cfg = cfg_with_profile("");
     match &mut cfg.profile[0].network {
         torrentd_engine::ProfileNetwork::Vpn { vpn_type, .. } => {

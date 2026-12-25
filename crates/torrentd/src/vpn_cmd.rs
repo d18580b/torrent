@@ -1248,9 +1248,16 @@ fn profile_checks(
                     checks.push(Check::pass("bring_up", format!("tunnel came up on {ip}")));
                 }
                 Err(e) => {
+                    // The bring-up's address wait ended with openvpn started
+                    // and no link made: it is still trying its server, and
+                    // would raise the tunnel once this command has gone. Its
+                    // pid file is the one this start wrote.
+                    let waiting = !raised_here
+                        && vpn_type == VpnType::Openvpn
+                        && matches!(e, VpnError::BringUpTimeout { .. });
                     // The caveat below belongs to the manager in hand.
                     // `openvpn --daemon` forks and exits 0 before its own
-                    // address poll, so a failure there can leave a process
+                    // address poll, so a failure to run it can leave a process
                     // standing that this command cannot see to stop;
                     // `wg-quick up` leaves no surviving process, and printing
                     // openvpn's mechanism for a WireGuard profile sent the
@@ -1261,6 +1268,11 @@ fn profile_checks(
                         format!(
                             "; {iface} is there even so, so this command raised it and is \
                              lowering it again"
+                        )
+                    } else if waiting {
+                        format!(
+                            "; no {iface} appeared, and the openvpn this command started is \
+                             being stopped"
                         )
                     } else if foreign || matches!(e, VpnError::RoutingFailed { .. }) {
                         // Another's link stands and is left alone; or the
@@ -1285,6 +1297,10 @@ fn profile_checks(
                     checks.push(Check::fail("bring_up", format!("{e}{aftermath}")));
                     if raised_here {
                         checks.push(teardown(host, manager.as_ref(), iface));
+                    } else if waiting {
+                        manager.bring_down(iface);
+                        let session = host.openvpn_session(&cfg.state_dir(), iface);
+                        checks.push(judge_stopped(iface, host.link_exists(iface), &session));
                     }
                     return finished(checks, host);
                 }
@@ -1683,6 +1699,36 @@ fn teardown(host: &dyn CheckHost, manager: &dyn VpnManager, iface: &str) -> Chec
             format!(
                 "whether {iface} still stands after bring_down could not be read: this command \
                  raised the tunnel, and the host may have been left changed"
+            ),
+        ),
+    }
+}
+
+/// What the link and the management socket of an openvpn that never raised
+/// `iface` say of it once it was told to stop: with no link to look for, the
+/// socket is what tells whether it still runs.
+fn judge_stopped(
+    iface: &str,
+    link: Option<bool>,
+    session: &Result<vpn::OpenvpnSession, vpn::SessionProbeUnavailable>,
+) -> Check {
+    match (link, session) {
+        (Some(false), Err(vpn::SessionProbeUnavailable::Unreachable)) => Check::pass(
+            "bring_down",
+            format!("the openvpn started for {iface} was stopped, and there is no {iface}"),
+        ),
+        (Some(true), _) | (_, Ok(_)) => Check::fail(
+            "bring_down",
+            format!(
+                "the openvpn this command started for {iface} still runs, or {iface} stands, \
+                 after bring_down: the host has been left changed"
+            ),
+        ),
+        _ => Check::unknown(
+            "bring_down",
+            format!(
+                "whether the openvpn this command started for {iface} still runs could not be \
+                 read: the host may have been left changed"
             ),
         ),
     }
