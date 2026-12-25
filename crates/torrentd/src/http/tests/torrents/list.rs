@@ -150,19 +150,35 @@ async fn status_counts_every_phase_across_profiles() {
         load(s, &e.p, InfoHash([22; 20]), "p", TorrentPhase::DiskError);
         load(s, &e.p, InfoHash([23; 20]), "p", TorrentPhase::Errored);
         load(s, &e.f, InfoHash([24; 20]), "f", TorrentPhase::Paused);
+        // Paused by libtorrent on a disk error the retry has given up on.
+        let given_up = InfoHash([25; 20]);
+        load(s, &e.p, given_up, "p", TorrentPhase::Paused);
+        s.state.update(&given_up, |st| {
+            st.has_error = true;
+            st.disk_errors.gave_up = true;
+        });
     });
     let status: Value = h.read("/v1/status").await.json();
     // LOADED seeding, FENCED paused, ADDING and STALE assigned but not
-    // loaded, and the five above.
-    assert_eq!(status["torrents_total"], 9);
+    // loaded, and the six above, the given-up one in error and not paused.
+    assert_eq!(status["torrents_total"], 10);
     assert_eq!(status["seeding"], 2);
     assert_eq!(status["paused"], 2);
     assert_eq!(status["checking"], 1);
-    assert_eq!(status["disk_error"], 1);
+    assert_eq!(status["disk_error"], 2);
     assert_eq!(status["errored"], 1);
-    // Seven loaded torrents at 3 peers and 1234 B/s each.
-    assert_eq!(status["peers_total"], 21);
-    assert_eq!(status["upload_rate_total"], 7 * 1234);
+    // The listing says the same.
+    let listed: Value = h.read("/v1/torrents?phase=disk_error").await.json();
+    let listed: Vec<_> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["infohash"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(listed, [hex(InfoHash([22; 20])), hex(InfoHash([25; 20]))]);
+    // Eight loaded torrents at 3 peers and 1234 B/s each.
+    assert_eq!(status["peers_total"], 24);
+    assert_eq!(status["upload_rate_total"], 8 * 1234);
     assert_eq!(status["download_rate_total"], 0);
     assert_eq!(status["profile_count"], 3);
 }

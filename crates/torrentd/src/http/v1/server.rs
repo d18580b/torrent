@@ -113,15 +113,16 @@ pub struct Status {
     pub torrents_total: u32,
     /// Torrents seeding.
     pub seeding: u32,
-    /// Torrents paused, by an operator or by a VPN fence.
+    /// Torrents paused, by an operator, by a VPN fence, or by libtorrent on
+    /// an error the disk-error retry has yet to clear.
     pub paused: u32,
     /// Torrents libtorrent is hashing — the reason a freshly adopted pool is
     /// not seeding yet.
     pub checking: u32,
     /// Torrents whose last word from libtorrent was a file error. The
-    /// disk-error retry works on each until it has started 12 checks of it;
-    /// it may have given up on one, which then needs a recheck once its
-    /// storage is repaired.
+    /// disk-error retry works on each until it has started 12 checks of it,
+    /// then gives up, and the torrent stays counted here, paused or not:
+    /// once its storage is repaired, recheck it, then resume it.
     pub disk_error: u32,
     /// Torrents libtorrent set an error on.
     pub errored: u32,
@@ -167,7 +168,7 @@ pub async fn get_status(
             status.download_rate_total += st.download_rate.max(0) as u64;
             status.peers_total += st.num_peers.max(0) as u32;
             use torrentd_engine::TorrentPhase::*;
-            match st.phase {
+            match st.reported_phase() {
                 Seeding => status.seeding += 1,
                 Paused => status.paused += 1,
                 Checking => status.checking += 1,
@@ -638,7 +639,7 @@ fn state_fingerprint(s: &AppState) -> u64 {
             Some(st) => hash_of(&(
                 ih,
                 profile,
-                st.phase,
+                st.reported_phase(),
                 st.progress.to_bits(),
                 st.upload_rate,
                 st.download_rate,

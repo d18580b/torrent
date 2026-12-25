@@ -944,6 +944,34 @@ impl FailingDisk {
         self.handle(|ctx| crate::handlers::error::handle(&alert, ctx));
     }
 
+    /// The status update that follows libtorrent pausing the torrent, on an
+    /// error or not.
+    fn paused(&self, has_error: bool) {
+        let status = libtorrent_safe::alert::TorrentStatusView {
+            handle: self.h,
+            state: 1,
+            flags: (TorrentFlags::PAUSED | TorrentFlags::UPLOAD_MODE).bits(),
+            total_uploaded: 0,
+            total_payload_uploaded: 0,
+            upload_rate: 0,
+            download_rate: 0,
+            num_peers: 0,
+            num_seeds: 0,
+            num_connections: 0,
+            progress: 0.0,
+            has_metadata: true,
+            needs_save_resume: false,
+            is_finished: false,
+            is_seeding: false,
+            has_error,
+        };
+        self.handle(|ctx| crate::handlers::state_update::apply(&status, ctx));
+    }
+
+    fn state(&self) -> crate::state::TorrentState {
+        self.state.get(&self.h.infohash).unwrap()
+    }
+
     /// A status update that reports no libtorrent error, as follows a file
     /// error that paused nothing.
     fn still_serving(&self) {
@@ -1022,6 +1050,94 @@ fn a_torrent_whose_every_check_fails_is_checked_a_bounded_number_of_times() {
     disk.file_error();
     assert!(!disk.pass(HOUR * 24 * 30));
     assert_eq!(disk.checks(), MAX_CHECKS);
+}
+
+#[test]
+fn a_torrent_given_up_on_is_reported_in_disk_error_until_a_recheck() {
+    // The failed check leaves it paused, and `paused` names nothing for the
+    // operator to do.
+    let disk = FailingDisk::new();
+    disk.file_error();
+    disk.paused(true);
+    for _ in 0..MAX_CHECKS {
+        assert_eq!(
+            disk.state().reported_phase(),
+            TorrentPhase::Paused,
+            "the retry is still working on it",
+        );
+        assert!(disk.pass(HOUR * 24));
+        disk.file_error();
+        disk.paused(true);
+    }
+    let st = disk.state();
+    assert_eq!(st.reported_phase(), TorrentPhase::DiskError);
+    assert_eq!(st.phase, TorrentPhase::Paused, "libtorrent does hold it so");
+
+    // The `torrent_error` libtorrent posts with each `file_error`.
+    disk.state
+        .update(&disk.h.infohash, |s| s.phase = TorrentPhase::Errored);
+    assert_eq!(disk.state().reported_phase(), TorrentPhase::DiskError);
+
+    // A recheck clears the error, and waits for the resume.
+    disk.paused(false);
+    assert_eq!(disk.state().reported_phase(), TorrentPhase::Paused);
+
+    // The check passed. An error of another kind is not the one given up on.
+    disk.clock.advance(HOUR);
+    disk.check_passes();
+    assert_eq!(disk.state().reported_phase(), TorrentPhase::Seeding);
+    disk.paused(true);
+    assert_eq!(disk.state().reported_phase(), TorrentPhase::Paused);
+}
+
+/// The `checks` field of each `error` event dispatched on this thread.
+#[derive(Default)]
+struct GiveUps(std::sync::Mutex<Vec<u64>>);
+
+impl tracing::field::Visit for &GiveUps {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "checks" {
+            self.0.lock().unwrap().push(value);
+        }
+    }
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+impl tracing::Subscriber for GiveUps {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::ERROR {
+            let mut visitor = self;
+            event.record(&mut visitor);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn giving_up_is_logged_as_an_error_once() {
+    let disk = FailingDisk::new();
+    let give_ups = Arc::new(GiveUps::default());
+    let logged = || give_ups.0.lock().unwrap().clone();
+    crate::testing::with_subscriber(Arc::clone(&give_ups), || {
+        disk.file_error();
+        for _ in 0..MAX_CHECKS {
+            assert!(logged().is_empty(), "said with checks still to start");
+            assert!(disk.pass(HOUR * 24));
+            disk.file_error();
+        }
+        assert_eq!(logged(), [MAX_CHECKS as u64]);
+        disk.file_error();
+        assert_eq!(logged(), [MAX_CHECKS as u64], "said again");
+    });
 }
 
 #[test]

@@ -1468,7 +1468,17 @@ fn a_failing_disk_is_reread_a_bounded_number_of_times() {
     }
     assert_eq!(disk.fs.served(), served, "read on after the last check");
 
+    // It reads `DiskError` for as long as nobody rechecks it, and not before
+    // the retry gave up.
+    let reported = |phase| disk.wait(Duration::from_secs(30), |st| st.reported_phase() == phase);
+    assert!(reported(torrentd_engine::TorrentPhase::DiskError));
+
     disk.fs.repair();
+    disk.engine.force_recheck(disk.h).unwrap();
+    assert!(
+        reported(torrentd_engine::TorrentPhase::Paused),
+        "the recheck of a paused torrent waits for its resume"
+    );
     disk.engine.resume_torrent(disk.h).unwrap();
     disk.assert_seeds();
     disk.stop();

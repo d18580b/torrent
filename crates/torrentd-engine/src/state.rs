@@ -50,7 +50,9 @@ pub enum TorrentPhase {
     Idle,
     /// Actively seeding (or paused while ready to seed).
     Seeding,
-    /// Paused via the API or by the alert loop after a disk error.
+    /// Paused via the API, by the VPN fence, or by libtorrent on an error.
+    /// [`TorrentState::reported_phase`] shows the last as `DiskError` once
+    /// the disk-error retry has given up on it.
     Paused,
     /// libtorrent reported a `file_error_alert`, and no state update has
     /// said otherwise since. Not upload mode: every torrent here is in
@@ -102,14 +104,17 @@ impl TorrentPhase {
     }
 }
 
-/// Retry schedule for recovering a torrent after a disk error: 60→120→240→…
-/// →3600s. Armed by `file_error_alert`; each due attempt resumes the torrent
-/// while libtorrent still holds an error on it, and the timer is retired
-/// once none is left and the torrent is not checking; a due timer on a
-/// torrent still checking waits another delay with its attempt count kept,
-/// one whose profile is fenced or has no session is looked at again after
-/// `INITIAL_DELAY` with its count kept, and a failed resume backs off like a
-/// successful one (`alert_loop::execute_due_retries`).
+/// Retry schedule for recovering a torrent after a disk error: a minute,
+/// then twice the last delay each time, up to [`RetryState::MAX_DELAY`], and
+/// none once it has started [`RetryState::MAX_CHECKS`] checks. Armed by
+/// `file_error_alert`; each due attempt resumes the torrent while libtorrent
+/// still holds an error on it, or re-checks one it kept serving, and the
+/// timer is retired once neither is so and the torrent is not checking; a due
+/// timer on a torrent still checking waits another delay with its attempt
+/// count kept, one whose profile is fenced or has no session is looked at
+/// again after `INITIAL_DELAY` with its count kept, and a failed resume backs
+/// off like a successful one but spends no check
+/// (`alert_loop::execute_due_retries`).
 #[derive(Clone, Debug)]
 pub struct RetryState {
     pub next_attempt: Instant,
@@ -268,10 +273,7 @@ impl TorrentState {
     /// torrent that stays broken completes none, however long it goes without
     /// an error.
     pub(crate) fn note_disk_error(&mut self, now: Instant) -> bool {
-        let passed = self
-            .checked_at
-            .filter(|checked| self.disk_errors.last.is_some_and(|last| *checked > last));
-        if let Some(checked) = passed {
+        if let Some(checked) = self.checked_since_disk_error() {
             if now.saturating_duration_since(checked) >= RetryState::MAX_DELAY {
                 self.disk_errors = DiskErrors::default();
             }
@@ -287,6 +289,28 @@ impl TorrentState {
         }
         self.retry = Some(RetryState::next(now, spent));
         false
+    }
+
+    /// When a check last completed, where one has since the last disk error.
+    fn checked_since_disk_error(&self) -> Option<Instant> {
+        self.checked_at
+            .filter(|checked| self.disk_errors.last.is_some_and(|last| *checked > last))
+    }
+
+    /// The phase to show an operator: [`TorrentState::phase`], except that a
+    /// torrent libtorrent holds paused on an error the disk-error retry has
+    /// given up on is in `DiskError`, until a recheck or a resume clears the
+    /// error. `phase` itself goes on saying `Paused`, for the callers that
+    /// ask it whether libtorrent would hash the torrent or a fence's lift
+    /// should resume it.
+    pub fn reported_phase(&self) -> TorrentPhase {
+        let given_up = self.disk_errors.gave_up && self.checked_since_disk_error().is_none();
+        match self.phase {
+            TorrentPhase::Paused | TorrentPhase::Errored if self.has_error && given_up => {
+                TorrentPhase::DiskError
+            }
+            phase => phase,
+        }
     }
 
     /// Record that the retry started a check, and back an armed timer off

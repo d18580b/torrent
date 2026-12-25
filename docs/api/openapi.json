@@ -12740,7 +12740,7 @@
             "maximum": 4294967295.0,
             "minimum": 0.0,
             "format": "uint32",
-            "description": "Torrents paused, by an operator or by a VPN fence."
+            "description": "Torrents paused, by an operator, by a VPN fence, or by libtorrent on\nan error the disk-error retry has yet to clear."
           },
           "checking": {
             "type": "integer",
@@ -12754,7 +12754,7 @@
             "maximum": 4294967295.0,
             "minimum": 0.0,
             "format": "uint32",
-            "description": "Torrents whose last word from libtorrent was a file error. The\ndisk-error retry works on each until it has started 12 checks of it;\nit may have given up on one, which then needs a recheck once its\nstorage is repaired."
+            "description": "Torrents whose last word from libtorrent was a file error. The\ndisk-error retry works on each until it has started 12 checks of it,\nthen gives up, and the torrent stays counted here, paused or not:\nonce its storage is repaired, recheck it, then resume it."
           },
           "errored": {
             "type": "integer",

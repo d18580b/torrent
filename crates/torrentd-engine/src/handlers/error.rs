@@ -110,7 +110,7 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
                     profile_id = %ctx.profile_id,
                     infohash = %ih,
                     checks = RetryState::MAX_CHECKS,
-                    "disk-error retry: the disk error outlasted every check the retry starts; resume or recheck the torrent once its storage is repaired",
+                    "disk-error retry: the disk error outlasted every check the retry starts; recheck the torrent, then resume it, once its storage is repaired",
                 );
             }
             ctx.metrics.inc_counter(
