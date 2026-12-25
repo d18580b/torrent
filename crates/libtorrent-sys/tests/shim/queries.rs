@@ -589,6 +589,9 @@ struct TrackerError {
     error_category: i32,
     aborted: u8,
     tracker_url: String,
+    message: String,
+    /// The tracker's `last_error` in `lt_torrent_trackers` after the alert.
+    last_error: String,
 }
 
 /// [`first_tracker_error_announcing_to`]'s alert, whole.
@@ -629,10 +632,85 @@ fn first_tracker_error_alert(url: &str) -> TrackerError {
             error_category: e.error_category,
             aborted: e.aborted,
             tracker_url: alert_text(&e.tracker_url),
+            message: alert_text(&e.message),
+            last_error: only_tracker_last_error(s, h),
         })
     });
     unsafe { lt_session_destroy(s) };
     got.expect("no tracker_error alert")
+}
+
+/// The `last_error` `lt_torrent_trackers` reports for `h`'s one tracker.
+fn only_tracker_last_error(s: *mut lt_session, h: lt_handle) -> String {
+    let mut list: lt_tracker_list = unsafe { std::mem::zeroed() };
+    let mut err = [0 as c_char; 512];
+    let rc = unsafe { lt_torrent_trackers(s, h, &mut list, err.as_mut_ptr(), 512) };
+    assert_eq!(rc, LT_OK as i32, "lt_torrent_trackers: {}", c_buf(&err));
+    assert_eq!(list.num_entries, 1);
+    let last_error = c_buf(unsafe { &(*list.entries).last_error });
+    unsafe { lt_tracker_list_free(&mut list) };
+    last_error
+}
+
+/// The first tracker error of an announce that a tracker on loopback answers
+/// with `response`, whole.
+fn first_tracker_error_answered(response: &str) -> TrackerError {
+    use std::io::Read;
+    use std::io::Write;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let response = response.to_owned();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = conn.read(&mut buf);
+        let _ = conn.write_all(response.as_bytes());
+    });
+    let e = first_tracker_error_alert(&format!("http://127.0.0.1:{port}/announce"));
+    server.join().unwrap();
+    e
+}
+
+/// An HTTP `200` with `body`.
+fn http_ok(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A tracker's `failure reason` is what both the alert and the tracker list
+/// give, not the error code's text, which says only that there was one.
+#[test]
+fn a_tracker_s_failure_reason_reaches_the_alert_and_the_tracker_list() {
+    let e = first_tracker_error_answered(&http_ok("d14:failure reason20:unregistered torrente"));
+    assert_eq!(e.message, "unregistered torrent");
+    assert_eq!(e.last_error, "unregistered torrent");
+}
+
+/// Where the tracker gave no reason, both fall back to the error code's text:
+/// an empty `failure reason`, a reply that is not a tracker's, and an announce
+/// that reached no tracker.
+#[test]
+fn a_failure_without_a_reason_says_what_the_error_code_does() {
+    let empty = first_tracker_error_answered(&http_ok("d14:failure reason0:e"));
+    assert_eq!(empty.message, "tracker sent a failure message");
+    let malformed = first_tracker_error_answered(&http_ok("<html>"));
+    let refused = first_tracker_error_alert("http://127.0.0.1:1/announce");
+    for e in [empty, malformed, refused] {
+        assert!(!e.message.is_empty(), "code {}", e.error_code);
+        assert_eq!(e.last_error, e.message, "code {}", e.error_code);
+    }
+}
+
+/// An HTTP status is not the tracker's reason: the tracker list gives the
+/// code's text, which holds the number, rather than the bare status phrase.
+#[test]
+fn an_http_status_keeps_its_number_in_the_tracker_list() {
+    let e = first_tracker_error_answered("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(e.message, "Not Found");
+    assert_eq!(e.last_error, "404 Not Found");
 }
 
 /// A tracker URL longer than the alert's buffer is cut on a character
@@ -672,26 +750,14 @@ fn an_unsupported_tracker_scheme_reports_a_libtorrent_category_error() {
 /// in the HTTP category.
 #[test]
 fn an_http_tracker_status_reports_an_http_category_error() {
-    use std::io::Read;
-    use std::io::Write;
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 4096];
-        let _ = conn.read(&mut buf);
-        let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-    });
-    let (code, category, aborted) =
-        first_tracker_error_announcing_to(&format!("http://127.0.0.1:{port}/announce"));
-    server.join().unwrap();
+    let e = first_tracker_error_answered("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
     assert_eq!(
-        category as u32, lt_error_category_LT_ERROR_CATEGORY_HTTP,
-        "code {code}"
+        e.error_category as u32, lt_error_category_LT_ERROR_CATEGORY_HTTP,
+        "code {}",
+        e.error_code
     );
-    assert_eq!(code, 404);
-    assert_eq!(aborted, 0);
+    assert_eq!(e.error_code, 404);
+    assert_eq!(e.aborted, 0);
 }
 
 /// Trackers given with a `.torrent` add replace its announce list, tiers

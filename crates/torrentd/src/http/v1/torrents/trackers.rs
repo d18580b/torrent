@@ -76,11 +76,12 @@ pub struct Tracker {
     pub url: String,
     /// Where the tracker stands.
     pub status: TrackerStatus,
-    /// The last announce's error when it failed, else the tracker's last
-    /// status message; `null` when there is neither. Every `scheme://` URL in
-    /// it is shown by the same rule as `url`, and a `://` with no scheme is
-    /// hidden whole; everything else is the tracker's own text, returned as
-    /// it is.
+    /// Why the last announce failed, when it did: the tracker's own reason
+    /// where it sent one over HTTP, else the error's text (a UDP tracker's
+    /// reason is not available). Otherwise the tracker's last status message;
+    /// `null` when there is neither. Every `scheme://` URL in it is shown by
+    /// the same rule as `url`, and a `://` with no scheme is hidden whole;
+    /// everything else is the tracker's own text, returned as it is.
     pub message: Option<String>,
     /// When the next announce is due; `null` when none is scheduled.
     pub next_announce_at: Option<jiff::Timestamp>,
