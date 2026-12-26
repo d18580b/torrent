@@ -85,7 +85,15 @@ fn scan_inner(
         import_legacy(store, &open_registry(cfg)?)?;
     }
 
-    let m = torrentd_pool::match_all(store)?;
+    // No session runs to say what is downloading, but the next boot goes on with
+    // every download on record.
+    let downloads = crate::pool_service::RecordedDownloads::new(cfg).in_progress();
+    if let Some(why) = downloads.unknown() {
+        println!(
+            "  a torrent sharing a file with a download in progress may read as matched: {why}"
+        );
+    }
+    let m = torrentd_pool::match_all_beside(store, &downloads)?;
     println!(
         "\n{} files ({}) across {} torrents",
         files,
@@ -147,7 +155,9 @@ fn check_to(cfg: &Config, out: &mut dyn Write) -> anyhow::Result<()> {
     }
     let mut store = PoolStore::open(&db)?;
     let roots: HashMap<i64, std::path::PathBuf> = store.roots()?.into_iter().collect();
-    let report = torrentd_pool::drift::detect(&mut store, |id| roots.get(&id).cloned())?;
+    let downloads = crate::pool_service::RecordedDownloads::new(cfg).in_progress();
+    let report =
+        torrentd_pool::drift::detect_beside(&mut store, &downloads, |id| roots.get(&id).cloned())?;
 
     for line in unseen_lines(&report) {
         writeln!(out, "{line}")?;

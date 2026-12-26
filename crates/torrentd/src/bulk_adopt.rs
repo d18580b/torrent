@@ -334,7 +334,14 @@ mod tests {
             }
             let commits = pool.with_store_mut(PoolStore::count_commits).unwrap();
             let adopted = pool
-                .adopt(&source, &profiles, &ih, ProfileId::new("p"), false)
+                .adopt(
+                    &source,
+                    &profiles,
+                    &ih,
+                    ProfileId::new("p"),
+                    &Default::default(),
+                    false,
+                )
                 .unwrap_or_else(|e| panic!("{}", e.reason));
             let want = if complete {
                 crate::pool_service::Adopted::FastPath

@@ -18,6 +18,9 @@
 //!   still missing, and nowhere near any copy of a torrent whose payload is
 //!   on disk complete more than once. A deleted file goes to [`TRASH_DIR`],
 //!   not away.
+//! * **Never touch a download in progress.** Its torrent is not moved, nor
+//!   any torrent one of whose files it is writing, and such a file is not
+//!   deleted ([`crate::downloads`]).
 //! * **Every path stays inside its managed root.** Destinations arrive from
 //!   the API as root-relative strings, so a `..` component in one would have
 //!   the daemon write payload wherever the caller pointed it.
@@ -30,6 +33,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use tracing::warn;
 
+use crate::downloads::InProgress;
 use crate::model::ops;
 use crate::model::AdoptionState;
 use crate::model::PlanStep;
@@ -70,7 +74,8 @@ pub struct Refused(pub String);
 pub type BuildResult = Result<Vec<PlanStep>, Refused>;
 
 /// Compute the steps for `spec` without touching anything: [`prepare`] and
-/// then [`Prepared::finish`], both against `store`.
+/// then [`Prepared::finish`], both against `store`, with no download in
+/// progress.
 ///
 /// This runs the disk checks with `store` borrowed. A caller that borrows it
 /// under a lock calls the two halves itself, and finishes with an
@@ -80,8 +85,9 @@ pub fn build(
     spec: &PlanSpec,
     root_path_of: impl Fn(i64) -> Option<PathBuf>,
 ) -> Result<BuildResult, PoolError> {
-    match prepare(store, spec, root_path_of)? {
-        Ok(prepared) => prepared.finish(store),
+    let downloads = InProgress::none();
+    match prepare(store, spec, &downloads, root_path_of)? {
+        Ok(prepared) => prepared.finish(store, &downloads),
         Err(refused) => Ok(Err(refused)),
     }
 }
@@ -98,18 +104,34 @@ pub fn build(
 /// stranger. Holding the writer lock across either would stall every scan
 /// and every other plan, and holding the reader's every request that reads
 /// the index, for as long as it takes.
+///
+/// `downloads` are those in progress; the same are handed to `finish`.
 #[tracing::instrument(name = "pool.plan_prepare", level = "info", skip_all, fields(kind = spec.kind()), err(level = "info"))]
 pub fn prepare(
     store: &PoolStore,
     spec: &PlanSpec,
+    downloads: &InProgress,
     root_path_of: impl Fn(i64) -> Option<PathBuf>,
 ) -> Result<Result<Prepared, Refused>, PoolError> {
+    if let Some(why) = downloads.unknown() {
+        return Ok(Err(Refused(format!(
+            "the files of a download in progress could not all be read, so what it is writing \
+             is unknown: {why}"
+        ))));
+    }
     Ok(match spec {
         PlanSpec::Relocate {
             infohash,
             dest_root_id,
             dest_rel,
-        } => build_relocate(store, infohash, *dest_root_id, dest_rel, root_path_of)?,
+        } => build_relocate(
+            store,
+            infohash,
+            *dest_root_id,
+            dest_rel,
+            downloads,
+            root_path_of,
+        )?,
         PlanSpec::DeleteOrphans { root_id, prefix } => {
             build_delete_orphans(store, *root_id, prefix, root_path_of)?.map(|orphans| Prepared {
                 steps: Vec::new(),
@@ -196,7 +218,11 @@ impl Prepared {
         skip_all,
         err(level = "info")
     )]
-    pub fn finish(self, index: &impl IndexReads) -> Result<BuildResult, PoolError> {
+    pub fn finish(
+        self,
+        index: &impl IndexReads,
+        downloads: &InProgress,
+    ) -> Result<BuildResult, PoolError> {
         // The index is a snapshot and the move is of the directory itself,
         // so the index checks see only what the last scan listed. The disk
         // is asked too.
@@ -208,7 +234,7 @@ impl Prepared {
             }
         }
         if let Some(orphans) = self.orphans {
-            return finish_delete_orphans(index, orphans);
+            return finish_delete_orphans(index, orphans, downloads);
         }
         Ok(Ok(self.steps))
     }
@@ -219,11 +245,16 @@ fn build_relocate(
     infohash: &str,
     dest_root_id: i64,
     dest_rel: &str,
+    downloads: &InProgress,
     root_path_of: impl Fn(i64) -> Option<PathBuf>,
 ) -> Result<Result<Prepared, Refused>, PoolError> {
     let Some(torrent) = store.torrent(infohash)? else {
         return Ok(Err(Refused("torrent is not in the library".into())));
     };
+    let at = crate::adopt::save_path_of(store, infohash, &root_path_of)?;
+    if let Some(why) = move_refusal(store, infohash, at.as_deref(), downloads)? {
+        return Ok(Err(Refused(why)));
+    }
     let state = store.adoption_state(infohash)?;
     match state {
         Some(AdoptionState::Adopted) | Some(AdoptionState::Matched) => {}
@@ -338,6 +369,32 @@ fn build_relocate(
     }))
 }
 
+/// Why `downloads` keep the payload of `infohash`, which is under `dir`, from
+/// being moved, if they do. The planner asks when the plan is built, and the
+/// executor again just before the move.
+pub fn move_refusal(
+    store: &PoolStore,
+    infohash: &str,
+    dir: Option<&Path>,
+    downloads: &InProgress,
+) -> Result<Option<String>, PoolError> {
+    if downloads.contains(infohash) {
+        return Ok(Some(
+            "torrent is still downloading; it cannot be moved until it completes".to_owned(),
+        ));
+    }
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let written = crate::adopt::file_being_written(store, infohash, dir, downloads)?;
+    Ok(written.map(|(rel, writer)| {
+        format!(
+            "{rel} is the same file on disk as one download {writer}, still in progress, is \
+             writing; wait for it to complete, then rescan"
+        )
+    }))
+}
+
 /// The first of `infohash`'s files, its part file included, that already has
 /// an entry under `dest_dir`, as its torrent-relative path.
 ///
@@ -434,6 +491,7 @@ fn build_delete_orphans(
 fn finish_delete_orphans(
     index: &impl IndexReads,
     Orphans { root, files }: Orphans,
+    downloads: &InProgress,
 ) -> Result<BuildResult, PoolError> {
     // A file unclaimed by path can still be a claimed file reached another
     // way: a hard link, or the claimed file seen through a second root that
@@ -442,6 +500,7 @@ fn finish_delete_orphans(
     let claimed = index.claimed_identities()?;
     let mut held_back = 0usize;
     let mut aliased = 0usize;
+    let mut written = 0usize;
     let mut orphans: Vec<String> = Vec::new();
     for Orphan {
         rel,
@@ -449,6 +508,12 @@ fn finish_delete_orphans(
         wanted_size,
     } in files
     {
+        // A download in progress may be in no library, so its files are no
+        // torrent's claim.
+        if downloads.writer_at(&root.join(&rel)).is_some() {
+            written += 1;
+            continue;
+        }
         if is_claimed_twin(index, &claimed, &root, &rel, indexed)? {
             aliased += 1;
             continue;
@@ -460,11 +525,12 @@ fn finish_delete_orphans(
         orphans.push(rel);
     }
     if orphans.is_empty() {
-        return Ok(Err(Refused(if held_back + aliased > 0 {
+        return Ok(Err(Refused(if held_back + aliased + written > 0 {
             format!(
                 "no unclaimed file under that path is provably unwanted: {held_back} have the \
-                 size of a file a torrent in the library has not found, and {aliased} are the \
-                 same file (device and inode) as one a torrent claims"
+                 size of a file a torrent in the library has not found, {aliased} are the same \
+                 file (device and inode) as one a torrent claims, and {written} the same as one \
+                 a download in progress is writing"
             )
         } else {
             "no unclaimed files under that path".into()

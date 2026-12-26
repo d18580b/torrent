@@ -989,6 +989,7 @@ fn adoptions_held_for_a_fenced_profile_log_once_per_tick() {
                 &w.profiles,
                 &w.registry,
                 &mut logged,
+                &mut None,
             ),
             super::worker::Admission::Skipped,
         );

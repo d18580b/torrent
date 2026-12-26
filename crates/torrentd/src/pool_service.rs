@@ -4,22 +4,30 @@
 //! the sessions. The decision logic itself lives in `torrentd_pool::adopt` and
 //! is pure; this module is the part that touches engines and the filesystem.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
+use libtorrent_safe::InfoHash;
 use parking_lot::Mutex;
+use torrentd_engine::downloads::Gate;
+use torrentd_engine::downloads::Hold;
 use torrentd_engine::AddParams;
 use torrentd_engine::AlertSource;
+use torrentd_engine::FsTorrentStore;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::ProfileId;
 use torrentd_engine::StateMap;
 use torrentd_engine::TorrentFlags;
+use torrentd_engine::TorrentHandle;
 use torrentd_engine::TorrentStore;
 use torrentd_engine::TrackerRefusal;
 use torrentd_pool::adopt::AdoptPlan;
 use torrentd_pool::AdoptionState;
+use torrentd_pool::InProgress;
 use torrentd_pool::PoolStore;
 use tracing::info;
 use tracing::warn;
@@ -34,6 +42,8 @@ use crate::torrent_keys::resume_key_refusal;
 use crate::torrent_keys::ResumeKeyRefusal;
 
 pub struct PoolService {
+    /// The downloads on record, loaded or not.
+    recorded: RecordedDownloads,
     /// The writer. A scan holds it for its whole run, which on a large pool
     /// is an hour.
     store: Mutex<PoolStore>,
@@ -188,6 +198,7 @@ impl PoolService {
             group: crate::bulk_adopt::GroupCommit::default(),
             roots,
             library_dir: pool_cfg.library_dir.clone(),
+            recorded: RecordedDownloads::new(cfg),
             verify: Arc::new(VerifyQueue::new(pool_cfg.max_concurrent_verify)),
             allow_mutations: pool_cfg.allow_mutations,
             mutations_disabled: Mutex::new(Vec::new()),
@@ -225,6 +236,13 @@ impl PoolService {
     /// 0 where none is set. O(1).
     pub fn registry_generation(&self) -> u64 {
         self.registry.get().map_or(0, |r| r.generation())
+    }
+
+    /// The change counters of the loaded set and of the registry: a torrent
+    /// loaded, as a download or not, moves one of them.
+    pub(crate) fn owned_generation(&self) -> (u64, u64) {
+        let loaded = self.loaded.get().map_or(0, |s| s.generation());
+        (loaded, self.registry_generation())
     }
 
     /// Every info-hash the daemon owns: loaded in `state`, assigned in the
@@ -981,37 +999,53 @@ impl PoolService {
     pub fn check_drift_before_adopt(
         &self,
         infohashes: &[String],
+        downloads: &InProgress,
     ) -> Result<torrentd_pool::drift::DriftReport, torrentd_pool::PoolError> {
         self.with_store_mut(|st| {
-            torrentd_pool::drift::detect_before_adopt(st, infohashes, |id| self.root_path_of(id))
+            torrentd_pool::drift::detect_before_adopt(st, infohashes, downloads, |id| {
+                self.root_path_of(id)
+            })
         })
     }
 
     /// Stat every file a matched or adopted torrent claims, marking each
     /// torrent with a changed or vanished file `drifted`
-    /// ([`torrentd_pool::drift::detect`]). On the writer: it waits out a scan.
+    /// ([`torrentd_pool::drift::detect_beside`]). On the writer: it waits out a scan.
     pub fn drift_check(
         &self,
     ) -> Result<torrentd_pool::drift::DriftReport, torrentd_pool::PoolError> {
-        self.with_store_mut(|st| torrentd_pool::drift::detect(st, |id| self.root_path_of(id)))
+        let downloads = self.in_progress();
+        self.with_store_mut(|st| {
+            torrentd_pool::drift::detect_beside(st, &downloads, |id| self.root_path_of(id))
+        })
     }
 
     /// What adopting the subtree `path` of root `root_id` would do to each
-    /// torrent under it ([`torrentd_pool::adopt::preview`]), read on the writer.
+    /// torrent under it ([`torrentd_pool::adopt::preview_beside`]), read on the
+    /// writer.
     pub fn adopt_preview(
         &self,
         root_id: i64,
         path: &str,
+        downloads: &InProgress,
     ) -> Result<torrentd_pool::AdoptPreview, torrentd_pool::PoolError> {
         self.with_store(|st| {
-            torrentd_pool::adopt::preview(st, root_id, path, |id| self.root_path_of(id))
+            torrentd_pool::adopt::preview_beside(st, root_id, path, downloads, |id| {
+                self.root_path_of(id)
+            })
         })
     }
 
-    /// What adopting `infohash` would do ([`torrentd_pool::adopt::plan`]),
+    /// What adopting `infohash` would do ([`torrentd_pool::adopt::plan_beside`]),
     /// read on the writer.
-    pub fn adopt_plan(&self, infohash: &str) -> Result<AdoptPlan, torrentd_pool::PoolError> {
-        self.with_store(|st| torrentd_pool::adopt::plan(st, infohash, |id| self.root_path_of(id)))
+    pub fn adopt_plan(
+        &self,
+        infohash: &str,
+        downloads: &InProgress,
+    ) -> Result<AdoptPlan, torrentd_pool::PoolError> {
+        self.with_store(|st| {
+            torrentd_pool::adopt::plan_beside(st, infohash, downloads, |id| self.root_path_of(id))
+        })
     }
 
     /// Adopt `infohash` into `profile`: [`execute_adopt`] on this pool.
@@ -1022,9 +1056,13 @@ impl PoolService {
         profiles: &crate::profile_registry::ProfileRegistry,
         infohash: &str,
         profile: ProfileId,
+        downloads: &InProgress,
         dry_run: bool,
     ) -> Result<Adopted, AdoptRefusal> {
-        execute_adopt(self, source, profiles, infohash, profile, dry_run).inspect_err(|e| {
+        execute_adopt(
+            self, source, profiles, infohash, profile, downloads, dry_run,
+        )
+        .inspect_err(|e| {
             tracing::Span::current().record("refused", e.reason.as_str());
         })
     }
@@ -1057,13 +1095,14 @@ impl PoolService {
         &self,
         spec: &torrentd_pool::PlanSpec,
     ) -> anyhow::Result<Result<i64, torrentd_pool::plan::Refused>> {
-        let prepared = match self
-            .with_store(|st| torrentd_pool::plan::prepare(st, spec, |id| self.root_path_of(id)))?
-        {
+        let downloads = self.in_progress();
+        let prepared = match self.with_store(|st| {
+            torrentd_pool::plan::prepare(st, spec, &downloads, |id| self.root_path_of(id))
+        })? {
             Ok(prepared) => prepared,
             Err(refused) => return Ok(Err(refused)),
         };
-        let built = prepared.finish(&ReaderIndex(self))?;
+        let built = prepared.finish(&ReaderIndex(self), &downloads)?;
         let steps = match built {
             Ok(steps) => steps,
             Err(refused) => return Ok(Err(refused)),
@@ -1103,6 +1142,124 @@ impl PoolService {
             Ok((st.plan_steps(id)?, st.index_generation()?))
         })?;
         Ok(torrentd_pool::plan::confirm_token(id, generation, &steps))
+    }
+
+    /// Every download in progress, loaded or not, and the files they are writing
+    /// ([`InProgress`]).
+    ///
+    /// In progress is what the sessions hold as downloads and what is on record
+    /// as one, which outlives a session: a download the boot left out, its disk
+    /// missing, goes on where it stopped once a boot can load it. A record of a
+    /// torrent the registry gives another profile, or gives none and with no
+    /// `.torrent` beside it to load, is one a removal left behind, and counts
+    /// for nothing. A finished download stays in progress until its record is
+    /// gone.
+    ///
+    /// Reads the sessions and stats every file of every download, so it is
+    /// taken once per request or job. Where what one writes cannot be told -
+    /// its session cannot be read, its `download_dir` is missing - the result
+    /// says so, and whoever would act on a file refuses.
+    pub(crate) fn in_progress(&self) -> InProgress {
+        off_worker(|| self.read_in_progress())
+    }
+
+    fn read_in_progress(&self) -> InProgress {
+        let mut out = InProgress::none();
+        let mut found: HashMap<InfoHash, (ProfileId, Option<TorrentHandle>)> = HashMap::new();
+        let state = self.loaded.get();
+        for d in state.map(|s| s.downloads()).unwrap_or_default() {
+            match d.handle {
+                Some(h) => {
+                    found.insert(h.infohash, (d.profile_id, Some(h)));
+                }
+                None => out.set_unknown("a download is being added".to_owned()),
+            }
+        }
+        match self.recorded.list() {
+            Ok(records) => {
+                for (profile, ih) in records {
+                    let held = match self.registry.get().map(|r| r.lookup(&ih)) {
+                        Some(Some(owner)) => owner == profile,
+                        Some(None) => self.recorded.store.exists(&profile, &ih),
+                        None => true,
+                    };
+                    if !held {
+                        continue;
+                    }
+                    let handle = state.and_then(|s| s.get(&ih)).map(|st| st.handle);
+                    found.entry(ih).or_insert((profile, handle));
+                }
+            }
+            Err(e) => out.set_unknown(format!("the records of downloads cannot be listed: {e}")),
+        }
+        for (ih, (profile, handle)) in found {
+            self.add_in_progress(&mut out, ih, &profile, handle);
+        }
+        out
+    }
+
+    /// Add the download `ih` to `out`, with each file it writes.
+    fn add_in_progress(
+        &self,
+        out: &mut InProgress,
+        ih: InfoHash,
+        profile: &ProfileId,
+        handle: Option<TorrentHandle>,
+    ) {
+        let hex = ih.to_hex();
+        out.add(&hex);
+        let gate = self
+            .loaded
+            .get()
+            .map_or(Gate::Off, |s| s.download_gate(profile));
+        // Not touched: a directory on a dead network filesystem reads as
+        // missing too, and a stat there never returns.
+        if gate == Gate::Held(Hold::DirMissing) {
+            out.set_unknown(format!(
+                "download {hex} is on profile {profile}'s download_dir, which is missing; bring \
+                 it back, or remove the download"
+            ));
+            return;
+        }
+        let engine = self.source.get().and_then(|s| s.engine_for(profile));
+        let live = handle.zip(engine).map(|(h, engine)| {
+            let details = engine.torrent_details(h)?;
+            Ok::<_, torrentd_engine::EngineError>((details.save_path, engine.torrent_files(h)?))
+        });
+        match live {
+            Some(Ok((save_path, files))) => {
+                for f in files.unwrap_or_default() {
+                    out.add_file(&hex, &Path::new(&save_path).join(f.path));
+                }
+            }
+            // Removed since it was listed: it writes nothing any more.
+            Some(Err(_)) if self.loaded.get().is_some_and(|s| !s.contains(&ih)) => {}
+            Some(Err(e)) => out.set_unknown(format!(
+                "download {hex} could not be read from its session: {e}"
+            )),
+            None => self.recorded.add_files(out, profile, &ih),
+        }
+    }
+
+    /// Remove a download record of `infohash`, which is about to be adopted into
+    /// `profile`, or refuse the adoption.
+    ///
+    /// It is no download's ([`PoolService::in_progress`]), but one a removal
+    /// left behind, its delete having failed. Kept, it would have a boot take
+    /// the adopted torrent for a download.
+    fn clear_stale_download(&self, profile: &ProfileId, infohash: &str) -> Result<(), String> {
+        let (Some(store), Some(ih)) = (self.torrents.get(), InfoHash::from_hex(infohash)) else {
+            return Ok(());
+        };
+        off_worker(|| {
+            if store.is_download(profile, &ih)? {
+                store.clear_download(profile, &ih)?;
+            }
+            Ok(())
+        })
+        .map_err(|e: torrentd_engine::torrent_store::TorrentStoreError| {
+            format!("a download record left by an earlier removal could not be removed: {e}")
+        })
     }
 
     pub fn verify_queue(&self) -> &VerifyQueue {
@@ -1146,6 +1303,19 @@ impl PoolService {
             .loaded
             .get()
             .map(|state| self.session_save_paths(state));
+        // Read before the writer is taken, for the same reason. A download that
+        // starts during the scan can be matched by it; adoption and every plan
+        // ask again.
+        let downloads = self.in_progress();
+        if let Some(why) = downloads.unknown() {
+            warn!(
+                target: "torrentd::pool",
+                op = "scan",
+                error.cause = %why,
+                "the files of a download in progress could not all be read; a torrent sharing \
+                 one may be matched, and nothing is adopted or planned until they can be",
+            );
+        }
         let mut store = self.lock_writer();
         store.in_transaction(|store| {
             let mut summary = ScanSummary::default();
@@ -1200,9 +1370,9 @@ impl PoolService {
                             (ih, at)
                         })
                         .collect();
-                    torrentd_pool::match_all_serving(store, &loaded, &owned)?
+                    torrentd_pool::match_all_serving(store, &loaded, &owned, &downloads)?
                 }
-                None => torrentd_pool::match_all(store)?,
+                None => torrentd_pool::match_all_beside(store, &downloads)?,
             };
             summary.matched = m.matched;
             summary.partial = m.partial;
@@ -1212,6 +1382,116 @@ impl PoolService {
             summary.drifted = m.drifted;
             Ok(summary)
         })
+    }
+}
+
+/// The downloads on record in the profiles' torrent directories: what the next
+/// boot loads as downloads.
+pub(crate) struct RecordedDownloads {
+    /// Every configured profile, with the directory its records are in.
+    dirs: Vec<(ProfileId, PathBuf)>,
+    /// The same directories, for what is filed beside a record.
+    store: FsTorrentStore,
+}
+
+impl RecordedDownloads {
+    /// Reads nothing.
+    pub(crate) fn new(cfg: &Config) -> Self {
+        let mut store = FsTorrentStore::new(cfg.torrent_dir.clone());
+        let mut dirs = Vec::with_capacity(cfg.profile.len());
+        for p in &cfg.profile {
+            if let Some(dir) = &p.torrent_dir {
+                store = store.with_profile_dir(p.id.clone(), dir.clone());
+            }
+            // Of a file in it, whichever: the store derives the directory.
+            let file = store.path_for(&p.id, &InfoHash([0; 20]));
+            if let Some(dir) = file.parent() {
+                dirs.push((p.id.clone(), dir.to_path_buf()));
+            }
+        }
+        Self { dirs, store }
+    }
+
+    /// Every record, by name: one listing of each directory, with no file read.
+    fn list(&self) -> std::io::Result<Vec<(ProfileId, InfoHash)>> {
+        let mut out = Vec::new();
+        for (profile, dir) in &self.dirs {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let name = entry?.file_name();
+                let ih = name
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".download"))
+                    .and_then(InfoHash::from_hex);
+                out.extend(ih.map(|ih| (profile.clone(), ih)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Add each file the download `ih`, in no session, wrote before it stopped:
+    /// those its `.torrent` lists, at its recorded save path.
+    fn add_files(&self, out: &mut InProgress, profile: &ProfileId, ih: &InfoHash) {
+        let hex = ih.to_hex();
+        let filed = self
+            .store
+            .read(profile, ih)
+            .and_then(|torrent| Ok((torrent, self.store.read_save_path(profile, ih)?)));
+        let (torrent, save_path) = match filed {
+            Ok(filed) => filed,
+            Err(e) => {
+                return out.set_unknown(format!("what download {hex} writes cannot be read: {e}"))
+            }
+        };
+        // Without metadata it has written nothing.
+        let Some(torrent) = torrent else { return };
+        let (Some(save_path), Ok(meta)) = (save_path, libtorrent_safe::torrent_metadata(&torrent))
+        else {
+            return out.set_unknown(format!(
+                "download {hex} is not loaded, and its files or its save path are not on record; \
+                 remove it"
+            ));
+        };
+        let save_path = Path::new(&save_path);
+        match save_path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => {
+                return out.set_unknown(format!(
+                    "download {hex} is not loaded, and its save path {} is not there; bring it \
+                     back, or remove the download",
+                    save_path.display(),
+                ))
+            }
+            Err(e) => {
+                return out.set_unknown(format!(
+                    "the save path {} of download {hex} cannot be examined: {e}",
+                    save_path.display(),
+                ))
+            }
+        }
+        for f in meta.files {
+            out.add_file(&hex, &save_path.join(f.path));
+        }
+    }
+
+    /// Every download on record and the files each wrote, where no daemon runs
+    /// to say more (`torrentd pool …`).
+    pub(crate) fn in_progress(&self) -> InProgress {
+        let mut out = InProgress::none();
+        match self.list() {
+            Ok(records) => {
+                for (profile, ih) in records {
+                    out.add(&ih.to_hex());
+                    self.add_files(&mut out, &profile, &ih);
+                }
+            }
+            Err(e) => out.set_unknown(format!("the records of downloads cannot be listed: {e}")),
+        }
+        out
     }
 }
 
@@ -1414,15 +1694,24 @@ pub(crate) fn tracker_refusal(e: &TrackerRefusal) -> AdoptRefusal {
 /// index's info-hash, or the session rejects its add, the torrent is verified
 /// from its `.torrent` instead, unless the previous client renamed its files.
 /// The [`Adopted`] returned names the path actually taken, fallbacks included.
+///
+/// `downloads` is what was in progress as the request began; one of them, and a
+/// torrent sharing a file with one, is refused.
 fn execute_adopt(
     pool: &PoolService,
     source: &Arc<dyn AlertSource>,
     profiles: &crate::profile_registry::ProfileRegistry,
     infohash: &str,
     profile: ProfileId,
+    downloads: &InProgress,
     dry_run: bool,
 ) -> Result<Adopted, AdoptRefusal> {
-    let plan = pool.adopt_plan(infohash).map_err(|e| e.to_string())?;
+    let plan = pool
+        .adopt_plan(infohash, downloads)
+        .map_err(|e| e.to_string())?;
+    if !dry_run && !plan.is_refusal() {
+        pool.clear_stale_download(&profile, infohash)?;
+    }
 
     match plan {
         AdoptPlan::Refuse { reason } => Err(reason.to_string().into()),
