@@ -243,11 +243,17 @@ what `fuzz/src/lib.rs` stands in for.
 | `mise run sanitizer-toolchain` | installs the nightly the targets build on (once) |
 | `mise run fuzz [target] [seconds]` | every target, or one, for `seconds` each (default 30), from the corpus under `target/fuzz/corpus` and the committed inputs in `fuzz/seeds` |
 
-A failure leaves its input in `target/fuzz/artifacts/<target>/`; `cargo +nightly
-fuzz run <target> <file>` replays it. Once the parser is fixed, commit the input
-to `fuzz/seeds/<target>/`, which every run replays. CI's `fuzz` job runs every
-target for 30 seconds, and the `Fuzz` workflow nightly for 20 minutes each, on a
-corpus it keeps between nights.
+A failure leaves its input in `target/fuzz/artifacts/<target>/`, and this replays
+it (`--target`, because a prebuilt cargo-fuzz otherwise builds for musl, where
+AddressSanitizer cannot link):
+
+```sh
+cargo +nightly fuzz run --target "$(rustc -vV | sed -n 's/^host: //p')" <target> <file>
+```
+
+Once the parser is fixed, commit the input to `fuzz/seeds/<target>/`, which every
+run replays. CI's `fuzz` job runs every target for 30 seconds, and the `Fuzz`
+workflow nightly for 20 minutes each, on a corpus it keeps between nights.
 
 Deploying it for real — packages, submodules, the service user, directories,
 config, auth bootstrap, ulimits, and the drills worth running once before you
