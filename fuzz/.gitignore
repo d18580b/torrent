@@ -1,0 +1,7 @@
+# Where a bare `cargo fuzz run` or `cargo fuzz coverage` writes; `mise run
+# fuzz` keeps all of it under the repository's target/fuzz instead. Inputs
+# worth keeping go in seeds/.
+/target
+/corpus
+/artifacts
+/coverage
