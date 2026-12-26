@@ -288,10 +288,20 @@ jobs:
       - if: steps.asan-cache.outputs.cache-hit == 'true'
         run: git submodule update --init --depth 1 vendor/libtorrent
 
+      # For the lifecycle suite's failing-disk tests, which mount a FUSE
+      # filesystem in a namespace of their own (the integration job says more).
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       # test-shim's FFI suite, the unit tests of every crate that links
       # libtorrent, and test-lifecycle's real sessions, built on nightly with
       # -Zsanitizer=address against the instrumented libtorrent and shim.
       - run: mise run test-rust-asan
+        env:
+          TORRENTD_REQUIRE_USERNS: '1'
 
   fuzz:
     name: fuzz untrusted-input parsers (30 s each)
@@ -389,6 +399,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           system-deps: 'true'
+          # nftables for the daemon suite, as in the integration job.
+          extra-packages: nftables
           cache-prefix: cargo-arm64
 
       - uses: ./.github/actions/native-cache
@@ -397,6 +409,14 @@ jobs:
           # tests/shim.rs reads .torrent fixtures from the vendored corpus.
           fixtures: 'true'
 
+      # For the lifecycle and daemon suites' tests that mount a filesystem of
+      # their own, as in the integration job.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       # Each suite runs whatever the ones before it said, so one failure
       # hides none of the others.
       - run: mise run test
@@ -404,8 +424,12 @@ jobs:
         run: mise run test-shim
       - if: ${{ !cancelled() }}
         run: mise run test-lifecycle
+        env:
+          TORRENTD_REQUIRE_USERNS: '1'
       - if: ${{ !cancelled() }}
         run: mise run test-daemon
+        env:
+          TORRENTD_REQUIRE_USERNS: '1'
       - if: ${{ !cancelled() }}
         run: mise run test-torrentctl
 
