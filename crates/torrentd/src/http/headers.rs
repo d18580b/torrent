@@ -35,7 +35,8 @@ pub struct TraceContextHeaders {
 /// the `route` template (`<unmatched>` where none matched, as the request log
 /// lines say), the `status`, recorded once the response is formed, and the
 /// caller: `principal` (`session`, `token` or `anonymous`) and, for a static
-/// token, its configured `token_name` — never the token.
+/// token, its configured `token_name`, or, for a person an OpenID Connect
+/// provider signed in, their `sub` — never the token.
 ///
 /// A valid W3C `traceparent` (with its `tracestate`) on the request makes the
 /// span a child of the caller's, so the request joins the caller's trace; an
@@ -110,6 +111,7 @@ fn request_span(request: &http::Request, route: Option<&str>) -> tracing::Span {
         status = tracing::field::Empty,
         principal = tracing::field::Empty,
         token_name = tracing::field::Empty,
+        sub = tracing::field::Empty,
     )
 }
 

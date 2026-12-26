@@ -1006,3 +1006,45 @@ impl Msg {
         }
     }
 }
+
+/// A quit does not wait for a person who has yet to finish at the provider:
+/// whether the daemon has begun the sign-in or not, the wait ends at once,
+/// and nothing was minted that would need revoking.
+#[test]
+fn a_quit_ends_a_provider_sign_in_that_waits_for_the_person() {
+    let begun = json!({
+        "device_authorization_id": "d", "user_code": "ABCD-EFGH",
+        "verification_uri": "https://id.example/activate",
+        "verification_uri_complete": null, "interval_secs": 60,
+        "expires_at": "2126-01-01T00:00:00Z",
+    });
+    let daemon = testing::Recorder::start("200 OK", &begun.to_string());
+    let device = || Msg::Login(screens::login::Msg::Oidc(screens::login::oidc::Way::Device));
+    for quit_once_prompted in [false, true] {
+        let mut m = model_at(&daemon);
+        update(&mut m, Msg::SessionChecked(Err(unauthorized())));
+        let mut effects = update(&mut m, device());
+        // The daemon begins the sign-in; its answer is still to be applied.
+        let mut msgs = testing::run(std::mem::take(&mut effects));
+        assert_eq!(msgs.len(), 1);
+        if quit_once_prompted {
+            effects = update(&mut m, msgs.remove(0));
+            assert!(m.login.prompt.is_some(), "the person is asked to finish");
+        }
+        // Its toast is not what is under test.
+        drop(update(&mut m, Msg::Quit));
+        assert!(!m.quit, "waits for the answer, which comes at once");
+        for msg in msgs {
+            effects.extend(update(&mut m, msg));
+        }
+        for msg in testing::run(effects) {
+            assert!(update(&mut m, msg).is_empty(), "nothing to revoke");
+        }
+        assert!(m.quit, "prompted: {quit_once_prompted}");
+        assert!(!m.minted);
+        assert_eq!(m.exit_notice, None);
+    }
+    assert!(!daemon
+        .lines()
+        .contains(&"POST /v1/oidc/sessions".to_owned()));
+}

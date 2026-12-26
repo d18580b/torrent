@@ -484,7 +484,10 @@ TORRENTCTL_TOKEN=tdp_... torrentctl --url http://127.0.0.1:8080
 A port-forward reaches the API over the pod's loopback, so it works with the
 kill switch on and is not subject to the NetworkPolicy. Through the Ingress
 instead, `torrentctl --url https://torrentd.example.com`. Without a token it
-asks for the operator password ([README, Operator client](../README.md#operator-client)).
+asks for the operator password, or signs you in with the daemon's OpenID
+Connect provider where `[auth.oidc]` sets one, which is the only way left with
+`password_sign_in = false`
+([README, Operator client](../README.md#operator-client)).
 
 **Changing the config.** The chart turns on `config_watch` unless
 `config.settings` sets it, and mounts the config Secret as a directory, so a

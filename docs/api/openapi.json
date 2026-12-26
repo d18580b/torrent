@@ -1581,6 +1581,256 @@
         ]
       }
     },
+    "/v1/sign-in": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "List the ways to sign in.",
+        "description": "Needs no credential, so a client can ask before it has one. Where\nauthentication is disabled there is nothing to sign in to, and every way\nis off. The provider is not contacted, so one that is down is still\nlisted.",
+        "operationId": "get_sign_in",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "headers": {
+              "X-Request-Id": {
+                "description": "The identifier this request is correlated by",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "traceparent": {
+                "description": "The W3C trace context of the span this request ran in\n(`00-<trace id>-<span id>-<flags>`): the trace a log line or an\nexported span of this request is found under. Absent only where the\ndaemon has no trace context to give.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-store"
+                    }
+                  }
+                }
+              },
+              "Referrer-Policy": {
+                "description": "A request this response causes carries no `Referer`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-referrer"
+                    }
+                  }
+                }
+              },
+              "X-Content-Type-Options": {
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "nosniff"
+                    }
+                  }
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInMethods"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oidc/device-authorizations": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Begin signing in on another device.",
+        "description": "The device authorization grant (RFC 8628), for a client with no browser.\nShow the person `verification_uri` and `user_code`, then call\n`POST /v1/oidc/sessions` every `interval_secs` until it answers something\nother than `409 sign-in-pending`. Throttled with\n`POST /v1/oidc/authorizations`.",
+        "operationId": "start_oidc_device_authorization",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "headers": {
+              "X-Request-Id": {
+                "description": "The identifier this request is correlated by",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "traceparent": {
+                "description": "The W3C trace context of the span this request ran in\n(`00-<trace id>-<span id>-<flags>`): the trace a log line or an\nexported span of this request is found under. Absent only where the\ndaemon has no trace context to give.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-store"
+                    }
+                  }
+                }
+              },
+              "Referrer-Policy": {
+                "description": "A request this response causes carries no `Referer`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-referrer"
+                    }
+                  }
+                }
+              },
+              "X-Content-Type-Options": {
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "nosniff"
+                    }
+                  }
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcDeviceAuthorization"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The provider offers no device sign-in; OpenID Connect sign-in is not configured",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#device-sign-in-unsupported"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#oidc-not-configured"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many login attempts",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0.0,
+                  "format": "uint64"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#login-throttled"
+                        },
+                        "retry_after_secs": {
+                          "type": "integer",
+                          "minimum": 0.0,
+                          "format": "uint64"
+                        }
+                      },
+                      "required": [
+                        "retry_after_secs"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The identity provider is unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#identity-provider-unavailable"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/torrents": {
       "get": {
         "tags": [
@@ -10288,6 +10538,28 @@
               }
             }
           },
+          "403": {
+            "description": "Password sign-in is off",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#password-sign-in-disabled"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
           "429": {
             "description": "Too many login attempts",
             "headers": {
@@ -10323,6 +10595,943 @@
                       "required": [
                         "retry_after_secs"
                       ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "the handler did not finish within the configured limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oidc/authorizations": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Begin signing in with a browser.",
+        "description": "The authorization code flow with PKCE. Listen on `redirect_uri`, open\n`authorization_url` in the person's browser, and give the `code` and\n`state` the redirect brings to `POST /v1/oidc/sessions`. The daemon keeps\nthe PKCE verifier and checks the nonce itself. Beginning is throttled per\nclient and daemon-wide, apart from the password's throttle.",
+        "operationId": "start_oidc_authorization",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartOidcAuthorization"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Payload Too Large; the request body exceeds the configured limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported Media Type",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity; The request is invalid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "about:blank"
+                            },
+                            "errors": {
+                              "items": {
+                                "properties": {
+                                  "pointer": {
+                                    "type": "string",
+                                    "format": "json-pointer"
+                                  },
+                                  "detail": {
+                                    "type": "string"
+                                  }
+                                },
+                                "type": "object",
+                                "required": [
+                                  "pointer",
+                                  "detail"
+                                ]
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "errors"
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#validation-failed"
+                            },
+                            "errors": {
+                              "items": {
+                                "$ref": "#/components/schemas/Violation"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "errors"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "OK",
+            "headers": {
+              "X-Request-Id": {
+                "description": "The identifier this request is correlated by",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "traceparent": {
+                "description": "The W3C trace context of the span this request ran in\n(`00-<trace id>-<span id>-<flags>`): the trace a log line or an\nexported span of this request is found under. Absent only where the\ndaemon has no trace context to give.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-store"
+                    }
+                  }
+                }
+              },
+              "Referrer-Policy": {
+                "description": "A request this response causes carries no `Referer`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-referrer"
+                    }
+                  }
+                }
+              },
+              "X-Content-Type-Options": {
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "nosniff"
+                    }
+                  }
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcAuthorization"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OpenID Connect sign-in is not configured",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#oidc-not-configured"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many login attempts",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again.",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0.0,
+                  "format": "uint64"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#login-throttled"
+                        },
+                        "retry_after_secs": {
+                          "type": "integer",
+                          "minimum": 0.0,
+                          "format": "uint64"
+                        }
+                      },
+                      "required": [
+                        "retry_after_secs"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The identity provider is unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#identity-provider-unavailable"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "the handler did not finish within the configured limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oidc/sessions": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Exchange a finished provider sign-in for a session token.",
+        "description": "The token carries the scopes `[auth.oidc] roles` maps the person's roles\nto, and expires after `[auth.oidc] session_ttl_secs` (`GET /v1/sign-in`\nreports it). A person none of whose roles is mapped gets\n`403 no-mapped-role` and no session.",
+        "operationId": "create_oidc_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateOidcSession"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Payload Too Large; the request body exceeds the configured limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported Media Type",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        },
+                        "errors": {
+                          "items": {
+                            "properties": {
+                              "pointer": {
+                                "type": "string",
+                                "format": "json-pointer"
+                              },
+                              "detail": {
+                                "type": "string"
+                              }
+                            },
+                            "type": "object",
+                            "required": [
+                              "pointer",
+                              "detail"
+                            ]
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "the resource was created",
+            "headers": {
+              "Location": {
+                "description": "Where the created resource lives",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-Id": {
+                "description": "The identifier this request is correlated by",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "traceparent": {
+                "description": "The W3C trace context of the span this request ran in\n(`00-<trace id>-<span id>-<flags>`): the trace a log line or an\nexported span of this request is found under. Absent only where the\ndaemon has no trace context to give.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-store"
+                    }
+                  }
+                }
+              },
+              "Referrer-Policy": {
+                "description": "A request this response causes carries no `Referer`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-referrer"
+                    }
+                  }
+                }
+              },
+              "X-Content-Type-Options": {
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "nosniff"
+                    }
+                  }
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionGrant"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OpenID Connect sign-in is not configured; The sign-in is not finished",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#oidc-not-configured"
+                            }
+                          }
+                        }
+                      ],
+                      "title": "OpenID Connect sign-in is not configured"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#sign-in-pending"
+                            },
+                            "retry_after_secs": {
+                              "type": "integer",
+                              "minimum": 0.0,
+                              "format": "uint64"
+                            }
+                          },
+                          "required": [
+                            "retry_after_secs"
+                          ]
+                        }
+                      ],
+                      "title": "The sign-in is not finished"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such sign-in",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#sign-in-not-found"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The sign-in was refused; No role grants access",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#oidc-sign-in-refused"
+                            }
+                          }
+                        }
+                      ],
+                      "title": "The sign-in was refused"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#no-mapped-role"
+                            }
+                          }
+                        }
+                      ],
+                      "title": "No role grants access"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The identity provider is unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#identity-provider-unavailable"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "the handler did not finish within the configured limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oidc/backchannel-logout": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "End the sessions a provider's logout token names.",
+        "description": "OpenID Connect Back-Channel Logout, for the provider to call: register\nthis URL as the client's back-channel logout URI. It ends every session of\nthe person the token names, or, for a token naming only a provider session\n(`sid`), those begun in it, and closes their event streams within a\nsecond or so. The token's signature is the credential. Answers `200` whether or\nnot a session was left to end.",
+        "operationId": "end_oidc_sessions",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/EndOidcSessions"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "400": {
+            "description": "Bad Request; The logout token was refused",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "about:blank"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#logout-token-refused"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Payload Too Large; the request body exceeds the configured limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported Media Type",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        },
+                        "errors": {
+                          "items": {
+                            "properties": {
+                              "pointer": {
+                                "type": "string",
+                                "format": "json-pointer"
+                              },
+                              "detail": {
+                                "type": "string"
+                              }
+                            },
+                            "type": "object",
+                            "required": [
+                              "pointer",
+                              "detail"
+                            ]
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "errors"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "the request succeeded, and the response has no body",
+            "headers": {
+              "X-Request-Id": {
+                "description": "The identifier this request is correlated by",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "traceparent": {
+                "description": "The W3C trace context of the span this request ran in\n(`00-<trace id>-<span id>-<flags>`): the trace a log line or an\nexported span of this request is found under. Absent only where the\ndaemon has no trace context to give.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-store"
+                    }
+                  }
+                }
+              },
+              "Referrer-Policy": {
+                "description": "A request this response causes carries no `Referer`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-referrer"
+                    }
+                  }
+                }
+              },
+              "X-Content-Type-Options": {
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "nosniff"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Back-channel logout is not configured",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#backchannel-logout-not-configured"
+                        }
+                      }
                     }
                   ]
                 }
@@ -12664,7 +13873,7 @@
             ],
             "minimum": 0.0,
             "format": "uint64",
-            "description": "Lifetime of a session token from `POST /v1/sessions`, in seconds.\n`null` when authentication is disabled."
+            "description": "Lifetime of a session token from `POST /v1/sessions`, in seconds. One\nfrom `POST /v1/oidc/sessions` has its own, which `GET /v1/sign-in`\nreports. `null` when authentication is disabled."
           }
         },
         "type": "object",
@@ -12860,7 +14069,7 @@
         "properties": {
           "kind": {
             "$ref": "#/components/schemas/PrincipalKind",
-            "description": "`session` for a token from `POST /v1/sessions`, `token` for a static\ntoken from the config, `anonymous` when authentication is disabled."
+            "description": "`session` for a token from `POST /v1/sessions` or\n`POST /v1/oidc/sessions`, `token` for a static\ntoken from the config, `anonymous` when authentication is disabled."
           },
           "name": {
             "type": [
@@ -12868,6 +14077,13 @@
               "null"
             ],
             "description": "The static token's configured name; `null` for any other kind."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's `sub` for the person an OpenID Connect sign-in\nidentified; `null` for any other credential."
           },
           "scopes": {
             "items": {
@@ -12891,6 +14107,93 @@
           "scopes"
         ],
         "description": "Who the presented credential is."
+      },
+      "OidcSignIn": {
+        "properties": {
+          "issuer": {
+            "type": "string",
+            "description": "The provider's issuer URL."
+          },
+          "session_ttl_secs": {
+            "type": "integer",
+            "minimum": 0.0,
+            "format": "uint64",
+            "description": "Lifetime of a session token from `POST /v1/oidc/sessions`, in seconds."
+          }
+        },
+        "type": "object",
+        "required": [
+          "issuer",
+          "session_ttl_secs"
+        ],
+        "description": "Sign-in with an OpenID Connect provider."
+      },
+      "SignInMethods": {
+        "properties": {
+          "password": {
+            "type": "boolean",
+            "description": "Whether `POST /v1/sessions` exchanges the operator password."
+          },
+          "oidc": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OidcSignIn"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sign-in with an OpenID Connect provider; `null` where it is not\nconfigured."
+          }
+        },
+        "type": "object",
+        "required": [
+          "password"
+        ],
+        "description": "The ways to sign in that this daemon has on."
+      },
+      "OidcDeviceAuthorization": {
+        "properties": {
+          "device_authorization_id": {
+            "type": "string",
+            "description": "Names this sign-in to `POST /v1/oidc/sessions`."
+          },
+          "user_code": {
+            "type": "string",
+            "description": "The code the person enters at `verification_uri`."
+          },
+          "verification_uri": {
+            "type": "string",
+            "description": "The provider's page to open."
+          },
+          "verification_uri_complete": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The same page with the code filled in; `null` where the provider\noffers none."
+          },
+          "interval_secs": {
+            "type": "integer",
+            "minimum": 0.0,
+            "format": "uint64",
+            "description": "Seconds to wait between calls of `POST /v1/oidc/sessions`."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When this sign-in can no longer be finished."
+          }
+        },
+        "type": "object",
+        "required": [
+          "device_authorization_id",
+          "user_code",
+          "verification_uri",
+          "interval_secs",
+          "expires_at"
+        ],
+        "description": "A sign-in to finish on any device with a browser."
       },
       "TorrentPhase": {
         "type": "string",
@@ -14334,7 +15637,7 @@
               "$ref": "#/components/schemas/Scope"
             },
             "type": "array",
-            "description": "What the token may do: `read` and `write`, never `metrics`."
+            "description": "What the token may do: `read` and `write` for the operator password,\nand what the person's roles map to for `POST /v1/oidc/sessions`."
           },
           "expires_at": {
             "type": "string",
@@ -14350,6 +15653,118 @@
           "expires_at"
         ],
         "description": "A newly issued session token."
+      },
+      "StartOidcAuthorization": {
+        "properties": {
+          "redirect_uri": {
+            "type": "string",
+            "description": "The client's own listener: `http` on `127.0.0.1` or `[::1]`, with a\nport, and no query or fragment. The provider must allow it for the\ndaemon's client (RFC 8252 has it ignore the port)."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "redirect_uri"
+        ],
+        "description": "Where the provider's redirect is to bring the authorization code."
+      },
+      "OidcAuthorization": {
+        "properties": {
+          "authorization_id": {
+            "type": "string",
+            "description": "Names this sign-in to `POST /v1/oidc/sessions`."
+          },
+          "authorization_url": {
+            "type": "string",
+            "description": "The provider's page to open in the person's browser."
+          },
+          "state": {
+            "type": "string",
+            "description": "The `state` the redirect carries. A redirect carrying another is not\nthis sign-in's."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When this sign-in can no longer be finished."
+          }
+        },
+        "type": "object",
+        "required": [
+          "authorization_id",
+          "authorization_url",
+          "state",
+          "expires_at"
+        ],
+        "description": "A sign-in to finish in a browser."
+      },
+      "CreateOidcSession": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "code"
+              },
+              "authorization_id": {
+                "type": "string",
+                "description": "The sign-in's `authorization_id`."
+              },
+              "code": {
+                "type": "string",
+                "description": "The redirect's `code`."
+              },
+              "state": {
+                "type": "string",
+                "description": "The redirect's `state`."
+              }
+            },
+            "additionalProperties": false,
+            "type": "object",
+            "required": [
+              "kind",
+              "authorization_id",
+              "code",
+              "state"
+            ],
+            "description": "One begun by `POST /v1/oidc/authorizations`, whose redirect arrived.\nIt can be tried once, whatever the outcome."
+          },
+          {
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "device"
+              },
+              "device_authorization_id": {
+                "type": "string",
+                "description": "The sign-in's `device_authorization_id`."
+              }
+            },
+            "additionalProperties": false,
+            "type": "object",
+            "required": [
+              "kind",
+              "device_authorization_id"
+            ],
+            "description": "One begun by `POST /v1/oidc/device-authorizations`."
+          }
+        ],
+        "description": "The sign-in to finish, tagged by `kind`.",
+        "discriminator": {
+          "propertyName": "kind"
+        }
+      },
+      "EndOidcSessions": {
+        "properties": {
+          "logout_token": {
+            "type": "string",
+            "description": "The provider's signed logout token."
+          }
+        },
+        "type": "object",
+        "required": [
+          "logout_token"
+        ],
+        "description": "A provider's logout request."
       },
       "UploadLimit": {
         "properties": {
@@ -14812,7 +16227,7 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An opaque token in `Authorization: Bearer <token>`. Static tokens (`tdp_…`) come from `torrentd new-token` and carry the scopes the config grants them; session tokens (`tds_…`) come from `POST /v1/sessions` and carry `read` and `write`. Scopes: `read` for every safe operation, `write` for every operation that changes state (it implies `read`), `metrics` for `GET /metrics` only."
+        "description": "An opaque token in `Authorization: Bearer <token>`. Static tokens (`tdp_…`) come from `torrentd new-token` and carry the scopes the config grants them; session tokens (`tds_…`) come from `POST /v1/sessions` and carry `read` and `write`, or from `POST /v1/oidc/sessions` and carry the scopes the person's roles map to. Scopes: `read` for every safe operation, `write` for every operation that changes state (it implies `read`), `metrics` for `GET /metrics` only."
       }
     }
   },
@@ -14827,7 +16242,7 @@
     },
     {
       "name": "sessions",
-      "description": "Exchanging the operator password for a session token, inspecting the presented credential, and revoking a session."
+      "description": "Signing in for a session token, with the operator password or an OpenID Connect provider, inspecting the presented credential, and ending a session."
     },
     {
       "name": "torrents",

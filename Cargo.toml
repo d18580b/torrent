@@ -73,6 +73,12 @@ futures-util = "0.3"
 argon2 = "0.6"
 rand = "0.10"
 sha2 = "0.11"
+# ID and logout tokens (`auth::oidc`), verified with aws-lc-rs, the provider
+# reqwest's rustls already builds. No default features: `use_pem` parses keys
+# in a format an issuer's JWKS never carries.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+# Generates the mock provider's signing keys in tests, so none is committed.
+aws-lc-rs = "1"
 
 # Pool index
 rusqlite = { version = "0.43", features = ["bundled"] }

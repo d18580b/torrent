@@ -29,6 +29,7 @@ async fn every_declared_response_is_exercised() {
     let cov = Coverage::new();
     super::server::scenarios(&cov).await;
     super::sessions::scenarios(&cov).await;
+    super::oidc::scenarios(&cov).await;
     super::torrents::scenarios(&cov).await;
     super::profiles::scenarios(&cov).await;
     super::pool::scenarios(&cov).await;

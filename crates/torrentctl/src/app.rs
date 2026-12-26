@@ -83,7 +83,7 @@ pub enum Session {
         /// outside it, and every refusal is counted by the daemon.
         refused: Option<Refusal>,
     },
-    /// The daemon wants a password.
+    /// The daemon wants a sign-in.
     SignedOut,
     /// Signed in, or authentication is disabled.
     SignedIn {
@@ -125,7 +125,7 @@ pub struct Model {
     pub tab: Tab,
     pub session: Session,
     /// Whether the credential in use is a session token this client minted
-    /// from the password, and so revokes on the way out.
+    /// by signing in, and so revokes on the way out.
     pub minted: bool,
     /// The user asked to quit and the client is finishing up first: revoking
     /// a minted token, or waiting for an in-flight sign-in to answer so the
@@ -176,7 +176,7 @@ pub enum Msg {
     LiveChanged(Live),
     /// The answer to "who am I": the server's description and the principal.
     SessionChecked(Result<(types::ServerInfo, types::Principal), Failure>),
-    /// A password sign-in produced this API handle.
+    /// A sign-in produced this API handle.
     SignedIn(Api),
     /// A request came back `401`: the credential is gone.
     SignedOut(Failure),
@@ -365,7 +365,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
                 // sign-in is simply what comes next, not an error.
                 model.session = Session::SignedOut;
             }
-            Vec::new()
+            vec![screens::login::load(&model.api)]
         }
         Msg::SessionChecked(Err(failure)) => {
             // Not a refusal: the daemon is down, or answered something else.
@@ -446,7 +446,9 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
                 vec![revoke(&model.api, true)]
             } else if model.login.busy {
                 // A sign-in is in flight: its token is revoked when it lands
-                // (see `Msg::Login`), not left live on the daemon.
+                // (see `Msg::Login`), not left live on the daemon. One still
+                // waiting for the person ends here, and answers at once.
+                model.login.cancel();
                 vec![Effect::toast(Toast::info(
                     "finishing sign-in to revoke it; Esc again to quit now",
                 ))]
