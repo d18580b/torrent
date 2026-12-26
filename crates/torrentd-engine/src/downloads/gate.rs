@@ -108,8 +108,19 @@ fn apply(engine: &dyn TorrentEngine, state: &StateMap, h: TorrentHandle, d: &Dow
         );
     }
     let now = state.update_download(&d.profile_id, h, |d| {
-        if gate != Gate::Open {
-            d.held |= matches!(told, Some(Ok(())));
+        match (gate, &told) {
+            // Tried again by the next call.
+            (_, Some(Err(_))) => {}
+            (Gate::Open, _) => {
+                // One it does not restart is left to what stopped it, which
+                // may start it at any time: it is no longer the gate's.
+                d.reopened |= told.is_some();
+                d.held = false;
+            }
+            (Gate::Off | Gate::Held(_), _) => {
+                d.held = true;
+                d.reopened = false;
+            }
         }
         if gate == Gate::Held(Hold::DirMissing) {
             // Its last writes may have gone with the disk, or under the mount

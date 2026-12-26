@@ -125,10 +125,11 @@ pub struct Download {
     /// passed a piece's hash from memory before its write failed, and counts
     /// it, so the payload is checked before the torrent may complete.
     pub recheck: bool,
-    /// Its profile's gate put it in upload mode, and no status has shown it
-    /// out of it since the gate opened: one that shows upload mode may be
-    /// from before that.
+    /// Its profile's gate put it in upload mode, and has not let it out.
     pub held: bool,
+    /// The gate let it out, and no status has shown it out yet: one that
+    /// shows upload mode may be from before.
+    pub reopened: bool,
 }
 
 impl Download {
@@ -141,6 +142,7 @@ impl Download {
             stopped: None,
             recheck: false,
             held: false,
+            reopened: false,
         }
     }
 
@@ -369,10 +371,10 @@ pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &Handle
     let running = s.state == 3 && !flags.contains(TorrentFlags::PAUSED) && !s.has_error;
     let open = ctx.state.download_gate(&ctx.profile_id) == Gate::Open;
 
-    if d.held && open && !upload_mode {
-        d.held = false;
+    if d.reopened && !upload_mode {
+        d.reopened = false;
         ctx.state
-            .update_download(&ctx.profile_id, h, |d| d.held = false);
+            .update_download(&ctx.profile_id, h, |d| d.reopened = false);
     }
     if s.is_finished && matches!(s.state, 4 | 5) {
         complete(h, ctx);
@@ -385,7 +387,14 @@ pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &Handle
         // status without it is of a torrent restarted since.
         ctx.state
             .update_download(&ctx.profile_id, h, |d| d.stopped = None);
-    } else if d.is_taking() && open && !d.held && running && upload_mode && !forbidden {
+    } else if d.is_taking()
+        && open
+        && !d.held
+        && !d.reopened
+        && running
+        && upload_mode
+        && !forbidden
+    {
         // Upload mode nobody here set: the failed write's alert was lost.
         // Left alone, nothing would ever restart it.
         ctx.state.update_download(&ctx.profile_id, h, |d| {

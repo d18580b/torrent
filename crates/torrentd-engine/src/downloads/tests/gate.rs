@@ -129,6 +129,31 @@ fn a_stop_or_a_restart_that_failed_is_tried_again() {
     assert_eq!(w.told(), [false, false, true, true]);
 }
 
+/// A gate that closes again before any status shows the restart stops the
+/// download again: the disk went twice within one status interval. So does
+/// one that closes after the retry restarted a download the gate had held.
+#[test]
+fn a_gate_that_closes_before_the_next_status_stops_the_download_again() {
+    let w = World::new();
+    let h = w.add(1);
+    for _ in 0..2 {
+        w.gate(HELD[1]);
+        assert_eq!(w.last_set(), Some(false));
+        w.gate(Gate::Open);
+        assert_eq!(w.last_set(), Some(true));
+        w.gate(Gate::Open);
+    }
+    assert_eq!(w.told(), [false, true, false, true], "each said once");
+
+    w.status(h, 3, TorrentFlags::empty());
+    w.file_error(h, libc::EDQUOT, "file_write");
+    w.gate(HELD[0]);
+    w.gate(Gate::Open);
+    drive(&*w.mock, &w.state, &p(), h, true).unwrap();
+    w.gate(HELD[1]);
+    assert_eq!(w.last_set(), Some(false));
+}
+
 /// Only its own profile's downloads follow a gate, and one a failed write
 /// stopped is left to the retry when it opens.
 #[test]
