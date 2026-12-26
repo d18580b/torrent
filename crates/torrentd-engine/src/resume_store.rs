@@ -46,10 +46,12 @@ use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
+use crate::batch_writer::record;
 use crate::batch_writer::remove_if_present;
 use crate::batch_writer::sync_dir;
 use crate::batch_writer::write_atomic;
 use crate::batch_writer::BatchWriter;
+use crate::batch_writer::Step;
 use crate::batch_writer::WriteErrorHook;
 use crate::profile::ProfileId;
 
@@ -86,6 +88,110 @@ impl<T> From<Scan<T>> for Listing {
             names: scan.entries.into_iter().map(|(ih, _)| ih).collect(),
             unreadable: scan.unreadable,
         }
+    }
+}
+
+/// Why [`Payload::sync`] did not flush a payload.
+#[derive(Debug, Error)]
+pub enum PayloadSyncError {
+    /// Something could not be opened or listed. No flush failed, so what is on
+    /// its way to the disk still is, and a later sync can vouch for it.
+    #[error(transparent)]
+    Unreached(std::io::Error),
+    /// A flush failed. The kernel says so once and then counts the lost pages
+    /// clean, so no later sync can vouch for this payload.
+    #[error(transparent)]
+    Lost(std::io::Error),
+}
+
+impl From<PayloadSyncError> for std::io::Error {
+    fn from(e: PayloadSyncError) -> Self {
+        match e {
+            PayloadSyncError::Unreached(e) | PayloadSyncError::Lost(e) => e,
+        }
+    }
+}
+
+/// The files a torrent's resume data makes claims about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Payload {
+    save_path: PathBuf,
+    files: Vec<PathBuf>,
+    /// The save path may not have been made yet.
+    unmade: bool,
+}
+
+impl Payload {
+    /// The torrent's `files`, relative to `save_path`.
+    pub fn new<F: Into<PathBuf>>(
+        save_path: impl Into<PathBuf>,
+        files: impl IntoIterator<Item = F>,
+    ) -> Self {
+        Self {
+            save_path: save_path.into(),
+            files: files.into_iter().map(Into::into).collect(),
+            unmade: false,
+        }
+    }
+
+    /// The payload of a torrent that has nothing: libtorrent makes the save
+    /// path at its first write, so one that is missing holds nothing to flush.
+    pub fn or_unmade(mut self) -> Self {
+        self.unmade = true;
+        self
+    }
+
+    /// Flush every file that exists, the part files in the save path, and the
+    /// directories that name them. libtorrent keeps a deselected file's share
+    /// of a piece in `.<hash>.parts`, under a hash only it knows for a hybrid
+    /// torrent, so every one of them is flushed.
+    ///
+    /// A file that is not there holds no piece to flush: libtorrent looks for
+    /// it when the resume data is loaded. A save path that is not there is an
+    /// error, unless [`Payload::or_unmade`] allows for it, since nothing can be
+    /// said of what it held; it may be being moved, or not made yet, so it is
+    /// no [`PayloadSyncError::Lost`] one.
+    pub fn sync(&self) -> Result<(), PayloadSyncError> {
+        let mut paths: Vec<PathBuf> = self.files.iter().map(|f| self.save_path.join(f)).collect();
+        let entries = match fs::read_dir(&self.save_path) {
+            Err(e) if self.unmade && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            entries => entries.map_err(PayloadSyncError::Unreached)?,
+        };
+        for entry in entries {
+            let name = entry.map_err(PayloadSyncError::Unreached)?.file_name();
+            let bytes = name.as_encoded_bytes();
+            if bytes.starts_with(b".") && bytes.ends_with(b".parts") {
+                paths.push(self.save_path.join(name));
+            }
+        }
+        let mut dirs = std::collections::BTreeSet::new();
+        for path in &paths {
+            if !sync_if_present(path)? {
+                continue;
+            }
+            for dir in path.ancestors().skip(1) {
+                if !dir.starts_with(&self.save_path) || !dirs.insert(dir.to_path_buf()) {
+                    break;
+                }
+            }
+        }
+        for dir in &dirs {
+            sync_if_present(dir)?;
+        }
+        Ok(())
+    }
+}
+
+/// `fsync` the file or directory at `path`; `false` where there is none.
+fn sync_if_present(path: &Path) -> Result<bool, PayloadSyncError> {
+    match fs::File::open(path) {
+        Ok(f) => {
+            f.sync_all().map_err(PayloadSyncError::Lost)?;
+            record(|| Step::SyncFile(path.to_path_buf()));
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(PayloadSyncError::Unreached(e)),
     }
 }
 
@@ -153,6 +259,25 @@ pub trait ResumeStore: Send + Sync + std::fmt::Debug {
         data: &[u8],
     ) -> Result<(), ResumeStoreError> {
         self.write(profile, ih, data)
+    }
+
+    /// [`ResumeStore::write_batched`], flushing `payload` first: the payload
+    /// `data` claims the torrent has. Where that fails, `data` is not written.
+    fn write_batched_after(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        data: &[u8],
+        payload: Payload,
+    ) -> Result<(), ResumeStoreError> {
+        payload.sync().map_err(std::io::Error::from)?;
+        self.write_batched(profile, ih, data)
+    }
+
+    /// Whether a batched write for `(profile, ih)` was accepted and has not
+    /// been performed, or refused, yet.
+    fn write_pending(&self, _profile: &ProfileId, _ih: &InfoHash) -> bool {
+        false
     }
 
     /// Return once every batched write accepted so far is durable.
@@ -494,6 +619,26 @@ impl PartitionedDir {
         }
     }
 
+    /// [`PartitionedDir::write_batched`], once `payload` is flushed.
+    pub(crate) fn write_batched_after(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        data: &[u8],
+        payload: Payload,
+    ) -> std::io::Result<()> {
+        match &self.writer {
+            Some(w) => {
+                w.enqueue_after(self.path_for(profile, ih), profile, ih, data, payload);
+                Ok(())
+            }
+            None => {
+                payload.sync()?;
+                self.write(profile, ih, data)
+            }
+        }
+    }
+
     pub(crate) fn flush(&self) {
         if let Some(w) = &self.writer {
             w.flush();
@@ -627,6 +772,24 @@ impl ResumeStore for FsResumeStore {
         data: &[u8],
     ) -> Result<(), ResumeStoreError> {
         Ok(self.resume.write_batched(profile, ih, data)?)
+    }
+
+    fn write_batched_after(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        data: &[u8],
+        payload: Payload,
+    ) -> Result<(), ResumeStoreError> {
+        Ok(self
+            .resume
+            .write_batched_after(profile, ih, data, payload)?)
+    }
+
+    fn write_pending(&self, profile: &ProfileId, ih: &InfoHash) -> bool {
+        self.resume
+            .pending(&self.resume.path_for(profile, ih))
+            .is_some()
     }
 
     fn flush(&self) {
