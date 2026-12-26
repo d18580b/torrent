@@ -1832,6 +1832,142 @@ fn a_failing_disk_that_recovers_is_seeded_by_the_retry() {
     disk.stop();
 }
 
+/// A download on a disk that is really full: it stops in a phase of its own,
+/// is asked about without being restarted while there is no room, and once
+/// there is takes the rest, is checked and completes.
+#[test]
+#[ignore = "real libtorrent + a full filesystem; run with --ignored"]
+fn a_download_on_a_full_disk_resumes_when_space_returns() {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use torrentd_engine as te;
+    use torrentd_engine::TorrentEngine;
+    use torrentd_engine::TorrentStore;
+
+    if !support::faultfs::in_mount_namespace("a_download_on_a_full_disk_resumes_when_space_returns")
+    {
+        return;
+    }
+    const LEN: usize = 4 << 20;
+    let data = support::payload(0x26, LEN);
+    let torrent = support::single_file_torrent("full-F", &data, PIECE_LEN);
+    let ih = libtorrent_safe::info_hash_from_torrent(&torrent).unwrap();
+    let mut settings = support::local_seed_settings();
+    settings.close_redundant_connections = Some(false);
+
+    let seed_dir = tempfile::tempdir().unwrap();
+    std::fs::write(seed_dir.path().join("full-F"), &data).unwrap();
+    let seed = Session::new(&settings).unwrap();
+    let seeding = seed
+        .add_torrent(AddParams::File {
+            bytes: torrent.clone(),
+            save_path: seed_dir.path().to_str().unwrap().to_owned(),
+            flags: TorrentFlags::SEED_MODE,
+            trackers: Vec::new(),
+        })
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let fs = support::faultfs::SmallFs::mount(dir.path().to_owned(), 2 * LEN);
+    let ballast = fs.fill();
+    let engine = Arc::new(te::RealEngine::new(&settings).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let addr = loop {
+        let listening = engine.pop_alerts().into_iter().find_map(|a| match a {
+            Alert::ListenSucceeded { endpoint, .. } => endpoint.parse::<SocketAddr>().ok(),
+            _ => None,
+        });
+        if let Some(addr) = listening.filter(|a| a.port() != 0) {
+            break addr;
+        }
+        assert!(Instant::now() < deadline, "the session listens");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let p = te::ProfileId::new("p");
+    let clock = Arc::new(SkippingClock::default());
+    let state = Arc::new(te::StateMap::new());
+    let torrents = Arc::new(te::MemoryTorrentStore::new());
+    let alerts = te::AlertLoopBuilder::new(
+        Arc::new(te::ProfileSource::new(vec![(
+            p.clone(),
+            Arc::clone(&engine) as Arc<dyn te::TorrentEngine>,
+        )])),
+        Arc::clone(&state),
+        Arc::new(te::MemoryResumeStore::new()),
+        Arc::clone(&torrents) as Arc<dyn TorrentStore>,
+        Arc::new(te::NoopSink),
+        Arc::clone(&clock) as Arc<dyn te::Clock>,
+    )
+    .spawn();
+    te::downloads::add(
+        &*engine,
+        &state,
+        &*torrents,
+        &p,
+        ih,
+        AddParams::File {
+            bytes: torrent,
+            save_path: dir.path().to_str().unwrap().to_owned(),
+            flags: TorrentFlags::UPLOAD_MODE,
+            trackers: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    // `skip` moves the clock on at each look, for what waits on a timer.
+    let until = |what: &str, skip: Duration, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out: {what}; {:?}",
+                state.get(&ih)
+            );
+            *clock.0.lock().unwrap() += skip;
+            seed.drain_alerts();
+            if seed.torrent_statuses().unwrap()[0].num_peers == 0 {
+                seed.connect_peer(seeding, addr).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let phase = || state.get(&ih).map(|st| st.phase);
+    let stopped = || {
+        let h = state.get(&ih)?.handle;
+        state.download(&p, h)?.stopped
+    };
+    // On a tmpfs the hash of a piece that was not written faults too, on the
+    // hole it left, and that read error pauses the torrent: the retry resumes
+    // it before it waits for room.
+    let full = || {
+        stopped() == Some(te::downloads::WriteStop::NoSpace)
+            && state
+                .get(&ih)
+                .is_some_and(|st| st.phase == te::TorrentPhase::DiskFull && !st.has_error)
+    };
+    until("the full disk stops it", Duration::from_secs(5), &full);
+
+    // Asked about again and again, and never restarted into a full disk.
+    for _ in 0..5 {
+        *clock.0.lock().unwrap() += Duration::from_secs(300);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(stopped(), Some(te::downloads::WriteStop::NoSpace));
+    }
+    until("it waits as a full disk", Duration::from_secs(5), &full);
+
+    std::fs::remove_file(ballast).unwrap();
+    until("it resumes and completes", Duration::from_secs(5), &|| {
+        !torrents.is_download(&p, &ih).unwrap()
+    });
+    assert_eq!(std::fs::read(dir.path().join("full-F")).unwrap(), data);
+    assert!(alerts.signal_shutdown(te::ShutdownReason::Test));
+    alerts.join().expect("the alert loop");
+    assert_eq!(phase(), Some(te::TorrentPhase::Seeding));
+    engine.close();
+}
+
 /// The HTTP API's per-torrent queries, through `RealEngine` against a real
 /// session: details, files and trackers for a seeded torrent with metadata,
 /// the metadata-less shape of a magnet, and `TorrentNotFound` once removed.
