@@ -506,6 +506,16 @@ groups:
         annotations:
           summary: "File errors ({{ $labels.op }}) in profile {{ $labels.profile_id }}; the journal names the torrent and file"
 
+      - alert: TorrentdDiskRetryGivenUp
+        # TorrentdDiskErrors resolves 15 minutes after the last file error,
+        # and a torrent the retry has given up on posts no more of them. This
+        # holds for as long as one is down.
+        expr: torrentd_disk_error_retry_given_up > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} torrents in profile {{ $labels.profile_id }} are down on a disk error the daemon no longer retries; repair the storage, then recheck and resume those the journal names as having outlasted every check that are still in phase disk_error (the phase alone also lists torrents still being retried, and the journal alone torrents since recovered or removed)"
+
       # ---- boot and persistence ----------------------------------------
       - alert: TorrentdBootLoadFailures
         expr: torrentd_boot_torrent_load_failures > 0

@@ -299,8 +299,11 @@ bool translate_alert(lt_session* s, const lt::alert* a, lt_alert_union& out) {
         out.payload.tracker_error.times_in_row = x->times_in_row;
         set_utf8_truncated(out.payload.tracker_error.tracker_url, LT_PATH_MAX,
                             x->tracker_url());
+        // failure_reason() is empty for a local error, a reply that is not a
+        // tracker's, and every UDP refusal; the code still says what failed.
+        std::string const reason = x->failure_reason();
         set_utf8_truncated(out.payload.tracker_error.message, LT_MSG_MAX,
-                            std::string(x->error_message()));
+                            reason.empty() ? x->error.message() : reason);
         fill_torrent_scope(out, s, x->handle);
         return true;
     }

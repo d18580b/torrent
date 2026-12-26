@@ -531,6 +531,12 @@ fn payload_of(name: &str) -> Vec<u8> {
 
 const FAILED: &str = "tracker announce failed";
 
+/// libtorrent's text for a refusal whose reason it does not have.
+const NO_REASON: &str = "tracker sent a failure message";
+
+/// A log line whose cause says nothing.
+const EMPTY_CAUSE: &str = "\"error.cause\":\"\"";
+
 /// A tracker slower than any healthy one, but inside libtorrent's receive
 /// timeout, is a working tracker: no failure, no retry, no log line.
 #[test]
@@ -629,6 +635,7 @@ fn malformed_replies_fail_the_announce_and_nothing_else() {
     for ((name, _), ih) in trackers.iter().zip(&hashes) {
         let message = daemon.wait_tracker(ih, "error", Duration::from_secs(40));
         assert!(!message.is_empty(), "{name}: the failure says why");
+        assert_ne!(message, NO_REASON, "{name}: the tracker refused nothing");
         daemon.assert_seeding(ih);
     }
     for ((name, tracker), ih) in trackers.iter().zip(&hashes) {
@@ -644,12 +651,14 @@ fn malformed_replies_fail_the_announce_and_nothing_else() {
         trackers.len(),
         "one line for each torrent's streak"
     );
+    assert_eq!(daemon.log_lines(EMPTY_CAUSE), 0, "each line says why");
     daemon.stop();
 }
 
 /// Announces over UDP: accepted, the seed's counters and events are what the
-/// tracker reads; refused, the API reports a failure with a message (not the
-/// tracker's own words, #842), and the announce is retried on the backoff.
+/// tracker reads; refused, the API and the log say the tracker sent a failure
+/// (its own words are lost inside libtorrent), and the announce is retried on
+/// the backoff.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
 fn a_udp_tracker_is_announced_to_and_its_refusal_reported() {
@@ -662,9 +671,14 @@ fn a_udp_tracker_is_announced_to_and_its_refusal_reported() {
     let refused = daemon.seed("udp-refused", &refuses.url());
     daemon.wait_tracker(&ih, "working", Duration::from_secs(20));
     let message = daemon.wait_tracker(&refused, "error", Duration::from_secs(20));
-    assert!(!message.is_empty(), "the refusal says something");
+    assert_eq!(message, NO_REASON);
     daemon.assert_retried(1, || refuses.announces());
     daemon.assert_one_line_for(2);
+    assert_eq!(
+        daemon.log_lines(&format!("\"error.cause\":\"{NO_REASON}\"")),
+        1,
+        "the line says why"
+    );
     daemon.assert_seeding(&refused);
 
     // Stopped with the daemon, after a peer has taken a block: the `stopped`
@@ -736,7 +750,7 @@ fn unregistered_torrents_at_scale_stay_seeding_within_the_log_bound() {
     });
     for ih in &hashes {
         let message = daemon.wait_tracker(ih, "error", Duration::from_secs(20));
-        assert!(!message.is_empty(), "{ih}: the refusal says something");
+        assert_eq!(message, "unregistered torrent", "{ih}");
         daemon.assert_seeding(ih);
     }
     let windows = daemon.log_lines("more tracker announces failed") + 1;

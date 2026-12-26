@@ -46,6 +46,17 @@ std::int64_t lt_time_to_unix(lt::time_point32 tp) {
     return static_cast<std::int64_t>(now_unix + (delta > 0 ? delta : 0));
 }
 
+// Why `ih`'s last announce failed. libtorrent keeps what the tracker said in
+// `message`; for errors::tracker_failure that is its own `failure reason`,
+// where the code's text says only that it sent one. For any other error the
+// text is libtorrent's or the HTTP status phrase, and the code says more. The
+// reason is empty where the tracker gave none, and for every UDP refusal:
+// libtorrent reads the packet's leading zero byte as the end of the string.
+std::string announce_failure_text(const lt::announce_infohash& ih) {
+    if (ih.last_error == lt::errors::tracker_failure && !ih.message.empty()) return ih.message;
+    return ih.last_error.message();
+}
+
 void fill_tracker_entry(lt_tracker_entry& out, const lt::announce_entry& ae) {
     copy_utf8_truncated(out.url, LT_PATH_MAX, ae.url);
     out.tier = ae.tier;
@@ -87,7 +98,7 @@ void fill_tracker_entry(lt_tracker_entry& out, const lt::announce_entry& ae) {
     if (msg_src) copy_utf8_truncated(out.message, LT_MSG_MAX, msg_src->message);
     // Another pair's error is not the tracker's while one pair works.
     auto const* err_src = working ? nullptr : best->last_error ? best : any_error;
-    if (err_src) copy_utf8_truncated(out.last_error, LT_MSG_MAX, err_src->last_error.message());
+    if (err_src) copy_utf8_truncated(out.last_error, LT_MSG_MAX, announce_failure_text(*err_src));
     out.next_announce = lt_time_to_unix(best->next_announce);
     out.scrape_complete = best->scrape_complete;
     out.scrape_incomplete = best->scrape_incomplete;

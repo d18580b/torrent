@@ -313,6 +313,7 @@ pub(super) fn run(
         }
         if now.saturating_duration_since(last_post_stats) >= POST_STATS_INTERVAL {
             source.post_stats_all();
+            publish_given_up_retries(&source, &state, &metrics);
             last_post_stats = now;
         }
         if now.saturating_duration_since(last_resume_save) >= RESUME_SAVE_INTERVAL {
@@ -338,6 +339,30 @@ pub(super) fn run(
         if was_empty {
             clock.sleep(POLL_IDLE_INTERVAL);
         }
+    }
+}
+
+/// Set each live profile's `disk_error_retry_given_up` to how many of its
+/// torrents are down until an operator rechecks them.
+///
+/// Counted afresh from the state map rather than kept in step by the handlers:
+/// a torrent stops being one through a status update, a recheck, a completed
+/// check or a removal, and a path that missed its decrement would leave the
+/// alert firing for good. The count walks every torrent, so it runs at the
+/// session-stats cadence and not on every iteration.
+pub(super) fn publish_given_up_retries(
+    source: &Arc<dyn AlertSource>,
+    state: &StateMap,
+    metrics: &Arc<dyn MetricsSink>,
+) {
+    let down = state.down_until_rechecked();
+    for profile in source.profiles() {
+        let count = down.get(&profile).copied().unwrap_or(0);
+        metrics.set_gauge(
+            "disk_error_retry_given_up",
+            count as f64,
+            &[("profile_id", profile.as_str())],
+        );
     }
 }
 
