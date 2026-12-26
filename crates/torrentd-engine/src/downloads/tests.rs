@@ -35,6 +35,16 @@ fn magnet(b: u8) -> (InfoHash, AddParams) {
     (ih, params)
 }
 
+fn file(index: u32, path: &str, size: u64, downloaded: u64) -> TorrentFile {
+    TorrentFile {
+        index,
+        path: path.into(),
+        size,
+        downloaded,
+        priority: 4,
+    }
+}
+
 fn p() -> ProfileId {
     ProfileId::new("p")
 }
@@ -101,22 +111,14 @@ impl World {
                 ..MockEngine::default_details()
             },
         );
-        self.mock.set_torrent_files(
-            h,
-            Some(vec![TorrentFile {
-                index: 0,
-                path: "f".into(),
-                size: SIZE,
-                downloaded: 0,
-                priority: 4,
-            }]),
-        );
         self.has(h, 0);
         h
     }
 
     /// The session has `done` bytes of `h`.
     fn has(&self, h: TorrentHandle, done: u64) {
+        self.mock
+            .set_torrent_files(h, Some(vec![file(0, "f", SIZE, done)]));
         self.mock.set_download_counters(
             h,
             DownloadCounters {
@@ -873,14 +875,42 @@ fn progress_is_saved_unless_it_may_claim_unwritten_payload() {
         ..MockEngine::default_details()
     };
     w.mock.set_torrent_details(h, details);
+    w.has(h, SIZE / 2);
     w.save_answered(h);
     assert!(!w.saved(h));
+    // Or it is not made yet, for a download that has nothing.
+    w.has(h, 0);
+    w.save_answered(h);
+    assert!(w.saved(h));
 
     // A torrent that is no download waits for nothing.
     let (_, params) = magnet(2);
     let h = w.mock.add_torrent(params).unwrap();
     w.track(h);
     w.save_answered(h);
+    assert!(w.saved(h));
+}
+
+/// libtorrent leaves pad files out of a torrent's done bytes and counts them
+/// in its size, so the two never meet for a torrent that has any.
+#[test]
+fn a_padded_torrent_that_has_every_piece_is_not_saved_before_its_writes() {
+    let w = World::new();
+    let h = w.add(1);
+    let details = TorrentDetails {
+        total_size: Some(2 * SIZE),
+        ..w.mock.torrent_details(h).unwrap()
+    };
+    w.mock.set_torrent_details(h, details);
+    let has = |f, pad| {
+        w.has(h, f);
+        let files = vec![file(0, "f", SIZE, f), file(1, ".pad/1", SIZE, pad)];
+        w.mock.set_torrent_files(h, Some(files));
+        w.save_answered(h);
+    };
+    has(SIZE, SIZE);
+    assert!(!w.saved(h));
+    has(SIZE / 2, 0);
     assert!(w.saved(h));
 }
 

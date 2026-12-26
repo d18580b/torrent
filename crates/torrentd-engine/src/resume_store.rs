@@ -91,6 +91,27 @@ impl<T> From<Scan<T>> for Listing {
     }
 }
 
+/// Why [`Payload::sync`] did not flush a payload.
+#[derive(Debug, Error)]
+pub enum PayloadSyncError {
+    /// Something could not be opened or listed. No flush failed, so what is on
+    /// its way to the disk still is, and a later sync can vouch for it.
+    #[error(transparent)]
+    Unreached(std::io::Error),
+    /// A flush failed. The kernel says so once and then counts the lost pages
+    /// clean, so no later sync can vouch for this payload.
+    #[error(transparent)]
+    Lost(std::io::Error),
+}
+
+impl From<PayloadSyncError> for std::io::Error {
+    fn from(e: PayloadSyncError) -> Self {
+        match e {
+            PayloadSyncError::Unreached(e) | PayloadSyncError::Lost(e) => e,
+        }
+    }
+}
+
 /// The files a torrent's resume data makes claims about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Payload {
@@ -117,11 +138,12 @@ impl Payload {
     ///
     /// A file that is not there holds no piece to flush: libtorrent looks for
     /// it when the resume data is loaded. A save path that is not there is an
-    /// error, since nothing can be said of what it held.
-    pub fn sync(&self) -> std::io::Result<()> {
+    /// error, since nothing can be said of what it held; it may be being
+    /// moved, or not made yet, so it is no [`PayloadSyncError::Lost`] one.
+    pub fn sync(&self) -> Result<(), PayloadSyncError> {
         let mut paths: Vec<PathBuf> = self.files.iter().map(|f| self.save_path.join(f)).collect();
-        for entry in fs::read_dir(&self.save_path)? {
-            let name = entry?.file_name();
+        for entry in fs::read_dir(&self.save_path).map_err(PayloadSyncError::Unreached)? {
+            let name = entry.map_err(PayloadSyncError::Unreached)?.file_name();
             let bytes = name.as_encoded_bytes();
             if bytes.starts_with(b".") && bytes.ends_with(b".parts") {
                 paths.push(self.save_path.join(name));
@@ -146,15 +168,15 @@ impl Payload {
 }
 
 /// `fsync` the file or directory at `path`; `false` where there is none.
-fn sync_if_present(path: &Path) -> std::io::Result<bool> {
+fn sync_if_present(path: &Path) -> Result<bool, PayloadSyncError> {
     match fs::File::open(path) {
         Ok(f) => {
-            f.sync_all()?;
+            f.sync_all().map_err(PayloadSyncError::Lost)?;
             record(|| Step::SyncFile(path.to_path_buf()));
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+        Err(e) => Err(PayloadSyncError::Unreached(e)),
     }
 }
 
@@ -233,7 +255,7 @@ pub trait ResumeStore: Send + Sync + std::fmt::Debug {
         data: &[u8],
         payload: Payload,
     ) -> Result<(), ResumeStoreError> {
-        payload.sync()?;
+        payload.sync().map_err(std::io::Error::from)?;
         self.write_batched(profile, ih, data)
     }
 

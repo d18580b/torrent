@@ -70,6 +70,7 @@ use tracing::warn;
 
 use crate::profile::ProfileId;
 use crate::resume_store::Payload;
+use crate::resume_store::PayloadSyncError;
 
 /// One durable-write step, as the tests see it. Every step that orders a
 /// write against a crash is recorded where it succeeds, so a test can assert
@@ -227,7 +228,8 @@ impl BatchWriter {
 
     /// [`BatchWriter::enqueue`], with `payload` flushed, on the writer's
     /// thread, before `data` is written. A flush that fails fails this write
-    /// and every later one for `path`, until it is deleted.
+    /// and every later one for `path`, until it is deleted; a payload that
+    /// could not be reached to be flushed fails this write alone.
     pub fn enqueue_after(
         &self,
         path: PathBuf,
@@ -641,8 +643,11 @@ fn sync_payload(shared: &Shared, path: &Path, payload: &Payload) -> io::Result<(
              torrent from what was saved before",
         ));
     }
-    payload.sync().inspect_err(|_| {
-        shared.payload_lost.lock().insert(path.to_path_buf());
+    payload.sync().map_err(|e| {
+        if matches!(e, PayloadSyncError::Lost(_)) {
+            shared.payload_lost.lock().insert(path.to_path_buf());
+        }
+        e.into()
     })
 }
 
@@ -1045,11 +1050,15 @@ mod tests {
         let w = BatchWriter::spawn("test-writer", Some(hook));
         let p = ProfileId::new("p");
         w.write_now(&path, b"before").unwrap();
+        // A device that cannot be flushed at all.
+        fs::create_dir(&save).unwrap();
+        std::os::unix::fs::symlink("/dev/null", save.join("f")).unwrap();
         let payload = Payload::new(&save, ["f"]);
         w.enqueue_after(path.clone(), &p, &ih(1), b"lost", payload.clone());
         w.flush();
         assert_eq!(*failed.lock(), 1);
-        fs::create_dir(&save).unwrap();
+        fs::remove_file(save.join("f")).unwrap();
+        fs::write(save.join("f"), b"x").unwrap();
         w.enqueue_after(path.clone(), &p, &ih(1), b"lost", payload.clone());
         w.flush();
         assert_eq!(*failed.lock(), 2);
@@ -1060,6 +1069,42 @@ mod tests {
         w.enqueue_after(path.clone(), &p, &ih(1), b"again", payload);
         w.flush();
         assert_eq!(fs::read(&path).unwrap(), b"again");
+    }
+
+    /// A save path that is not there, or cannot be read, had no flush fail:
+    /// it refuses the write that needed it and none after it is back.
+    #[test]
+    fn a_payload_that_could_not_be_reached_refuses_one_write_only() {
+        let dir = tempdir().unwrap();
+        let save = dir.path().join("save");
+        let path = dir.path().join("a.resume");
+        let failed = Arc::new(Mutex::new(0));
+        let hook: WriteErrorHook = {
+            let failed = Arc::clone(&failed);
+            Arc::new(move |_, _, _| *failed.lock() += 1)
+        };
+        let w = BatchWriter::spawn("test-writer", Some(hook));
+        let p = ProfileId::new("p");
+        let payload = Payload::new(&save, ["f"]);
+        w.enqueue_after(path.clone(), &p, &ih(1), b"early", payload.clone());
+        w.flush();
+        assert_eq!(*failed.lock(), 1);
+        assert!(!path.exists());
+
+        // A symlink to itself: opening it fails, and not as missing.
+        fs::create_dir(&save).unwrap();
+        std::os::unix::fs::symlink("f", save.join("f")).unwrap();
+        w.enqueue_after(path.clone(), &p, &ih(1), b"unread", payload.clone());
+        w.flush();
+        assert_eq!(*failed.lock(), 2);
+        assert!(!path.exists());
+
+        fs::remove_file(save.join("f")).unwrap();
+        fs::write(save.join("f"), b"x").unwrap();
+        w.enqueue_after(path.clone(), &p, &ih(1), b"later", payload);
+        w.flush();
+        assert_eq!(*failed.lock(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"later");
     }
 
     #[test]

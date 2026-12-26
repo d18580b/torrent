@@ -1086,8 +1086,11 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
     };
 
     let state_dir = tempfile::tempdir().unwrap();
-    let save_dir = tempfile::tempdir().unwrap();
-    let save = save_dir.path().to_str().unwrap().to_string();
+    // Not made until libtorrent's first write: the first boot saves both
+    // torrents' resume data with no save path there.
+    let parent = tempfile::tempdir().unwrap();
+    let save_dir = parent.path().join("made-by-the-first-write");
+    let save = save_dir.to_str().unwrap().to_string();
     let torrent_store = Arc::new(FsTorrentStore::new(state_dir.path().join("torrents")));
 
     struct Boot {
@@ -1208,6 +1211,7 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
             && phase(&first, 1) == Some(TorrentPhase::Incomplete)
     });
     first.stop();
+    assert!(!save_dir.exists());
 
     // --- the second: the corrupt peer, then the good one ---
     let mut second = boot();
@@ -1265,13 +1269,10 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
         assert!(!phases.contains(&Some(bad)), "{bad:?}: {phases:?}");
     }
     let taken = |b: &Boot, h| b.engine.download_counters(h).unwrap();
-    assert_eq!(
-        std::fs::read(save_dir.path().join(names[0])).unwrap(),
-        payloads[0]
-    );
+    assert_eq!(std::fs::read(save_dir.join(names[0])).unwrap(), payloads[0]);
     assert!(taken(&second, handles[0]).failed_bytes > 0);
     assert_eq!(taken(&second, handles[1]).total_payload_download, 0);
-    assert!(!save_dir.path().join(names[1]).exists());
+    assert!(!save_dir.join(names[1]).exists());
     assert_eq!(
         second.metrics.count_for("upload_mode_reasserts_total"),
         0,
@@ -2264,4 +2265,55 @@ fn an_opted_in_torrent_downloads_the_payload_and_counts_it() {
         "{counters:?}"
     );
     assert_eq!(counters.total_wanted, FILE_LEN as u64, "{counters:?}");
+}
+
+/// What a padded torrent that has every piece reports: its files whole, the
+/// pad file with them, and fewer bytes done than its size, which counts the
+/// padding. A download's resume data waits for its writes by the first.
+#[test]
+#[ignore = "real libtorrent + disk; run with --ignored"]
+fn a_padded_seed_has_every_file_whole_and_fewer_bytes_done_than_its_size() {
+    use sha1::Digest;
+    use sha1::Sha1;
+
+    const PIECE: usize = 16 * 1024;
+    let (a, b) = (support::payload(0x26, 1000), support::payload(0x27, PIECE));
+    let pad = PIECE - a.len();
+    let mut torrent = format!(
+        "d4:infod5:filesld6:lengthi{}e4:pathl1:aeed4:attr1:p6:lengthi{pad}e4:pathl4:.pad5:{pad}ee\
+         d6:lengthi{PIECE}e4:pathl1:beee4:name6:padded12:piece lengthi{PIECE}e6:pieces40:",
+        a.len(),
+    )
+    .into_bytes();
+    let first = [&a[..], &vec![0; pad]].concat();
+    for piece in [&first, &b] {
+        torrent.extend_from_slice(&Sha1::digest(piece));
+    }
+    torrent.extend_from_slice(b"ee");
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("padded")).unwrap();
+    std::fs::write(dir.path().join("padded/a"), &a).unwrap();
+    std::fs::write(dir.path().join("padded/b"), &b).unwrap();
+    let session = Session::new(&support::local_seed_settings()).unwrap();
+    let h = session
+        .add_torrent(AddParams::File {
+            bytes: torrent,
+            save_path: dir.path().to_str().unwrap().to_string(),
+            flags: TorrentFlags::UPLOAD_MODE,
+            trackers: Vec::new(),
+        })
+        .unwrap();
+    assert!(support::wait_for_seeding(
+        &session,
+        h,
+        Duration::from_secs(15)
+    ));
+    let files = session.torrent_files(h).unwrap().unwrap();
+    assert_eq!(files.len(), 3);
+    assert!(files.iter().all(|f| f.downloaded == f.size), "{files:?}");
+    let size = session.torrent_details(h).unwrap().total_size;
+    assert_eq!(size, Some(2 * PIECE as u64));
+    let done = session.download_counters(h).unwrap().total_done;
+    assert_eq!(done, (a.len() + b.len()) as u64);
 }

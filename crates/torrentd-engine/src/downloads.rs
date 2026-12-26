@@ -540,8 +540,8 @@ pub(crate) fn on_queued_writes(queued: i64, ctx: &HandlerCtx<'_>) {
 
 /// What stands behind the resume data just produced for a torrent.
 pub(crate) enum PayloadBehind {
-    /// Not a download's, or of a torrent with no files yet: nothing to wait
-    /// for.
+    /// Not a download's, or of a torrent that has no files yet or nothing of
+    /// them: nothing to wait for. A new download's save path need not exist.
     Settled,
     /// Every block it claims was written, and may not have been flushed.
     Unflushed(Payload),
@@ -568,9 +568,13 @@ pub(crate) fn payload_behind(ih: &InfoHash, ctx: &HandlerCtx<'_>) -> PayloadBehi
             return Ok(PayloadBehind::Settled);
         };
         if !matches!(d.stage, DownloadStage::Saving { .. }) {
-            let has = ctx.engine.download_counters(h)?.total_done;
-            if details.total_size.is_none_or(|size| has >= size) {
+            // Piece by piece, and pad files count on both sides: every file
+            // is whole exactly where the torrent has every piece.
+            if files.iter().all(|f| f.downloaded >= f.size) {
                 return Ok(PayloadBehind::Unwritten);
+            }
+            if ctx.engine.download_counters(h)?.total_done == 0 {
+                return Ok(PayloadBehind::Settled);
             }
         }
         Ok(PayloadBehind::Unflushed(Payload::new(
