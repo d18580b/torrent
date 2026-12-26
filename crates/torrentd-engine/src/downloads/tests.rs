@@ -352,6 +352,56 @@ fn a_record_no_opt_in_stands_behind_is_removed_with_the_add() {
     assert!(w.recorded(opted));
 }
 
+/// One failed read costs a download that boot, not its intent.
+#[test]
+fn a_record_that_could_not_be_read_is_kept_for_the_next_boot() {
+    let w = World::new();
+    let torrents = FsTorrentStore::new(w.dir.path());
+    let ctx = || HandlerCtx {
+        torrents: &torrents,
+        ..w.ctx()
+    };
+    let (ih, params) = magnet(1);
+    torrents.record_download(&p(), &ih).unwrap();
+    let record = torrents.path_for(&p(), &ih).with_extension("download");
+    // A link to itself: neither there nor missing.
+    std::fs::remove_file(&record).unwrap();
+    std::os::unix::fs::symlink(&record, &record).unwrap();
+    assert!(torrents.is_download(&p(), &ih).is_err());
+
+    w.mock.inject_error("add_torrent", injected());
+    assert!(add_at_boot(&*w.mock, &w.state, &torrents, &p(), ih, params.clone()).is_err());
+    let failed = TorrentHandle {
+        id: 99,
+        infohash: ih,
+    };
+    assert!(!w.state.intent_unread(&p(), failed), "nothing was added");
+
+    let h = add_at_boot(&*w.mock, &w.state, &torrents, &p(), ih, params.clone()).unwrap();
+    assert!(w.download(h).is_none());
+    assert!(matches!(
+        w.mock.calls().last(),
+        Some(RecordedCall::AddTorrent(_))
+    ));
+    std::fs::remove_file(&record).unwrap();
+    torrents.record_download(&p(), &ih).unwrap();
+    // Its add alert, and an overflow's second look at it.
+    for _ in 0..2 {
+        handlers::add::track_known(h, true, &ctx());
+        assert!(torrents.is_download(&p(), &ih).unwrap());
+    }
+    assert!(!w.state.intent_unread(&ProfileId::new("q"), h));
+
+    // A torrent added in its place is not the one that was asked about.
+    w.state.begin_removal(&p(), h);
+    w.state.settle_removal(&p(), &ih, |_| {});
+    assert!(!w.state.intent_unread(&p(), h));
+    w.mock.remove_torrent(h, false).unwrap();
+    let h = w.mock.add_torrent(params).unwrap();
+    handlers::add::track_known(h, true, &ctx());
+    assert!(!torrents.is_download(&p(), &ih).unwrap());
+}
+
 #[test]
 fn a_removal_ends_the_opt_in_and_not_a_re_adds() {
     let w = World::new();

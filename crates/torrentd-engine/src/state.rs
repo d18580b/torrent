@@ -473,6 +473,10 @@ pub struct StateMap {
     generation: AtomicU64,
     /// The opted-in downloads, by info-hash: see [`crate::downloads`].
     downloads: DashMap<InfoHash, Download>,
+    /// The torrents this boot added under upload mode because it could not
+    /// read whether they are downloads; the handle is `None` while the add is
+    /// running.
+    unread_intents: DashMap<InfoHash, (ProfileId, Option<TorrentHandle>)>,
     saves: Mutex<ResumeSaves>,
     /// `(next_attempt, infohash)` for every retry ever armed, earliest first.
     /// Entries go stale when a retry is re-armed or retired; `retries_due`
@@ -499,6 +503,7 @@ impl Default for StateMap {
             inner: DashMap::new(),
             generation: AtomicU64::new(0),
             downloads: DashMap::new(),
+            unread_intents: DashMap::new(),
             saves: Mutex::new(ResumeSaves::default()),
             retry_heap: Mutex::new(BinaryHeap::new()),
             removals: Mutex::new(HashMap::new()),
@@ -639,7 +644,33 @@ impl StateMap {
         self.downloads.remove_if(ih, |_, d| {
             d.profile_id == *profile && d.handle.is_some_and(|own| handle.is_none_or(|h| h == own))
         });
+        self.unread_intents.remove_if(ih, |_, (p, own)| {
+            p == profile && own.is_some_and(|own| handle.is_none_or(|h| h == own))
+        });
         removed
+    }
+
+    /// Note that whether `profile`'s torrent `ih`, added as `handle`, is a
+    /// download could not be read.
+    pub(crate) fn note_unread_intent(
+        &self,
+        profile: &ProfileId,
+        ih: InfoHash,
+        handle: Option<TorrentHandle>,
+    ) {
+        self.unread_intents.insert(ih, (profile.clone(), handle));
+    }
+
+    pub(crate) fn forget_unread_intent(&self, ih: &InfoHash) {
+        self.unread_intents.remove(ih);
+    }
+
+    /// Whether `profile`'s torrent `h` is one [`Self::note_unread_intent`]
+    /// noted.
+    pub(crate) fn intent_unread(&self, profile: &ProfileId, h: TorrentHandle) -> bool {
+        self.unread_intents
+            .get(&h.infohash)
+            .is_some_and(|e| e.0 == *profile && e.1.is_none_or(|own| own == h))
     }
 
     /// Note that `ih` is about to be added to `profile`'s session as a

@@ -204,7 +204,8 @@ pub fn add(
 /// A caller that must not let a recorded download run (its directory is
 /// missing, say) must not add it at all: a torrent added without its opt-in
 /// loses its record once its add alert is handled
-/// ([`drop_unclaimed_record`]).
+/// ([`drop_unclaimed_record`]). One whose record could not be read keeps it,
+/// for the next boot to read.
 pub fn add_at_boot(
     engine: &dyn TorrentEngine,
     state: &StateMap,
@@ -213,16 +214,26 @@ pub fn add_at_boot(
     ih: InfoHash,
     params: AddParams,
 ) -> Result<TorrentHandle, EngineError> {
-    let recorded = torrents.is_download(profile, &ih).unwrap_or_else(|e| {
-        error!(
-            target: "torrentd_engine::downloads",
-            profile_id = %profile,
-            infohash = %ih,
-            error.cause = %e,
-            "could not read whether the torrent is a download; loading it in upload mode",
-        );
-        false
-    });
+    let recorded = match torrents.is_download(profile, &ih) {
+        Ok(recorded) => recorded,
+        Err(e) => {
+            error!(
+                target: "torrentd_engine::downloads",
+                profile_id = %profile,
+                infohash = %ih,
+                error.cause = %e,
+                "could not read whether the torrent is a download; loading it in upload mode \
+                 until the next boot",
+            );
+            // Before the add: its alert may be handled before this returns.
+            state.note_unread_intent(profile, ih, None);
+            let h = engine
+                .add_torrent(params)
+                .inspect_err(|_| state.forget_unread_intent(&ih))?;
+            state.note_unread_intent(profile, ih, Some(h));
+            return Ok(h);
+        }
+    };
     if !recorded || !state.begin_download(profile, ih) {
         return engine.add_torrent(params);
     }
@@ -268,9 +279,12 @@ fn end_opt_in(engine: &dyn TorrentEngine, h: TorrentHandle) {
 
 /// Remove a `.download` record no opt-in stands behind, for a torrent just
 /// added without one: left by a removal whose delete failed, say. Kept, it
-/// would turn this torrent into a download at the next boot.
+/// would turn this torrent into a download at the next boot. That of a torrent
+/// whose record this boot could not read may be its own, and is left.
 pub(crate) fn drop_unclaimed_record(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
-    if ctx.state.download(&ctx.profile_id, h).is_some() {
+    if ctx.state.download(&ctx.profile_id, h).is_some()
+        || ctx.state.intent_unread(&ctx.profile_id, h)
+    {
         return;
     }
     let dropped = match ctx.torrents.is_download(&ctx.profile_id, &h.infohash) {
