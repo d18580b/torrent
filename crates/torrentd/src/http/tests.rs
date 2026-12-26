@@ -2,6 +2,7 @@
 //! operation shares.
 
 mod cross_site;
+mod oidc;
 mod pool;
 mod profiles;
 mod server;

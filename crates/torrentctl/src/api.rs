@@ -60,6 +60,9 @@ pub struct Failure {
     /// A `profile-unavailable` problem's `profile_status`: `failed` or
     /// `vpn_down`.
     pub profile_status: Option<String>,
+    /// A `sign-in-pending` or `login-throttled` problem's
+    /// `retry_after_secs`: how long to wait before asking again.
+    pub retry_after_secs: Option<u64>,
 }
 
 impl Failure {
@@ -215,6 +218,7 @@ pub fn from_problem(
         request_id,
         errors,
         profile_status: problem["profile_status"].as_str().map(str::to_owned),
+        retry_after_secs: problem["retry_after_secs"].as_u64(),
     }
 }
 
@@ -625,6 +629,15 @@ mod tests {
             None,
         );
         assert_eq!(fenced.profile_status.as_deref(), Some("vpn_down"));
+        assert_eq!(fenced.retry_after_secs, None);
+
+        let pending = from_problem(
+            409,
+            &json!({"type": format!("{PROBLEM_BASE}sign-in-pending"), "title": "t",
+                    "status": 409, "retry_after_secs": 7}),
+            None,
+        );
+        assert_eq!(pending.retry_after_secs, Some(7));
 
         // A framework rejection keeps `about:blank`; a body with no title
         // still says what status it was.

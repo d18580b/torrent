@@ -339,11 +339,13 @@ relative `token_file`, from the flag or the config file, is resolved against
 the current directory. `TORRENTCTL_TOKEN` and a token file are trimmed, and a
 token from any source that is not visible ASCII (a space, a control or a
 non-ASCII character) is refused at startup. With no token, it
-asks for the operator password and holds the session token it gets in memory,
-revoking it however the client exits: a quit, the terminal closing
-(`SIGHUP`), `SIGINT` or `SIGTERM`, an error reading the terminal or drawing
-to it, the end of its input, or a panic. A sign-in still in flight is waited
-for and its token revoked too. Outside a quit, the revocation is given five
+asks for the operator password, or signs you in with the daemon's OpenID
+Connect provider where it has one (`Ctrl-O` in a browser, `Ctrl-D` with a code
+on another device), and holds the session token it gets in memory, revoking it
+however the client exits: a quit, the terminal closing (`SIGHUP`), `SIGINT`
+or `SIGTERM`, an error reading the terminal or drawing to it, the end of its
+input, or a panic. A password or code already sent is waited for and its
+token revoked too. Outside a quit, the revocation is given five
 seconds and a second signal skips it (the same signal again within a second,
 such as the second `SIGHUP` a closing terminal sends, does not); a token that
 could not be revoked is reported once the terminal is restored, and stays
@@ -543,7 +545,14 @@ cross-site request forgery to defend against.
 Scopes are coarse on purpose. `read` covers every safe operation, and `write`
 covers everything that changes state and implies `read`. `metrics` covers
 `/metrics` **and nothing else**, so a scrape credential can never reach the
-control plane. A session token carries `read` and `write`, never `metrics`.
+control plane. A session bought with the password carries `read` and `write`,
+never `metrics`.
+
+People can also sign in with an **OpenID Connect provider** (`[auth.oidc]`),
+instead of the password or beside it; their session carries the scopes their
+roles map to, and a person with no mapped role gets none
+([docs/running.md §6b](docs/running.md#6b-sign-in-with-an-openid-connect-provider)).
+
 Each operation declares the scope it needs in the document, and that same
 declaration is what the daemon checks.
 

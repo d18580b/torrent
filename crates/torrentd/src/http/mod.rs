@@ -168,7 +168,8 @@ pub fn service(
 ///
 /// No document-level `security`: every operation declares its own, and a
 /// default would be inherited by the ones that need no credential (the three
-/// probes, this document, `POST /v1/sessions`).
+/// probes, this document, and those that sign in or carry a provider's
+/// logout).
 pub fn document() -> kynos::Result<Document> {
     router().openapi()
 }

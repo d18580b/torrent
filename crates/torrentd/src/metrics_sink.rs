@@ -458,9 +458,13 @@ pub const CATALOGUE: &[Series] = catalogue! {
          session. Each rise is logged at WARN, target torrentd::metrics, with the last \
          exception's message, by the scrape that exports it.";
     // control plane
-    "auth_login_failures_total" Counter Daemon ("reason": &["bad_password", "throttled", "verification_budget"]) Zero =>
+    "auth_login_failures_total" Counter Daemon
+        ("reason": &["bad_password", "throttled", "verification_budget", "oidc_refused",
+                     "oidc_throttled", "oidc_unavailable"]) Zero =>
         "Refused logins: a wrong password, a client locked out by the throttle, or the \
-         daemon-wide verification budget spent.";
+         daemon-wide verification budget spent; with [auth.oidc], a sign-in the provider or \
+         the role map refused, one begun too soon after others, or one the provider could \
+         not be reached for.";
     "auth_token_scope_denials_total" Counter Daemon Zero =>
         "Requests carrying a valid token without the scope the route needs.";
     "auth_cross_site_refusals_total" Counter Daemon

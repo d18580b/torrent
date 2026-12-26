@@ -341,9 +341,11 @@ fn each_non_reloadable_top_level_key_changed_alone_is_reported_alone() {
         ("unchoke_slots_limit", |c| c.unchoke_slots_limit = Some(128)),
         ("auth", |c| {
             c.auth = Some(crate::auth::AuthConfig {
-                password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),
+                password_hash: Some("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into()),
+                password_sign_in: true,
                 session_ttl_secs: 43_200,
                 token: vec![],
+                oidc: None,
             })
         }),
         ("allow_unauthenticated", |c| {
@@ -400,6 +402,34 @@ fn each_non_reloadable_top_level_key_changed_alone_is_reported_alone() {
     }
 }
 
+/// Taking a role out of the map, or turning the password off, waits for a
+/// restart as every `[auth]` change does, and is said to.
+#[test]
+fn an_oidc_change_is_a_non_reloadable_auth_change() {
+    let dir = tempdir().unwrap();
+    let mut a = Config::load(&write_cfg(dir.path(), &single_session())).unwrap();
+    a.auth = Some(crate::auth::AuthConfig {
+        password_hash: None,
+        password_sign_in: false,
+        session_ttl_secs: 43_200,
+        token: vec![],
+        oidc: Some(crate::auth::oidc::tests::config("https://id.example")),
+    });
+    let edits: [fn(&mut crate::auth::AuthConfig); 2] = [
+        |auth| auth.password_sign_in = true,
+        |auth| {
+            auth.oidc.as_mut().unwrap().roles.remove("writers");
+        },
+    ];
+    for edit in edits {
+        let mut b = a.clone();
+        edit(b.auth.as_mut().unwrap());
+        let d = Config::diff(&a, &b);
+        assert_eq!(d.non_reloadable_changes, vec!["auth"]);
+        assert!(d.reloadable_changes.is_empty(), "{d:?}");
+    }
+}
+
 /// Removing one `[[auth.token]]` is the revocation an operator reaches
 /// for, and it is an `[auth]` change like any other: reported as
 /// needing a restart, and never applied.
@@ -414,9 +444,11 @@ fn removing_one_static_token_is_a_non_reloadable_auth_change() {
         scopes: vec![Scope::Read],
     };
     let auth = |token: Vec<TokenConfig>| AuthConfig {
-        password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),
+        password_hash: Some("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into()),
+        password_sign_in: true,
         session_ttl_secs: 43_200,
         token,
+        oidc: None,
     };
     let dir = tempdir().unwrap();
     let mut a = Config::load(&write_cfg(dir.path(), &single_session())).unwrap();

@@ -70,6 +70,9 @@ const RESTART_LISTEN_PORT: u16 = 16995;
 /// The exit-path revocation test's daemon.
 const EXIT_HTTP: &str = "127.0.0.1:18196";
 const EXIT_LISTEN_PORT: u16 = 16997;
+/// The OpenID Connect test's daemon.
+const OIDC_HTTP: &str = "127.0.0.1:18197";
+const OIDC_LISTEN_PORT: u16 = 16998;
 const MAGNET_HEX: &str = "0505050505050505050505050505050505050505";
 /// How long the `App` is given to reach each state it is driven to.
 const STEP: Duration = Duration::from_secs(30);
@@ -428,6 +431,193 @@ impl Driver {
             out.push('\n');
         }
         out
+    }
+}
+
+/// A mock OpenID Connect provider on a loopback port, for as long as the
+/// test runs: it approves every browser sign-in at once, and a device one
+/// the second time it is asked. Its person has the role `operators`. Its
+/// checks of the daemon's requests are `torrentd`'s router tests' to make.
+async fn provider() -> String {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let pkcs8 = aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &aws_lc_rs::rand::SystemRandom::new(),
+    )
+    .unwrap();
+    let key = jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref());
+    let alg = jsonwebtoken::Algorithm::ES256;
+    let jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&key, alg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let issuer = url.clone();
+    tokio::spawn(async move {
+        let mut nonce = None;
+        let mut polls = 0;
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            loop {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                request.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+                let Some((head, body)) = request.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    break;
+                }
+            }
+            let target = request.split(' ').nth(1).unwrap().to_owned();
+            let asked = url::Url::parse(&format!("{issuer}{target}")).unwrap();
+            let param = |name: &str| {
+                asked
+                    .query_pairs()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.into_owned())
+            };
+            let mut status = "200 OK";
+            let mut location = String::new();
+            let answer = match asked.path() {
+                "/.well-known/openid-configuration" => serde_json::json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}/authorize"),
+                    "token_endpoint": format!("{issuer}/token"),
+                    "device_authorization_endpoint": format!("{issuer}/device"),
+                    "jwks_uri": format!("{issuer}/keys"),
+                }),
+                "/keys" => serde_json::json!({"keys": [jwk]}),
+                "/authorize" => {
+                    nonce = param("nonce");
+                    status = "302 Found";
+                    location = format!(
+                        "location: {}?code=approved&state={}\r\n",
+                        param("redirect_uri").unwrap(),
+                        param("state").unwrap()
+                    );
+                    serde_json::json!({})
+                }
+                "/device" => serde_json::json!({
+                    "device_code": "device", "user_code": "ABCD-EFGH",
+                    "verification_uri": format!("{issuer}/activate"),
+                    "expires_in": 600, "interval": 1,
+                }),
+                "/token" if request.contains("device_code=") && polls == 0 => {
+                    polls += 1;
+                    status = "400 Bad Request";
+                    serde_json::json!({"error": "authorization_pending"})
+                }
+                "/token" => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    let claims = serde_json::json!({
+                        "iss": issuer, "aud": "torrentd", "sub": "person-1", "iat": now,
+                        "exp": now + 300, "nonce": nonce.take(), "groups": ["operators"],
+                    });
+                    let header = jsonwebtoken::Header::new(alg);
+                    let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+                    serde_json::json!({"id_token": token})
+                }
+                other => panic!("the provider has no {other}"),
+            }
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 {location}connection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    url
+}
+
+/// The `App` signs in with a provider both ways, against a daemon with the
+/// password off, and revokes each session on the way out.
+#[tokio::test]
+#[ignore = "spawns torrentd; run with `mise run test-torrentctl`"]
+async fn app_signs_in_with_an_openid_connect_provider_by_browser_and_by_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = provider().await;
+    let cfg = config_listening(
+        dir.path(),
+        None,
+        &format!("\"{OIDC_HTTP}\""),
+        OIDC_LISTEN_PORT,
+    );
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let auth = format!(
+        "[auth]\npassword_sign_in = false\n\
+         [auth.oidc]\nissuer = \"{issuer}\"\nclient_id = \"torrentd\"\n\
+         roles_claim = \"groups\"\nroles = {{ operators = [\"write\"] }}\n"
+    );
+    std::fs::write(&cfg, text.replace("allow_unauthenticated = true\n", &auth)).unwrap();
+    let _daemon = spawn(&cfg);
+    let base = format!("http://{OIDC_HTTP}");
+    wait_ready(&api::Client::new(&base).unwrap()).await;
+
+    for key in ['o', 'd'] {
+        let mut app = Driver::start(Api::new(&base, Some(torrentctl::api::ANONYMOUS)).unwrap());
+        app.until("the ways to sign in", |m| m.login.methods.is_some())
+            .await;
+        let screen = app.screen();
+        assert!(screen.contains("identity provider"), "{screen}");
+        assert!(!screen.contains("password"), "{screen}");
+
+        app.send(Msg::Key(KeyEvent::new(
+            KeyCode::Char(key),
+            KeyModifiers::CONTROL,
+        )));
+        app.until("what to do", |m| m.login.prompt.is_some()).await;
+        let screen = app.screen();
+        if key == 'o' {
+            // The browser: the shown page, the provider's, and back.
+            let shown = screen
+                .split_whitespace()
+                .find(|word| {
+                    word.trim_start_matches('│')
+                        .starts_with("http://127.0.0.1:")
+                        && !word.contains(OIDC_HTTP)
+                })
+                .unwrap_or_else(|| panic!("a page to open:\n{screen}"));
+            let page = reqwest::get(shown.trim_matches('│')).await.unwrap();
+            assert_eq!(page.status(), 200);
+            assert!(page.text().await.unwrap().contains("Return to torrentctl"));
+        } else {
+            assert!(screen.contains("ABCD-EFGH"), "{screen}");
+            assert!(screen.contains(&format!("{issuer}/activate")), "{screen}");
+        }
+        app.until("signed in", |m| {
+            matches!(m.session, Session::SignedIn { .. })
+        })
+        .await;
+        let Session::SignedIn { principal, .. } = &app.model.session else {
+            unreachable!("signed in");
+        };
+        assert_eq!(
+            principal.subject.as_option().map(String::as_str),
+            Some("person-1")
+        );
+        let minted = app.model.api.clone();
+        app.key(KeyCode::Char('q'));
+        app.until("quit", |m| m.quit).await;
+        let refused = torrentctl::api::call(minted.client.get_current_session())
+            .await
+            .expect_err("a revoked token is refused");
+        assert_eq!(refused.status, Some(401), "{refused:?}");
     }
 }
 

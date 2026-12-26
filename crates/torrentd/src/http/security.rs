@@ -3,8 +3,9 @@
 //!
 //! Two kinds of token reach it, told apart by prefix (see [`crate::auth`]):
 //! static tokens from `torrentd new-token` (`tdp_`), each with the scopes the
-//! config grants it, and session tokens from `POST /v1/sessions` (`tds_`),
-//! which carry `read` and `write` and never `metrics`.
+//! config grants it, and session tokens (`tds_`). A session from
+//! `POST /v1/sessions` carries `read` and `write` and never `metrics`; one from
+//! `POST /v1/oidc/sessions` carries what the person's roles map to.
 //!
 //! Every operation names the scope it needs as a type — [`Read`], [`Write`] or
 //! [`Metrics`] — through `Scoped<Bearer, _>`, so the requirement is visible per
@@ -80,7 +81,8 @@ pub const PROBLEM_BASE: &str = problem_base!();
     description = "An opaque token in `Authorization: Bearer <token>`. Static tokens (`tdp_…`) \
                    come from `torrentd new-token` and carry the scopes the config grants them; \
                    session tokens (`tds_…`) come from `POST /v1/sessions` and carry `read` and \
-                   `write`. Scopes: `read` for every safe operation, `write` for every \
+                   `write`, or from `POST /v1/oidc/sessions` and carry the scopes the person's \
+                   roles map to. Scopes: `read` for every safe operation, `write` for every \
                    operation that changes state (it implies `read`), `metrics` for \
                    `GET /metrics` only."
 )]
@@ -454,11 +456,15 @@ impl HostAllowlist {
 pub enum Caller {
     /// No `[auth]` section: the daemon admits everyone.
     Anonymous,
-    /// A session token from `POST /v1/sessions`.
+    /// A session token from `POST /v1/sessions` or `POST /v1/oidc/sessions`.
     Session {
         /// The token as presented, needed to revoke it.
         token: String,
+        scopes: Vec<Scope>,
         expires_at: SystemTime,
+        /// The provider's `sub` for who signed in; `None` for the operator
+        /// password.
+        subject: Option<String>,
     },
     /// A static token from the config.
     Token { name: String, scopes: Vec<Scope> },
@@ -469,18 +475,22 @@ impl Caller {
     pub fn scopes(&self) -> Vec<Scope> {
         match self {
             Caller::Anonymous => vec![Scope::Read, Scope::Write, Scope::Metrics],
-            Caller::Session { .. } => vec![Scope::Read, Scope::Write],
-            Caller::Token { scopes, .. } => scopes.clone(),
+            Caller::Session { scopes, .. } | Caller::Token { scopes, .. } => scopes.clone(),
         }
     }
 
     /// Record who this is on `span`, the request's (`http::headers::
-    /// RequestSpan`): `principal` and, for a static token, `token_name`.
-    /// Never the token itself.
+    /// RequestSpan`): `principal` and, for a static token, `token_name`, or,
+    /// for a person a provider signed in, `sub`. Never the token itself.
     fn record_on(&self, span: &tracing::Span) {
         let principal = match self {
             Caller::Anonymous => "anonymous",
-            Caller::Session { .. } => "session",
+            Caller::Session { subject, .. } => {
+                if let Some(sub) = subject {
+                    span.record("sub", sub.as_str());
+                }
+                "session"
+            }
             Caller::Token { name, .. } => {
                 span.record("token_name", name.as_str());
                 "token"
@@ -492,10 +502,9 @@ impl Caller {
     fn allows(&self, needed: Scope) -> bool {
         match self {
             Caller::Anonymous => true,
-            // A session is the operator at the keyboard: the whole control
-            // plane, and nothing a scraper needs.
-            Caller::Session { .. } => Scope::Write.allows(needed),
-            Caller::Token { scopes, .. } => scopes.iter().any(|s| s.allows(needed)),
+            Caller::Session { scopes, .. } | Caller::Token { scopes, .. } => {
+                scopes.iter().any(|s| s.allows(needed))
+            }
         }
     }
 }
@@ -671,8 +680,13 @@ impl<C: Sync> Authenticator<Bearer, C> for Gate {
             return Err(AuthRejection::unauthenticated());
         };
         let token = token.into_inner();
-        if let Some(expires_at) = auth.sessions.expiry(&token) {
-            return Ok(Caller::Session { token, expires_at });
+        if let Some(session) = auth.sessions.get(&token) {
+            return Ok(Caller::Session {
+                token,
+                scopes: session.scopes,
+                expires_at: session.expires_at,
+                subject: session.person.map(|p| p.sub),
+            });
         }
         if let Some((name, scopes)) = auth.token_scopes(&token) {
             return Ok(Caller::Token {

@@ -82,6 +82,17 @@ fn client_peer() -> std::net::SocketAddr {
     "192.0.2.10:40000".parse().unwrap()
 }
 
+/// The media type of the body `path` takes: JSON, but for the provider's
+/// logout, which OpenID Connect sends as a form. Another type is answered
+/// `415` before the body is read.
+fn media_type_of(path: &str) -> &'static str {
+    if path == "/v1/oidc/backchannel-logout" {
+        "application/x-www-form-urlencoded"
+    } else {
+        "application/json"
+    }
+}
+
 /// `method path` on `client`, with `token` as the bearer credential, if any.
 fn request_on<'c>(
     client: &'c TestClient<AppCtx>,
@@ -126,9 +137,11 @@ fn with_auth_ttl(state: &mut AppState, session_ttl_secs: u64) -> Tokens {
         });
     }
     state.auth = Some(Auth::new(AuthConfig {
-        password_hash: cheap_hash(),
+        password_hash: Some(cheap_hash()),
+        password_sign_in: true,
         session_ttl_secs,
         token: configs,
+        oidc: None,
     }));
     tokens
 }
@@ -353,7 +366,7 @@ impl Harness {
             .with_coverage(&self.coverage.0)
             .with_peer(client_peer());
         let mut req =
-            request_on(&served, method, path, token).body_stream("application/json", chunks);
+            request_on(&served, method, path, token).body_stream(media_type_of(path), chunks);
         if let Some(declared) = declared {
             req = req.content_length(declared);
         }
@@ -385,17 +398,18 @@ impl Harness {
         let auth = token
             .map(|t| format!("authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
+        let media = media_type_of(path);
         let head = match framing {
             Framing::Declared => format!(
-                "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+                "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: {media}\r\n\
                  content-length: 64\r\n{auth}\r\n{{\"pad\": \""
             ),
             Framing::Chunked => format!(
-                "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+                "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: {media}\r\n\
                  transfer-encoding: chunked\r\n{auth}\r\n9\r\n{{\"pad\": \"\r\n"
             ),
             Framing::Oversized(declared) => format!(
-                "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+                "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: {media}\r\n\
                  content-length: {declared}\r\n{auth}\r\n"
             ),
         };

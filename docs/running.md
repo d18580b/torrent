@@ -253,7 +253,7 @@ authentication posture, and at least one `[[profile]]`:
 | `resume_dir` | Root of the resume store. Each profile gets a subdirectory named after its id. |
 | `torrent_dir` | Root of the `.torrent` store, same partitioning. |
 | `allow_unauthenticated` | `true` to state that access control belongs to something in front. Required **unless** `[auth]` is configured, and refused alongside it — the daemon will not start having been told neither, and will not start having been told both. §6. |
-| `[auth]` | The other way to state the posture: a `password_hash`, plus any `[[auth.token]]` tables. Required **unless** `allow_unauthenticated = true` is set, and refused alongside it. A non-loopback `http_listen` leaves no choice — it requires this. Generate the values with `torrentd --config <path> hash-password` and `… new-token`, which run against a config the daemon still refuses. §6. |
+| `[auth]` | The other way to state the posture: a `password_hash`, plus any `[[auth.token]]` tables and, for sign-in with an OpenID Connect provider, `[auth.oidc]` (§6b). Required **unless** `allow_unauthenticated = true` is set, and refused alongside it. A non-loopback `http_listen` leaves no choice — it requires this. Generate the values with `torrentd --config <path> hash-password` and `… new-token`, which run against a config the daemon still refuses. §6. |
 
 **Optional, with the defaults actually used:**
 
@@ -1056,7 +1056,8 @@ prints the **token on stdout** and the **config stanza on stderr**, so
 `new-token … > token.txt` captures only the secret. A static token starts
 with `tdp_`.
 
-There is no token-only mode: `[auth]` requires `password_hash`. Scopes are
+There is no token-only mode: `[auth]` requires `password_hash`, or an OpenID
+Connect provider with `password_sign_in = false` (§6b). Scopes are
 `read` (safe methods), `write` (anything that mutates, and implies `read`) and
 `metrics` (`/metrics` and nothing else). `/healthz` is always unauthenticated.
 
@@ -1310,6 +1311,111 @@ See §9 for what the first-run checks look like there.
 One nginx-specific note: `proxy_buffering off` is required on `/v1/events`,
 or the SSE stream arrives in one lump at timeout. Caddy streams by default.
 
+## 6b. Sign in with an OpenID Connect provider
+
+`[auth.oidc]` lets people sign in with a provider you already run, instead of
+the shared password or beside it. Leave it out and nothing changes. It is
+tested against a mock provider in the test suite and against no real one, so
+try yours before you turn the password off.
+
+**Register the daemon at the provider** as a client:
+
+- Allow the authorization code flow with PKCE (`S256`). The redirect goes to
+  `torrentctl` on the person's own machine: `http://127.0.0.1/callback`, on a
+  port picked each time. A provider that follows RFC 8252 ignores the port of
+  a loopback redirect; some want it registered with a wildcard.
+- Allow the device authorization grant (RFC 8628) if people run `torrentctl`
+  where there is no browser, such as over SSH.
+- Have the ID token carry each person's roles as an array of strings in one
+  top-level claim, often called `groups` or `roles`.
+- Sign ID tokens with RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384
+  or EdDSA. A token signed with a shared secret (HMAC) or not at all is
+  refused.
+
+**Then configure it:**
+
+```toml
+[auth]
+password_hash = "$argon2id$..."        # may go once password_sign_in = false
+
+[auth.oidc]
+issuer             = "https://id.example.com"
+client_id          = "torrentd"
+client_secret_file = "/etc/torrentd/oidc-secret"   # leave out for a public client
+request_scopes     = ["groups"]
+roles_claim        = "groups"
+
+[auth.oidc.roles]
+"torrent-admins"  = ["write"]
+"torrent-viewers" = ["read"]
+```
+
+| Key | Meaning |
+| --- | --- |
+| `issuer` | The provider's issuer URL, exactly as its `/.well-known/openid-configuration` spells it. `https`, or `http` on a loopback host. |
+| `client_id` | The client you registered. |
+| `client_secret_file` | A file holding the client's secret, readable by the daemon and nobody else. Read at each use, so a rotated secret needs no restart. Leave it out for a public client. |
+| `request_scopes` | OAuth scopes to ask for beside `openid`, such as the one that puts the roles in the ID token. Default none. |
+| `roles_claim` | The ID token claim with the roles. |
+| `roles` | What each role may do: any of `read`, `write` (which implies `read`) and `metrics`. |
+| `session_ttl_secs` | How long such a session lasts: 60 to 86400, default 3600. |
+| `backchannel_logout` | Accept the provider's logout tokens, below. Default `false`. |
+
+All of `[auth]` is read once, at startup: restart to apply it.
+
+**Signing in.** `torrentctl` offers what the daemon has on: `Ctrl-O` signs in
+with a browser on the same machine, and `Ctrl-D` shows a page and a code to
+use on any device. A role with only `metrics` can scrape and nothing else: it
+cannot use `torrentctl`, nor end its own session early.
+
+**Access is denied unless a role grants it.** Someone with several mapped
+roles gets the scopes of all of them. Someone with none, or whose claim is
+missing or is not an array of strings, gets no session, and the log says
+which it was. Roles are read at sign-in, so a change at the provider applies
+from the person's next one.
+
+**Someone removed at the provider keeps access until their session ends.**
+That is at most `session_ttl_secs`, or at once with back-channel logout.
+Set `backchannel_logout = true` and register
+`https://<the daemon>/v1/oidc/backchannel-logout` as the client's
+back-channel logout URI. The provider has to be able to reach it. When it
+sends a logout token, every session of that person ends, and their open
+event streams close about a second later; a token that names only one
+provider session (`sid`) ends the sessions begun in it. Whether disabling or
+deleting an account sends one is up to the provider, so check that yours
+does. A logout token that never reaches the daemon ends nothing, unless the
+daemon was down: a restart ends every session anyway.
+
+**To turn the shared password off**, set `password_sign_in = false` under
+`[auth]`. `POST /v1/sessions` then answers `403 password-sign-in-disabled`.
+Static tokens keep working.
+
+**When the provider is gone**, nobody new can sign in through it. Sessions
+already issued last until they expire, static tokens keep working, and
+torrents are not affected: the daemon starts and seeds without it. To get
+back in:
+
+- with the password still on, sign in with it; or
+- use a static `write` token kept for this, as §6a says; or
+- set `password_sign_in = true` with a `password_hash` (`torrentd --config …
+  hash-password`) and restart. That needs only access to the host.
+
+With `password_sign_in = false`, keep such a token or be sure you can reach
+the host.
+
+**The daemon talks to the provider itself**, over the host's own route and
+not a profile's tunnel, and `HTTPS_PROXY` applies. With
+`network_kill_switch = true` that route is closed to it: only a provider or
+a proxy listening on loopback can be reached (§11).
+
+Each sign-in is logged on `torrentd::auth` with the person's `sub`, the
+provider's own id for them, and every request they make is logged with it.
+No token, code or email is. A refused sign-in is logged with its reason, and
+counted in `torrentd_auth_login_failures_total` as `oidc_refused`,
+`oidc_throttled` or `oidc_unavailable`. Starting sign-ins is throttled like
+password attempts (§6a), but on its own budget: neither can lock out the
+other.
+
 ## 7. Limits and sysctls
 
 The daemon sets none of these itself.
@@ -1360,13 +1466,16 @@ The daemon sets none of these itself.
   `409` `torrent-exists`; re-read the torrent), and a pool verification's
   rechecks may still start. Every operation that takes a body checks the
   token from the request head, before it reads a byte of the body, except
-  `POST /v1/sessions`, which takes none: a request without a valid `write`
+  the ones that take none: `POST /v1/sessions`, `POST /v1/oidc/authorizations`,
+  `POST /v1/oidc/sessions` and `POST /v1/oidc/backchannel-logout`. To any
+  other, a request without a valid `write`
   credential is answered `401` or `403` at once, so it can neither hold a
   connection until the deadline nor make the daemon buffer its body. A body
   sent without `Content-Length` (chunked, or HTTP/2 without the header) is
   held in memory as it arrives, up to the operation's limit
   ([body limits](api/README.md#requests-and-responses)), so with `[auth]` configured only a
-  credential holder can make the daemon spend that. Without `[auth]`, any
+  credential holder can make the daemon spend that, beyond the 64 KiB a
+  request to one of those four may carry. Without `[auth]`, any
   same-site caller is admitted as anonymous and can. Every idle connection is
   bounded, but a caller that opens 256 connections, sends nothing on them, and
   opens another as each is closed holds every API connection, and `/healthz`
@@ -1902,7 +2011,8 @@ operation's lines by `trace_id`. A line outside any span has neither key.
 Every API request runs in a span named `request`, carrying its
 `request_id` (the response's `X-Request-Id`), `method`, `route` template,
 `status`, and caller (`principal`: `session`, `token` or `anonymous`, and a
-static token's `token_name`, never the token). Work the request hands to
+static token's `token_name` or, for someone an OpenID Connect provider signed
+in, their `sub`, never the token). Work the request hands to
 another task or thread stays inside it, so an engine line an adoption causes
 has the request's `trace_id`. Every line inside a request also has its
 `request_id` as a key of its own, just before `trace_id`, however deep the

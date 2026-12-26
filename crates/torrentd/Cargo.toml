@@ -18,7 +18,8 @@ libtorrent-safe = { workspace = true }
 
 # Async runtime + HTTP
 tokio = { workspace = true }
-kynos = { workspace = true }
+# `form`: a back-channel logout request's body.
+kynos = { workspace = true, features = ["form"] }
 jiff = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
@@ -42,7 +43,7 @@ opentelemetry-http = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 # The http/protobuf exporter's client: the workspace's reqwest, blocking,
 # since the batch span processor exports from a thread of its own.
-reqwest = { workspace = true, features = ["blocking"] }
+reqwest = { workspace = true, features = ["blocking", "form"] }
 
 # Streams
 async-stream = { workspace = true }
@@ -52,6 +53,8 @@ futures-util = { workspace = true }
 argon2 = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
+# OpenID Connect sign-in: an ID token's signature and claims.
+jsonwebtoken = { workspace = true }
 
 # Errors
 anyhow = { workspace = true }
@@ -91,6 +94,8 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 kynos = { workspace = true, features = ["test-util"] }
 proptest = { workspace = true }
+# The mock OpenID Connect provider's keys (http::tests::oidc).
+aws-lc-rs = { workspace = true }
 # Piece hashes for the metainfo the daemon tests build (tests/daemon).
 sha1 = { workspace = true }
 # The in-memory span exporter the redaction test exports to.

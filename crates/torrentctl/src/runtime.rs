@@ -202,7 +202,10 @@ const INPUT_STOP_TIMEOUT: Duration = Duration::from_millis(200);
 /// Returns only once the input thread has stopped (or [`INPUT_STOP_TIMEOUT`]
 /// has passed), so that nothing reads the terminal while, or after, it is
 /// handed back: what the user types from then on is the shell's.
-pub async fn run(model: Model, terminal: &mut DefaultTerminal) -> Ended {
+pub async fn run(mut model: Model, terminal: &mut DefaultTerminal) -> Ended {
+    // Only here, where a person is at the terminal: whatever else drives the
+    // model must never open a browser.
+    model.login.local_browser = crate::screens::login::oidc::browser_here();
     let started = Signals::install().and_then(|signals| Ok((signals, input()?)));
     let (signals, (keys, reader)) = match started {
         Ok(started) => started,
