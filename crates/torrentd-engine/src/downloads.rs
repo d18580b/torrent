@@ -544,10 +544,14 @@ pub(crate) fn complete(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
 }
 
 /// Have the `.download` record say that `d`'s payload is to be checked, where
-/// it is and the record does not yet. Returns `false` where it could not.
+/// it is and the record does not yet. Returns `false` where it could not, and
+/// where the record is still to be written, by the add that is running.
 fn record_check(h: TorrentHandle, d: &Download, ctx: &HandlerCtx<'_>) -> bool {
     if !d.recheck || d.recheck_recorded {
         return true;
+    }
+    if !d.recorded {
+        return false;
     }
     if let Err(e) = ctx
         .torrents

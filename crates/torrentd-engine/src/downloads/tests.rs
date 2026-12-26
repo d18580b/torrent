@@ -892,6 +892,11 @@ fn no_save_and_no_check_goes_ahead_of_the_record_that_one_is_due() {
     w.has(h, SIZE);
     complete(h, &blocked);
     assert_eq!(w.rechecks(), 0);
+    // Its add has yet to write the record.
+    w.state.update_download(&p(), h, |d| d.recorded = false);
+    complete(h, &w.ctx());
+    assert_eq!(w.rechecks(), 0);
+    w.state.update_download(&p(), h, |d| d.recorded = true);
 
     complete(h, &w.ctx());
     assert_eq!(w.rechecks(), 1);
