@@ -7,6 +7,7 @@ use super::mounts::parse_mountinfo;
 use super::*;
 
 mod diff;
+mod downloads;
 
 fn write_cfg(dir: &Path, body: &str) -> PathBuf {
     let p = dir.join("torrentd.toml");
@@ -113,6 +114,7 @@ fn host_profile() -> ProfileConfig {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     }
 }
 
@@ -137,6 +139,7 @@ fn vpn_profile() -> ProfileConfig {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     }
 }
 
@@ -2134,6 +2137,7 @@ fn an_http_listen_port_a_profile_listens_on_is_refused() {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let msg = format!("{:#}", c.validate_http_listen_port().unwrap_err());
     assert!(msg.contains("\"acct_a\""), "got: {msg}");

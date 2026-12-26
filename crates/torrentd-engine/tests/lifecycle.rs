@@ -633,6 +633,7 @@ fn an_upload_mode_torrent_never_takes_a_piece_from_a_willing_seeder() {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
 
     // One payload per path, so each of A's torrents has exactly one peer and
@@ -1030,6 +1031,7 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let p = &profile.id;
 
@@ -1333,6 +1335,7 @@ fn a_magnet_on_a_dht_host_profile_carries_the_discovery_guards() {
         allowed_tracker_domains: vec!["tracker.example".into()],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let s = Session::new(&support::local_seed_settings()).unwrap();
@@ -1424,6 +1427,7 @@ fn public_magnet_metadata_lifts_the_discovery_guards_and_private_keeps_them() {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let engine: Arc<dyn TorrentEngine> =

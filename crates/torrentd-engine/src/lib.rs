@@ -100,6 +100,7 @@ pub use port_forward::PortMapRequest;
 pub use port_forward::RenewOutcome;
 pub use profile::bind_endpoint;
 pub use profile::ClientIdentity;
+pub use profile::DownloadConfig;
 pub use profile::ProfileConfig;
 pub use profile::ProfileConfigError;
 pub use profile::ProfileId;

@@ -83,6 +83,62 @@ pub(super) fn check_roots_do_not_alias(
     Ok(())
 }
 
+/// How the trees at `a` and `b` overlap, or `None` where neither holds any of
+/// the other: the clause a refusal puts after naming both.
+///
+/// Both are resolved paths. Beyond one lying inside the other as written, two
+/// tests see through a mount, as [`check_roots_do_not_alias`]'s do:
+///
+/// 1. one's `(st_dev, st_ino)` is the other's or that of a directory above
+///    it, for the paths that exist;
+/// 2. by the mount table, a part of a filesystem one shows is inside a part
+///    the other shows. A path shows what it sits on and whatever is mounted
+///    beneath it, so a filesystem bound *inside* either is seen as well.
+pub(super) fn overlap(a: &Path, b: &Path, mountinfo: Option<&str>) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    if a.starts_with(b) || b.starts_with(a) {
+        return Some("one is inside the other".to_string());
+    }
+    let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    for (inner, outer) in [(a, b), (b, a)] {
+        let Some(id) = identity(outer) else { continue };
+        if let Some(same) = inner.ancestors().find(|anc| identity(anc) == Some(id)) {
+            return Some(format!(
+                "{} is {} reached by another path (a bind mount?)",
+                outer.display(),
+                same.display(),
+            ));
+        }
+    }
+    let mounts = parse_mountinfo(mountinfo?);
+    let shown = |p: &Path| -> Vec<(&str, PathBuf)> {
+        locate_on_filesystem(&mounts, p)
+            .into_iter()
+            .chain(
+                mounts
+                    .iter()
+                    .filter(|m| m.mount_point.starts_with(p))
+                    .map(|m| (m.dev, m.fs_root.clone())),
+            )
+            .collect()
+    };
+    let shown_by_b = shown(b);
+    for (dev_a, fs_a) in shown(a) {
+        for (dev_b, fs_b) in &shown_by_b {
+            if dev_a == *dev_b && (fs_a.starts_with(fs_b) || fs_b.starts_with(&fs_a)) {
+                return Some(format!(
+                    "they show {} and {} of one filesystem (device {dev_a}), reached through \
+                     different mounts",
+                    fs_a.display(),
+                    fs_b.display(),
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// One line of `/proc/self/mountinfo`: the device (`major:minor`), the
 /// directory of that filesystem mounted here, and where it is mounted.
 #[derive(Debug)]

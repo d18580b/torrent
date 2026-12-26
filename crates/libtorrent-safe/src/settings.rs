@@ -147,6 +147,10 @@ pub struct Settings {
     pub active_seeds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload_rate_limit: Option<u32>,
+    /// Bytes a second the session may take from peers; 0 is unlimited, the
+    /// preset's value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_rate_limit: Option<u32>,
 
     // ---- Disk / IO ----
     #[serde(skip_serializing_if = "Option::is_none")]

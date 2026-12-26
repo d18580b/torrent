@@ -40,6 +40,7 @@ fn each_profile_field_changed_alone(base: &ProfileConfig) -> Vec<FieldEdit> {
         allowed_tracker_domains,
         allowed_tracker_urls,
         upload_rate_limit,
+        downloads,
     } = base;
     let with = |edit: &dyn Fn(&mut ProfileConfig)| {
         let mut p = base.clone();
@@ -67,6 +68,8 @@ fn each_profile_field_changed_alone(base: &ProfileConfig) -> Vec<FieldEdit> {
     assert_ne!(allowed_tracker_domains, &new_domains);
     assert_ne!(allowed_tracker_urls, &new_urls);
     assert_ne!(upload_rate_limit, &new_rate);
+    let new_downloads = Some(download_config());
+    assert_ne!(downloads, &new_downloads);
 
     use ProfileChangeKind::Identity;
     use ProfileChangeKind::NonIdentity;
@@ -106,7 +109,53 @@ fn each_profile_field_changed_alone(base: &ProfileConfig) -> Vec<FieldEdit> {
             NonIdentity,
             with(&|p| p.upload_rate_limit = new_rate),
         ),
+        (
+            "download_dir",
+            NonIdentity,
+            with(&|p| p.downloads = new_downloads.clone()),
+        ),
     ]
+}
+
+fn download_config() -> torrentd_engine::DownloadConfig {
+    torrentd_engine::DownloadConfig {
+        dir: PathBuf::from("/data/downloads"),
+        rate_limit: Some(1_000_000),
+        free_space_reserve: 1 << 30,
+    }
+}
+
+/// On a profile that downloads already, each download key is reported by its
+/// own name, and stopping downloads is reported as `download_dir`.
+#[test]
+fn each_download_key_changed_alone_is_reported_alone() {
+    let dir = tempdir().unwrap();
+    let mut a = Config::load(&write_cfg(dir.path(), &single_session())).unwrap();
+    a.profile[0].downloads = Some(download_config());
+    let edited = |edit: &dyn Fn(&mut torrentd_engine::DownloadConfig)| {
+        let mut d = download_config();
+        edit(&mut d);
+        Some(d)
+    };
+    for (key, downloads) in [
+        ("download_dir", edited(&|d| d.dir = "/data/other".into())),
+        ("download_dir", None),
+        ("download_rate_limit", edited(&|d| d.rate_limit = None)),
+        (
+            "download_free_space_reserve",
+            edited(&|d| d.free_space_reserve = 0),
+        ),
+    ] {
+        let mut b = a.clone();
+        b.profile[0].downloads = downloads;
+        assert_eq!(
+            Config::diff(&a, &b).profile_changes,
+            vec![ProfileChange {
+                what: format!("public.{key}"),
+                kind: ProfileChangeKind::NonIdentity,
+            }],
+        );
+    }
 }
 
 #[test]
