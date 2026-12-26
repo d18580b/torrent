@@ -341,10 +341,11 @@ token from any source that is not visible ASCII (a space, a control or a
 non-ASCII character) is refused at startup. With no token, it
 asks for the operator password, or signs you in with the daemon's OpenID
 Connect provider where it has one (`Ctrl-O` in a browser, `Ctrl-D` with a code
-on another device), and holds the session token it gets in memory, revoking it however the client exits: a quit, the terminal closing
-(`SIGHUP`), `SIGINT` or `SIGTERM`, an error reading the terminal or drawing
-to it, the end of its input, or a panic. A sign-in still in flight is waited
-for and its token revoked too. Outside a quit, the revocation is given five
+on another device), and holds the session token it gets in memory, revoking it
+however the client exits: a quit, the terminal closing (`SIGHUP`), `SIGINT`
+or `SIGTERM`, an error reading the terminal or drawing to it, the end of its
+input, or a panic. A password or code already sent is waited for and its
+token revoked too. Outside a quit, the revocation is given five
 seconds and a second signal skips it (the same signal again within a second,
 such as the second `SIGHUP` a closing terminal sends, does not); a token that
 could not be revoked is reported once the terminal is restored, and stays
