@@ -234,9 +234,9 @@ pub struct SessionStore {
 }
 
 /// How long a provider's logout is remembered against sign-ins that started
-/// before it: longer than any sign-in request may run
-/// (`http::v1::REQUEST_DEADLINE`).
-const LOGOUT_MEMORY: Duration = Duration::from_secs(120);
+/// before it: longer than a device sign-in may keep a token it could not check
+/// yet, and then any request may run (`http::v1::REQUEST_DEADLINE`).
+const LOGOUT_MEMORY: Duration = oidc::MAX_DEVICE_LIFETIME.saturating_add(Duration::from_secs(120));
 
 /// One live session.
 #[derive(Clone, Debug)]
@@ -267,7 +267,7 @@ impl SessionStore {
     /// Mint a session token for `person`, holding `scopes` for `ttl`.
     ///
     /// `None` where the provider logged them out after `since`, the moment
-    /// their sign-in began: the logout found no session to end yet, and one
+    /// before it was asked who they are: the logout found no session to end yet, and one
     /// issued now would outlive it.
     pub fn create_for(
         &self,

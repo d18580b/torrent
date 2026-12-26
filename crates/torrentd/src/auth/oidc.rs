@@ -98,7 +98,7 @@ const FAILURE_MEMORY: Duration = Duration::from_secs(2);
 const CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// The longest a device sign-in may take, whatever the provider allows.
-const MAX_DEVICE_LIFETIME: Duration = Duration::from_secs(30 * 60);
+pub(super) const MAX_DEVICE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// RFC 8628 §3.5: the polling interval where the provider names none, and
 /// what each `slow_down` adds to it.
@@ -147,8 +147,9 @@ impl OidcConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        let issuer = provider_url(&self.issuer)
-            .map_err(|why| anyhow::anyhow!("[auth.oidc] issuer {:?}: {why}", self.issuer))?;
+        let issuer = provider_url(&self.issuer).map_err(|why| {
+            anyhow::anyhow!("[auth.oidc] issuer {:?}: {why}", shown(&self.issuer))
+        })?;
         if issuer.query().is_some() || issuer.fragment().is_some() {
             anyhow::bail!(
                 "[auth.oidc] issuer {:?}: an issuer has no query or fragment",
@@ -242,6 +243,26 @@ fn provider_url(text: &str) -> Result<Url, String> {
     }
 }
 
+/// `url` as a message may quote it: what precedes the last `@` of one that
+/// carries credentials, or does not parse and may, is replaced by `***`. An
+/// `@` in the path of such a URL hides more than it must, never less.
+fn shown(url: &str) -> std::borrow::Cow<'_, str> {
+    // `user:password@host` parses, as a URL of the scheme `user`.
+    let clean = Url::parse(url).is_ok_and(|url| {
+        !url.cannot_be_a_base() && url.username().is_empty() && url.password().is_none()
+    });
+    match url.rfind('@') {
+        Some(at) if !clean => {
+            let scheme = ["https://", "http://"]
+                .into_iter()
+                .find(|scheme| url.starts_with(scheme))
+                .unwrap_or_default();
+            format!("{scheme}***{}", &url[at..]).into()
+        }
+        _ => url.into(),
+    }
+}
+
 fn is_loopback(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     host == "localhost"
@@ -303,6 +324,9 @@ impl LogoutTarget {
 pub struct Identity {
     pub person: Person,
     pub scopes: Vec<Scope>,
+    /// When the provider was about to be asked for the token that says so. A
+    /// logout since then may be one that token does not know of.
+    pub since: Instant,
 }
 
 /// Why a sign-in did not produce an [`Identity`].
@@ -388,6 +412,16 @@ enum Flow {
         interval: Duration,
         next_poll: Instant,
     },
+    /// A device sign-in the person finished, whose token could not be checked
+    /// yet: the provider grants a device code only once, so its answer is
+    /// kept for the next poll.
+    Granted {
+        answer: TokenAnswer,
+        /// [`Identity::since`].
+        since: Instant,
+        interval: Duration,
+        next_poll: Instant,
+    },
 }
 
 /// The provider's discovery document, as far as it is used.
@@ -428,6 +462,7 @@ pub struct Oidc {
     provider: tokio::sync::Mutex<Provider>,
     pending: Mutex<HashMap<String, Pending>>,
     key_refresh_cooldown: Duration,
+    provider_max_age: Duration,
 }
 
 impl std::fmt::Debug for Oidc {
@@ -529,6 +564,7 @@ impl Oidc {
             provider: tokio::sync::Mutex::default(),
             pending: Mutex::default(),
             key_refresh_cooldown: KEY_REFRESH_COOLDOWN,
+            provider_max_age: PROVIDER_MAX_AGE,
         }
     }
 
@@ -538,6 +574,15 @@ impl Oidc {
     pub(crate) fn without_key_cooldown(config: OidcConfig) -> Self {
         Self {
             key_refresh_cooldown: Duration::ZERO,
+            ..Self::new(config)
+        }
+    }
+
+    /// The same, using the provider's metadata and keys for `max_age`.
+    #[cfg(test)]
+    pub(crate) fn with_provider_max_age(config: OidcConfig, max_age: Duration) -> Self {
+        Self {
+            provider_max_age: max_age,
             ..Self::new(config)
         }
     }
@@ -583,6 +628,7 @@ impl Oidc {
         code: &str,
         state: &str,
     ) -> Result<Identity, SignInError> {
+        let since = Instant::now();
         let (expected, nonce, verifier, redirect_uri) = {
             let mut pending = self.pending.lock();
             match pending.get(id) {
@@ -615,7 +661,7 @@ impl Oidc {
             .post(&metadata, &metadata.token_endpoint, &form)
             .await?
         {
-            Answer::Granted(answer) => self.identify(answer, Some(&nonce)).await,
+            Answer::Granted(answer) => self.identify(&answer, Some(&nonce), since).await,
             Answer::Error(code) => Err(refused_by_provider(&code)),
         }
     }
@@ -665,10 +711,20 @@ impl Oidc {
     /// provider is asked no more often than it allows, however often this
     /// is.
     pub async fn poll_device(&self, id: &str) -> Result<Identity, SignInError> {
+        let since = Instant::now();
         let device_code = {
             let mut pending = self.pending.lock();
             let now = Instant::now();
             match pending.get_mut(id) {
+                Some(Pending {
+                    expires,
+                    flow: Flow::Granted { next_poll, .. },
+                }) if *expires > now => {
+                    if now < *next_poll {
+                        return Err(SignInError::Pending(*next_poll - now));
+                    }
+                    None
+                }
                 Some(Pending {
                     expires,
                     flow:
@@ -682,10 +738,13 @@ impl Oidc {
                         return Err(SignInError::Pending(*next_poll - now));
                     }
                     *next_poll = now + *interval;
-                    device_code.clone()
+                    Some(device_code.clone())
                 }
                 _ => return Err(SignInError::NotFound),
             }
+        };
+        let Some(device_code) = device_code else {
+            return self.finish_device(id, None).await;
         };
         let metadata = self.metadata().await.map_err(SignInError::Unavailable)?;
         let form = [("grant_type", DEVICE_GRANT), ("device_code", &device_code)];
@@ -695,11 +754,7 @@ impl Oidc {
             .await?;
         let code = match answer {
             Answer::Granted(answer) => {
-                self.pending.lock().remove(id);
-                // RFC 8628 has no nonce to check. The token comes straight
-                // from the token endpoint, for a device code only this
-                // process holds, so there is nothing to replay.
-                return self.identify(answer, None).await;
+                return self.finish_device(id, Some((answer, since))).await;
             }
             Answer::Error(code) => code,
         };
@@ -732,6 +787,52 @@ impl Oidc {
                 Err(refused_by_provider(&code))
             }
         }
+    }
+
+    /// Finish the device sign-in `id` with the answer just `granted`, or the
+    /// one kept from before. It is out of `pending` while its token is
+    /// checked, so it buys one session at most, and goes back only where the
+    /// provider's keys could not be had to check it with.
+    async fn finish_device(
+        &self,
+        id: &str,
+        granted: Option<(TokenAnswer, Instant)>,
+    ) -> Result<Identity, SignInError> {
+        let Some(Pending { expires, flow }) = self.pending.lock().remove(id) else {
+            return Err(SignInError::NotFound);
+        };
+        let (answer, since, interval) = match (flow, granted) {
+            (Flow::Device { interval, .. }, Some((answer, since))) => (answer, since, interval),
+            (
+                Flow::Granted {
+                    answer,
+                    since,
+                    interval,
+                    ..
+                },
+                None,
+            ) => (answer, since, interval),
+            _ => return Err(SignInError::NotFound),
+        };
+        // RFC 8628 has no nonce to check. The token comes straight from the
+        // token endpoint, for a device code only this process holds, so there
+        // is nothing to replay.
+        let identified = self.identify(&answer, None, since).await;
+        if matches!(identified, Err(SignInError::Unavailable(_))) {
+            self.pending.lock().insert(
+                id.to_owned(),
+                Pending {
+                    expires,
+                    flow: Flow::Granted {
+                        answer,
+                        since,
+                        interval,
+                        next_poll: Instant::now() + interval,
+                    },
+                },
+            );
+        }
+        identified
     }
 
     /// Check a logout token (OpenID Connect Back-Channel Logout 1.0, §2.6)
@@ -793,13 +894,15 @@ impl Oidc {
     /// Who the ID token in `answer` is for, and what their roles grant.
     async fn identify(
         &self,
-        answer: TokenAnswer,
+        answer: &TokenAnswer,
         nonce: Option<&str>,
+        since: Instant,
     ) -> Result<Identity, SignInError> {
         let token = answer
             .id_token
+            .as_deref()
             .ok_or_else(|| SignInError::Refused("the provider returned no ID token".to_owned()))?;
-        let all = self.verified(&token).await?;
+        let all = self.verified(token).await?;
         let claims: IdClaims = typed(all.clone())?;
         // OpenID Connect Core §3.1.3.7, steps 3 to 5: a token this client
         // shares with others must say it was issued to this one.
@@ -854,6 +957,7 @@ impl Oidc {
                 sid: claims.sid,
             },
             scopes,
+            since,
         })
     }
 
@@ -902,7 +1006,7 @@ impl Oidc {
         let held = provider
             .keys
             .as_ref()
-            .filter(|(at, _)| at.elapsed() < PROVIDER_MAX_AGE);
+            .filter(|(at, _)| at.elapsed() < self.provider_max_age);
         let found = held.and_then(|(_, keys)| find_key(keys, header));
         if let Some(key) = found {
             return Ok(key);
@@ -944,7 +1048,7 @@ impl Oidc {
 
     async fn metadata_in(&self, provider: &mut Provider) -> Result<Metadata, String> {
         if let Some((at, metadata)) = &provider.metadata {
-            if at.elapsed() < PROVIDER_MAX_AGE {
+            if at.elapsed() < self.provider_max_age {
                 return Ok(metadata.clone());
             }
         }
@@ -956,7 +1060,8 @@ impl Oidc {
         if metadata.issuer != self.config.issuer {
             return Err(format!(
                 "its discovery document names the issuer {:?}, not the configured {:?}",
-                metadata.issuer, self.config.issuer
+                shown(&metadata.issuer),
+                self.config.issuer
             ));
         }
         provider.metadata = Some((Instant::now(), metadata.clone()));
@@ -975,7 +1080,7 @@ impl Oidc {
             }
         }
         let got = async {
-            let url = provider_url(url).map_err(|why| format!("{url}: {why}"))?;
+            let url = provider_url(url).map_err(|why| format!("{}: {why}", shown(url)))?;
             let path = url.path().to_owned();
             let request = self.client()?.get(url);
             let (status, body) = exchange(request).await?;
@@ -1088,7 +1193,7 @@ async fn exchange(
 }
 
 fn endpoint(url: &str) -> Result<Url, SignInError> {
-    provider_url(url).map_err(|why| SignInError::Unavailable(format!("{url}: {why}")))
+    provider_url(url).map_err(|why| SignInError::Unavailable(format!("{}: {why}", shown(url))))
 }
 
 /// The refusal an OAuth error `code` stands for. Those that say the daemon
@@ -1212,6 +1317,33 @@ pub(crate) mod tests {
             "http://localhost:9000/",
         ] {
             config(issuer).validate().unwrap();
+        }
+    }
+
+    /// Nothing that refuses an issuer repeats the credentials in it, whether
+    /// or not it parses.
+    #[test]
+    fn a_refused_issuer_is_shown_without_its_credentials() {
+        for (issuer, quoted) in [
+            ("https://user:hunter2@id.example", "https://***@id.example"),
+            ("https://hunter2@id.example/x", "https://***@id.example/x"),
+            ("https://u:hunter2@id.example?q", "https://***@id.example?q"),
+            ("https:u:hunter2@id.example", "***@id.example"),
+            ("https://u:hun@ter2@id.example", "https://***@id.example"),
+            (
+                "https://u:hunter2@id.example:port",
+                "https://***@id.example:port",
+            ),
+            ("u:hunter2@id.example", "***@id.example"),
+            ("ftp://u:hunter2@id.example", "***@id.example"),
+        ] {
+            let e = config(issuer).validate().unwrap_err().to_string();
+            assert!(e.contains(&format!("{quoted:?}")), "{issuer}: {e}");
+            assert!(!e.contains("hun") && !e.contains("ter2"), "{issuer}: {e}");
+        }
+        for clean in ["http://id.example/@home", "ftp://id.example"] {
+            let e = config(clean).validate().unwrap_err().to_string();
+            assert!(e.contains(clean), "{e}");
         }
     }
 

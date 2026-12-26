@@ -102,8 +102,22 @@ struct Provider {
     device: Vec<&'static str>,
     device_endpoint: bool,
     auth_methods: Option<Vec<&'static str>>,
+    /// What the discovery document says of an endpoint instead.
+    endpoints: HashMap<&'static str, String>,
+    /// Answers `/keys` with a 500.
+    keys_down: bool,
+    /// Where `/token` redirects every request instead of answering it.
+    token_moved_to: Option<String>,
+    /// Holds the next answer of `/token`: told once it is made, and waited
+    /// for before it is sent.
+    hold: Option<Hold>,
     /// Every request: its path, `Authorization` and form.
     seen: Vec<(String, Option<String>, HashMap<String, String>)>,
+}
+
+struct Hold {
+    made: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 struct Issuer {
@@ -161,8 +175,13 @@ impl Provider {
                 if let Some(methods) = &self.auth_methods {
                     doc["token_endpoint_auth_methods_supported"] = json!(methods);
                 }
+                for (name, url) in &self.endpoints {
+                    doc[*name] = json!(url);
+                }
                 (200, doc)
             }
+            "/token" if self.token_moved_to.is_some() => (307, json!({})),
+            "/keys" if self.keys_down => (500, json!({})),
             "/keys" => (200, json!({"keys": self.keys})),
             "/device" => (
                 200,
@@ -217,6 +236,10 @@ impl Issuer {
             device: vec![],
             device_endpoint: true,
             auth_methods: None,
+            endpoints: HashMap::new(),
+            keys_down: false,
+            token_moved_to: None,
+            hold: None,
             seen: vec![],
         }));
         let server = tokio::spawn(Self::serve(listener, Arc::clone(&provider)));
@@ -258,16 +281,23 @@ impl Issuer {
             }
             let path = head.split(' ').nth(1).unwrap().to_owned();
             let form = form_of(&body);
-            let (status, answer) = {
+            let ((status, answer), location, hold) = {
                 let mut provider = provider.lock();
                 let answer = provider.answer(&path, &form);
+                let location = provider.token_moved_to.clone().filter(|_| answer.0 == 307);
+                let hold = (path == "/token").then(|| provider.hold.take()).flatten();
                 provider.seen.push((path, header("authorization"), form));
-                answer
+                (answer, location, hold)
             };
+            if let Some(hold) = hold {
+                hold.made.send(()).unwrap();
+                hold.release.await.unwrap();
+            }
+            let location = location.map_or_else(String::new, |to| format!("location: {to}\r\n"));
             let answer = answer.to_string();
             let response = format!(
                 "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\n\
-                 content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                 content-length: {}\r\n{location}connection: close\r\n\r\n{answer}",
                 answer.len()
             );
             stream.write_all(response.as_bytes()).await.unwrap();
@@ -341,6 +371,14 @@ fn harness_with(
     auth.validate().unwrap();
     state.auth = Some(Auth::new(auth));
     Harness::new(cov, state, tokens)
+}
+
+/// The same, with `oidc` as its provider.
+fn harness_of(oidc: Oidc) -> Harness {
+    let h = harness(&Coverage::new(), oidc.config.clone());
+    let mut state = (*h.state).clone();
+    state.auth.as_mut().unwrap().oidc = Some(Arc::new(oidc));
+    Harness::new(&Coverage::new(), state, h.tokens)
 }
 
 async fn post(h: &Harness, path: &str, body: Value) -> TestResponse {
@@ -893,14 +931,7 @@ async fn a_foreign_state_is_refused_and_spends_the_sign_in() {
 #[tokio::test]
 async fn a_rotated_key_is_picked_up() {
     let issuer = Issuer::start().await;
-    let mut h = harness(&Coverage::new(), issuer.config());
-    {
-        let state = Arc::get_mut(&mut h.state).unwrap();
-        let mut auth = state.auth.clone().unwrap();
-        auth.oidc = Some(Arc::new(Oidc::without_key_cooldown(issuer.config())));
-        state.auth = Some(auth);
-    }
-    let h = Harness::new(&Coverage::new(), (*h.state).clone(), h.tokens);
+    let h = harness_of(Oidc::without_key_cooldown(issuer.config()));
     token(&h, &issuer).await;
     let next = SigningKey::ec("k2");
     issuer.provider.lock().keys = vec![next.jwk()];
@@ -911,6 +942,82 @@ async fn a_rotated_key_is_picked_up() {
     issuer.mint(move |claims| old.sign(&claims));
     let resp = sign_in(&h, &issuer).await;
     assert_problem(&resp, 403, "oidc-sign-in-refused");
+}
+
+/// A key the provider withdrew is trusted until the keys held are too old,
+/// and no longer: its `kid` is still among them, so nothing else would drop it.
+#[tokio::test]
+async fn a_withdrawn_key_is_refused_once_the_keys_held_are_too_old() {
+    for (max_age, status) in [(Duration::from_secs(3600), 201), (Duration::ZERO, 403)] {
+        let issuer = Issuer::start().await;
+        let h = harness_of(Oidc::with_provider_max_age(issuer.config(), max_age));
+        token(&h, &issuer).await;
+        issuer.provider.lock().keys = vec![SigningKey::ec("k2").jwk()];
+        let resp = sign_in(&h, &issuer).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            status,
+            "{max_age:?}: {}",
+            resp.text()
+        );
+        if status == 403 {
+            assert_problem(&resp, 403, "oidc-sign-in-refused");
+        }
+    }
+}
+
+/// A code and the client's secret go to the token endpoint and nowhere it
+/// redirects to.
+#[tokio::test]
+async fn a_redirect_of_the_token_endpoint_is_not_followed() {
+    let secret = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(secret.path(), "s3cret").unwrap();
+    let (issuer, elsewhere) = (Issuer::start().await, Issuer::start().await);
+    let to = format!("{}/token", elsewhere.provider.lock().url);
+    issuer.provider.lock().token_moved_to = Some(to);
+    let mut config = issuer.config();
+    config.client_secret_file = Some(secret.path().to_owned());
+    let h = harness(&Coverage::new(), config);
+    let resp = sign_in(&h, &issuer).await;
+    assert_problem(&resp, 503, "identity-provider-unavailable");
+    assert_eq!(issuer.asked("/token"), 1);
+    assert_eq!(elsewhere.provider.lock().seen.len(), 0);
+}
+
+/// Every endpoint the discovery document names is held to `https`, as the
+/// issuer is. `0.0.0.0` is not a loopback address, and Linux connects it to
+/// this host, so the mock would answer there if it were asked.
+#[tokio::test]
+async fn a_plain_http_endpoint_elsewhere_is_refused() {
+    for (name, path) in [
+        ("authorization_endpoint", "/authorize"),
+        ("token_endpoint", "/token"),
+        ("device_authorization_endpoint", "/device"),
+        ("jwks_uri", "/keys"),
+    ] {
+        let issuer = Issuer::start().await;
+        let config = issuer.config();
+        {
+            let mut provider = issuer.provider.lock();
+            let url = provider.url.replace("127.0.0.1", "0.0.0.0") + path;
+            provider.endpoints.insert(name, url);
+        }
+        let h = harness(&Coverage::new(), config);
+        let resp = match name {
+            "authorization_endpoint" => {
+                let body = json!({"redirect_uri": REDIRECT});
+                post(&h, "/v1/oidc/authorizations", body).await
+            }
+            "device_authorization_endpoint" => {
+                h.send("POST", "/v1/oidc/device-authorizations", None, None)
+                    .await
+            }
+            _ => sign_in(&h, &issuer).await,
+        };
+        assert_eq!(resp.status().as_u16(), 503, "{name}: {}", resp.text());
+        assert_problem(&resp, 503, "identity-provider-unavailable");
+        assert_eq!(issuer.asked(path), 0, "{name}");
+    }
 }
 
 /// Unsigned junk at the logout endpoint cannot make the daemon ask the
@@ -1043,6 +1150,75 @@ async fn a_device_sign_in_ends_as_the_provider_says() {
             assert_problem(&resp, 404, "sign-in-not-found");
         }
     }
+}
+
+/// The provider grants a device code once, so a sign-in whose token could not
+/// be checked for want of the keys is finished by a later poll, without asking
+/// for the token again. A logout in between still counts.
+#[tokio::test]
+async fn an_approved_device_sign_in_survives_the_keys_being_unavailable() {
+    for logged_out in [false, true] {
+        let issuer = Issuer::start().await;
+        issuer.provider.lock().keys_down = true;
+        let h = harness(&Coverage::new(), issuer.config());
+        let device: Value = h
+            .send("POST", "/v1/oidc/device-authorizations", None, None)
+            .await
+            .json();
+        let poll = json!({
+            "kind": "device", "device_authorization_id": device["device_authorization_id"],
+        });
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        let resp = post(&h, "/v1/oidc/sessions", poll.clone()).await;
+        assert_problem(&resp, 503, "identity-provider-unavailable");
+        let resp = post(&h, "/v1/oidc/sessions", poll.clone()).await;
+        assert_problem(&resp, 409, "sign-in-pending");
+
+        issuer.provider.lock().keys_down = false;
+        // Past the time a failed fetch is remembered for.
+        tokio::time::sleep(Duration::from_millis(2050)).await;
+        if logged_out {
+            let logout = issuer.logout_token(|_| {});
+            log_out(&h, &logout).await.assert_status(200);
+        }
+        let resp = post(&h, "/v1/oidc/sessions", poll.clone()).await;
+        if logged_out {
+            assert_problem(&resp, 403, "oidc-sign-in-refused");
+        } else {
+            resp.assert_status(201);
+        }
+        assert_eq!(issuer.asked("/token"), 1);
+        let resp = post(&h, "/v1/oidc/sessions", poll).await;
+        assert_problem(&resp, 404, "sign-in-not-found");
+        let sessions = h.state.auth.as_ref().unwrap().sessions.len();
+        assert_eq!(sessions, usize::from(!logged_out));
+    }
+}
+
+/// A logout that lands while the provider is answering a sign-in refuses it:
+/// it found no session to end, and one issued now would outlive it.
+#[tokio::test]
+async fn a_logout_during_a_sign_in_refuses_it() {
+    let issuer = Issuer::start().await;
+    let h = harness(&Coverage::new(), issuer.config());
+    // So the keys are held, and the logout needs nothing of a busy provider.
+    token(&h, &issuer).await;
+    let (made, answered) = tokio::sync::oneshot::channel();
+    let (send, release) = tokio::sync::oneshot::channel();
+    issuer.provider.lock().hold = Some(Hold { made, release });
+    let logout = async {
+        answered.await.unwrap();
+        let resp = log_out(&h, &issuer.logout_token(|_| {})).await;
+        send.send(()).unwrap();
+        resp
+    };
+    let both = async { tokio::join!(sign_in(&h, &issuer), logout) };
+    let (signed_in, logout) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .expect("the logout does not wait for the sign-in");
+    logout.assert_status(200);
+    assert_problem(&signed_in, 403, "oidc-sign-in-refused");
+    assert_eq!(h.state.auth.as_ref().unwrap().sessions.len(), 0);
 }
 
 /// A valid logout token ends the person's sessions and closes the event

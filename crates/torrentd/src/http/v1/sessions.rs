@@ -663,7 +663,6 @@ pub async fn create_oidc_session(
     current: Link<get_current_session>,
     Json(body): Json<CreateOidcSession>,
 ) -> Result<Created<Json<SessionGrant>>, CreateOidcSessionError> {
-    let since = std::time::Instant::now();
     let (Some(auth), Some(oidc)) = (s.auth.as_ref(), provider(&s)) else {
         return Err(CreateOidcSessionError::OidcNotConfigured);
     };
@@ -714,7 +713,7 @@ pub async fn create_oidc_session(
     let scopes = identity.scopes;
     let Some((token, expires_at)) =
         auth.sessions
-            .create_for(identity.person, scopes.clone(), ttl, since)
+            .create_for(identity.person, scopes.clone(), ttl, identity.since)
     else {
         warn!(
             target: "torrentd::auth",
