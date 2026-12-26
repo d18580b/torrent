@@ -72,3 +72,17 @@ path = "fuzz_targets/wireguard_config.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "natpmp_response"
+path = "fuzz_targets/natpmp_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "magnet_info"
+path = "fuzz_targets/magnet_info.rs"
+test = false
+doc = false
+bench = false

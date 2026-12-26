@@ -25,8 +25,8 @@ jobs:
   fuzz:
     name: fuzz untrusted-input parsers (20 min each)
     runs-on: ubuntu-24.04
-    # Five targets at 20 minutes, the build, and room to spare.
-    timeout-minutes: 150
+    # Seven targets at 20 minutes, the build, and room to spare.
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

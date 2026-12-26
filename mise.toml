@@ -290,18 +290,19 @@ description = "The shim FFI, unit and lifecycle suites under ASan, nightly -Zsan
 run = "crates/libtorrent-sys/tests/asan/rust.sh"
 
 # The parsers of input the daemon did not write, fuzzed: another client's
-# .fastresume, a resolver's DNS answer, a request's forwarding headers, and a
-# provider's .ovpn and WireGuard .conf. fuzz/src/lib.rs says what each target
-# feeds its parser and what it asserts of the answer. libFuzzer runs each
-# target under AddressSanitizer, with debug assertions and overflow checks on,
-# for `seconds`; a panic, a failed assertion or a sanitizer report fails the
-# task, and the input that caused it is written to target/fuzz/artifacts/<t>/.
-# Each run starts from target/fuzz/corpus/<t>, which it grows, and from the
-# committed inputs in fuzz/seeds/<t>, which it only reads: an input that once
-# failed belongs there once it is fixed, so every run replays it. CI's fuzz job
-# runs every target for 30 seconds; .github/workflows/fuzz.yml runs them
-# nightly for longer, on a corpus it keeps between runs. Builds on
-# sanitizer-toolchain's nightly.
+# .fastresume, a magnet's info dict from a peer, a resolver's DNS answer, a
+# NAT-PMP gateway's datagram, a request's forwarding headers, and a provider's
+# .ovpn and WireGuard .conf. fuzz/src/lib.rs says what each target feeds its
+# parser and what it asserts of the answer. libFuzzer runs each target under
+# AddressSanitizer, with debug assertions and overflow checks on, for
+# `seconds`; a panic, a failed assertion or a sanitizer report fails the
+# task, and the input that caused it is written to
+# target/fuzz/artifacts/<t>/. Each run starts from target/fuzz/corpus/<t>,
+# which it grows, and from the committed inputs in fuzz/seeds/<t>, which it
+# only reads: an input that once failed belongs there once it is fixed, so
+# every run replays it. CI's fuzz job runs every target for 30 seconds;
+# .github/workflows/fuzz.yml runs them nightly for longer, on a corpus it
+# keeps between runs. Builds on sanitizer-toolchain's nightly.
 [tasks.fuzz]
 description = "Fuzz the untrusted-input parsers (fuzz/): every target, or one, for SECONDS each (needs sanitizer-toolchain)"
 usage = '''

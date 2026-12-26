@@ -2,9 +2,10 @@
 //! fed the fuzzer's bytes, and the properties its answer has to keep.
 //!
 //! Every parser is the daemon's own source file, compiled here by path. Each
-//! needs nothing but `std` and the crates this one depends on, which is why
-//! they live in files of their own; one that grows another dependency fails
-//! this build, and CI runs it, so the two cannot drift apart unseen.
+//! needs nothing but `std`, the crates this one depends on, and the few names
+//! of its parent module stood in for below, which is why they live in files of
+//! their own; one that grows another dependency fails this build, and CI runs
+//! it, so the two cannot drift apart unseen.
 //!
 //! A panic is a finding. So is a property below that does not hold: each is
 //! an `assert!`, which libFuzzer reports as a crash with the input that
@@ -39,6 +40,13 @@ mod openvpn_directives;
 #[path = "../../crates/torrentd/src/vpn/wireguard/config.rs"]
 mod wireguard_config;
 
+#[allow(dead_code)]
+#[path = "../../crates/torrentd/src/vpn/natpmp/wire.rs"]
+mod natpmp_wire;
+
+#[path = "../../crates/torrentd-engine/src/handlers/metadata/info_dict.rs"]
+mod info_dict;
+
 /// `fastresume::read_hints` reads its file through the pool scan's capped
 /// reader. No target reads a file, so this stands in for it: the targets
 /// drive `parse_hints`, which is everything after the read.
@@ -54,6 +62,16 @@ mod scan {
 /// not whether reading one can fail any other way.
 const PROBE_DEST: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 const PROBE_DEST_V6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
+/// The two ways natpmp/wire.rs refuses a datagram, which it names through its
+/// parent module; in the daemon they are variants of torrentd-engine's
+/// `PortForwardError`, whose crate links libtorrent.
+#[derive(Debug)]
+enum PortForwardError {
+    Gateway(u16),
+    #[allow(dead_code)]
+    Parse(String),
+}
 
 /// Another client's `.fastresume`, which the pool reads for migration hints.
 pub fn resume_hints(data: &[u8]) {
@@ -213,5 +231,62 @@ pub fn wireguard_config(data: &[u8]) {
     assert!(sent.len() <= text.lines().count());
     for line in sent {
         assert!(text.lines().any(|l| l == line));
+    }
+}
+
+/// A datagram from the NAT-PMP gateway, or from whatever holds its address.
+/// The first byte is the opcode of the request awaiting an answer, and the
+/// rest is the datagram.
+pub fn natpmp_response(data: &[u8]) {
+    let Some((&opcode, datagram)) = data.split_first() else {
+        return;
+    };
+    let answered = natpmp_wire::answers(datagram, opcode);
+    let mapped = natpmp_wire::decode_response(datagram, opcode);
+    let deleted = natpmp_wire::decode_delete(datagram, opcode);
+    match &mapped {
+        // A lease is what the datagram's own bytes grant, and never port 0
+        // or no time at all.
+        Ok(m) => {
+            assert!(answered);
+            assert!(m.port != 0 && m.lifetime_secs != 0);
+            assert_eq!(datagram[4..8], m.epoch.to_be_bytes());
+            assert_eq!(datagram[10..12], m.port.to_be_bytes());
+            assert_eq!(datagram[12..16], m.lifetime_secs.to_be_bytes());
+            assert!(deleted.is_err(), "a mapping acknowledged a delete");
+        }
+        // A refusal is an answer, to a mapping request and a delete alike.
+        Err(PortForwardError::Gateway(code)) => {
+            assert!(answered && *code != 0);
+            assert!(matches!(&deleted, Err(PortForwardError::Gateway(c)) if c == code));
+        }
+        Err(PortForwardError::Parse(_)) => {}
+    }
+    // The client waits for exactly the datagrams its decoder then takes.
+    assert_eq!(
+        natpmp_wire::answers_delete(datagram, opcode),
+        matches!(deleted, Ok(()) | Err(PortForwardError::Gateway(_)))
+    );
+}
+
+/// A magnet's info dict, from whichever peer served its metadata. Read
+/// wrongly as public, it puts a private torrent on the DHT.
+pub fn magnet_info(data: &[u8]) {
+    let answer = info_dict::info_is_private(data);
+    let Some(body) = data.strip_prefix(b"d") else {
+        assert_eq!(answer, None);
+        return;
+    };
+    let with = |entry: &[u8]| info_dict::info_is_private(&[b"d", entry, body].concat());
+    // One more `private` key: set, it makes any readable dict private; 0, it
+    // changes nothing; and neither makes an unreadable dict readable.
+    assert_eq!(with(b"7:privatei1e"), answer.map(|_| true));
+    assert_eq!(with(b"7:privatei0e"), answer);
+    // Inside another value, it is not the torrent's.
+    assert_eq!(with(b"1:ad7:privatei1ee"), answer);
+    if answer.is_some() {
+        // Bytes past the dict, or a dict cut short, are not one dict.
+        assert_eq!(info_dict::info_is_private(&[data, b"e"].concat()), None);
+        assert_eq!(info_dict::info_is_private(&data[..data.len() - 1]), None);
     }
 }

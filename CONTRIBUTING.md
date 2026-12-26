@@ -229,12 +229,14 @@ survivors in its summary.
 ### Fuzzing
 
 The parsers of input the daemon did not write (another client's `.fastresume`,
-a resolver's DNS answer, a request's forwarding headers, a provider's `.ovpn` and
-WireGuard `.conf`) have [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html)
+a magnet's info dict from a peer, a resolver's DNS answer, a NAT-PMP gateway's
+datagram, a request's forwarding headers, a provider's `.ovpn` and WireGuard
+`.conf`) have [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html)
 targets in `fuzz/`, run by libFuzzer under AddressSanitizer with debug assertions
 on. `fuzz/src/lib.rs` says what each target feeds its parser and asserts of the
 answer; each compiles the daemon's own source file by path, so a parser has to
-stay in a file that needs nothing but `std` and the fuzz crate's dependencies.
+stay in a file that needs nothing but `std`, the fuzz crate's dependencies, and
+what `fuzz/src/lib.rs` stands in for.
 
 | Task | Runs |
 | --- | --- |
