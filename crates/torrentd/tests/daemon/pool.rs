@@ -49,8 +49,8 @@ impl std::fmt::Display for PageTime {
 
 impl HostProbe {
     /// The most a 4 KiB read takes from a disk that is keeping up, an idle
-    /// SSD. Only time past it is the host's. A page waits for one such read
-    /// after another, so what is allowed each is kept small.
+    /// SSD. Only time past it is put down to the host. A page waits for one
+    /// such read after another, so what is allowed each is kept small.
     const PROMPT_READ: Duration = Duration::from_micros(500);
     /// The most a 1 ms sleep takes on a host that is keeping up.
     const PROMPT_SLEEP: Duration = Duration::from_millis(2);
@@ -94,11 +94,15 @@ impl HostProbe {
 
     /// Run `page`, timing it, while one thread per disk reads random blocks
     /// and another sleeps a millisecond at a time. Whatever a step takes past
-    /// its allowance is the host's doing, since none of them asks the
-    /// daemon for anything; the thread held up longest says how long the
-    /// host held the page up. A step still running when the page ends counts
-    /// up to there, and the first counts from the request, so a thread the
-    /// host is slow to start is held up too.
+    /// its allowance is put down to the host, and the thread held up longest
+    /// says how long the host held the page up. A step still running when the
+    /// page ends counts up to there, and the first counts from the request, so
+    /// a thread the host is slow to start is held up too.
+    ///
+    /// No step asks the daemon for anything, so none waits because the daemon
+    /// does. They do share its disk and CPUs, though, and cannot tell who is
+    /// keeping those busy: load the daemon itself makes, the scan's included,
+    /// is put down to the host as well.
     fn watch<T>(&self, page: impl FnOnce() -> T) -> (T, PageTime) {
         struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for StopOnDrop<'_> {
@@ -215,14 +219,21 @@ fn major_faults(pid: u32) -> u64 {
 /// ms to 2.6 s during the scan, and one of 776 ms with no scan running,
 /// where other processes kept the disk busy and memory pressure had evicted
 /// memory the daemon or this test had to read back. A read of this process's
-/// own is as slow at that moment, so that time is discounted. A page the
-/// daemon itself makes wait is not: the probes ask the daemon for nothing, so
-/// they go on at the host's pace while it waits.
+/// own is as slow at that moment, so that time is discounted.
 ///
-/// At most three seconds of a page are discounted, however slow the host. On a
-/// disk that is busy throughout, the probes are held up for nearly all of any
-/// page, a page that waits for the scan included, and that one waits for far
-/// longer.
+/// The discount is blind to who keeps the host busy. The scan reads the same
+/// disk and runs on the same CPUs as the probes, so a page slowed by load the
+/// scan itself makes is excused along with one slowed by another process.
+/// And a page the daemon makes wait, on a lock say, is discounted whatever
+/// the probes were held up for meanwhile: a fifth to over half of every
+/// second on a disk in ordinary use, with no scan running. So a wait of the
+/// daemon's own, or one for the scan's load, can pass here where the discount
+/// brings it under the budget.
+///
+/// What bounds that is the cap: at most three seconds of a page are
+/// discounted, however slow the host. On a disk that is busy throughout, the
+/// probes are held up for nearly all of any page, a page that waits for the
+/// scan included, and that one waits for far longer.
 ///
 /// `TORRENTD_SCALE_FILES` sets the file count; a million when unset.
 #[test]
@@ -439,11 +450,9 @@ fn a_million_file_scan_leaves_the_daemon_responsive() {
         .copied()
         .filter(|t| *t >= started && *t <= started + took)
         .collect();
-    assert!(
-        pinged.len() >= 2,
-        "{} watchdog pings during a {took:?} scan",
-        pinged.len()
-    );
+    // No count of pings is asked for besides. Gaps this short already mean a
+    // ping for every whole `WATCHDOG_USEC` of the scan, and a scan shorter
+    // than that may rightly meet one or none.
     let mut edges = vec![started];
     edges.extend(&pinged);
     edges.push(started + took);
