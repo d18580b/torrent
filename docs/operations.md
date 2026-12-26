@@ -358,6 +358,72 @@ leaves the disk unchanged. It neither restores nor empties that plan's trash.
 Empty the trash first if you also want the record gone, because the plan's
 steps are the only record of which files its trash directory should hold.
 
+### Moving a finished download into the library
+
+A profile with a `download_dir` ([running.md](running.md)) writes its
+downloads there, outside every managed root. **Until a download completes, the
+pool leaves it alone.** libtorrent gives a file its full size at its first
+write, so by size alone a download 1% done looks complete. The daemon knows
+which torrents are downloading and which files they write, by device and
+inode, so a hard link of one under a root is recognised too:
+
+- A scan reads the download as `missing`, noted as still downloading, even
+  where a root holds a complete copy. A file it is writing reads as absent, so
+  a cross-seed over a hard link of one is `missing` or `partial`.
+- Adopting or relocating either is refused, no plan or `delete_files` trashes
+  such a file, and a drift check does not mark either `drifted`.
+- `POST /v1/pool/verifications` skips a download. One checked through
+  `POST /v1/torrents/{infohash}/recheck` records no failure and is not paused.
+
+Where the daemon cannot tell which files a download writes, because its
+`download_dir` is missing for one, it refuses **every** adoption, plan and
+`delete_files` until it can, and queued adoptions wait. The reason is in the
+refusal or the log. Bring the disk back, or remove the download.
+
+A finished download goes on seeding from `download_dir`, in the same session.
+Moving it into the library is up to you:
+
+```bash
+IH=…                                 # the torrent's info-hash
+PROFILE=public
+NAME=…                               # its file or directory in download_dir
+DOWNLOADS=/srv/downloads/public      # the profile's download_dir
+ROOT=/data/torrents                  # a managed root
+LIBRARY=/data/library                # [pool] library_dir
+
+# 1. It has completed: the phase is "seeding", and no record of a download is left.
+curl -s "localhost:8080/v1/torrents/$IH" -H "Authorization: Bearer $TOKEN" | jq -r .phase
+sudo -u torrentd ls "/var/lib/torrentd/torrents/$PROFILE/$IH.download"   # no such file
+
+# 2. Put the payload under a root: hard links on one filesystem, else a copy.
+sudo -u torrentd cp -al "$DOWNLOADS/$NAME" "$ROOT/"      # or: cp -a
+
+# 3. Keep its .torrent, which step 4 deletes from the profile's own store.
+sudo -u torrentd cp "/var/lib/torrentd/torrents/$PROFILE/$IH.torrent" "$LIBRARY/"
+
+# 4. Take it out of its session. Without delete_files, the payload stays.
+curl -sX DELETE "localhost:8080/v1/torrents/$IH" -H "Authorization: Bearer $TOKEN"
+
+# 5. Index it, and check that it reads "matched" ("shared" beside a cross-seed).
+curl -sX POST localhost:8080/v1/pool/scan -H "Authorization: Bearer $TOKEN"
+curl -s "localhost:8080/v1/pool/torrents?limit=1000" -H "Authorization: Bearer $TOKEN" \
+  | jq --arg ih "$IH" '.items[] | select(.infohash == $ih) | {state, note}'
+
+# 6. Adopt it. It is hashed in full before it seeds.
+curl -sX POST localhost:8080/v1/pool/adoptions \
+     -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     -d "{\"profile_id\":\"$PROFILE\",\"selector\":{\"kind\":\"infohashes\",\"infohashes\":[\"$IH\"]}}"
+```
+
+Once it is `seeding` again, delete the copy in `download_dir` by hand. Copy or
+link the payload rather than move it: until step 4 the session is still
+serving it from `download_dir`. In a library of more than 1,000 torrents, page
+through step 5's listing with `next_cursor`.
+
+**An adopted torrent never downloads.** One whose payload fails a hash, at its
+adoption or in a later re-hash, is paused and marked `drifted`, and resuming it
+does not fetch the bytes it lacks. Restore them yourself and verify it again.
+
 ### Retiring a profile
 
 Removing a `[[profile]]` table while the registry still assigns torrents to it
