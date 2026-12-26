@@ -27,6 +27,7 @@ use torrentd_engine::TorrentEngine;
 use torrentd_engine::TorrentFlags;
 use torrentd_engine::TorrentHandle;
 
+use crate::pacing::REANNOUNCE_PACE;
 use crate::profile_state::DesiredStates;
 use crate::profile_state::PacedHolds;
 use crate::profile_state::Record;
@@ -163,6 +164,9 @@ pub struct ProfileEntry {
     /// How a resumed torrent's resume data is saved before its hold is
     /// released ([`ProfileRegistry::with_saves`]).
     saves: Option<ResumeSaves>,
+    /// The task that releases the holds [`ProfileEntry::release_holds`]
+    /// marked, the last one started.
+    releasing: Mutex<Option<tokio::task::AbortHandle>>,
     /// Taken across a paced set-online's hold-and-pause of this profile
     /// ([`ProfileRegistry::hold_running`]) and across a hand resume and the
     /// release of its hold ([`ProfileEntry::resume_by_hand`]), so neither
@@ -175,11 +179,84 @@ pub struct ProfileEntry {
 }
 
 /// Where a torrent's resume data is asked for and kept, for a release that
-/// waits until it is on disk ([`ProfileEntry::release_saved`]).
+/// waits until it is on disk ([`SavedRelease`]).
 #[derive(Clone, Debug)]
 struct ResumeSaves {
     state: Arc<StateMap>,
     store: Arc<dyn ResumeStore>,
+}
+
+/// Takes what [`ProfileEntry::release_holds`] marked in one profile out of
+/// the record on disk, once each one's resume data is saved.
+struct SavedRelease {
+    id: ProfileId,
+    holds: Arc<PacedHolds>,
+    saves: ResumeSaves,
+}
+
+impl SavedRelease {
+    /// Release what is saved, then what is saved a pace later, until nothing
+    /// marked is left. One whose file could not be written waits here for the
+    /// save that succeeds, the next periodic sweep's at the latest.
+    async fn run(self) {
+        let this = Arc::new(self);
+        let mut unwritten = false;
+        loop {
+            let step = Arc::clone(&this);
+            match crate::startup::tasks::spawn_blocking(move || step.release_saved()).await {
+                Ok(Ok(true)) => return,
+                Ok(Ok(false)) => {}
+                // Said once, not at every try.
+                Ok(Err(err)) => {
+                    if !std::mem::replace(&mut unwritten, true) {
+                        holds_unwritten(&this.id, &err);
+                    }
+                }
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                // Only a runtime shutting down cancels a blocking task.
+                Err(_) => return,
+            }
+            tokio::time::sleep(REANNOUNCE_PACE).await;
+        }
+    }
+
+    /// Release every marked torrent whose resume data is on disk. `true` once
+    /// none is left marked. Blocking: it flushes the resume store.
+    fn release_saved(&self) -> std::io::Result<bool> {
+        let failed = |ih: &InfoHash| {
+            self.saves
+                .state
+                .get(ih)
+                .is_some_and(|st| st.resume_write_failed)
+        };
+        let mut resumed = self.holds.resumed(&self.id);
+        if resumed.is_empty() {
+            return Ok(true);
+        }
+        // Read before the count, and the marks before both: a save clears the
+        // failure just before it reaches the store and settles after, so one
+        // that reads as not failed here, with none pending, is in the store.
+        resumed.retain(|(ih, _)| !failed(ih));
+        if resumed.is_empty() || self.saves.state.pending_resume_count() > 0 {
+            return Ok(false);
+        }
+        self.saves.store.flush();
+        resumed.retain(|(ih, _)| !failed(ih));
+        self.holds.release_resumed(&self.id, &resumed)?;
+        Ok(self.holds.resumed(&self.id).is_empty())
+    }
+}
+
+/// Log a [`PacedHolds`] release that could not be written. The record then
+/// still names those torrents, and the next boot loads them unpaused, so a
+/// pause the operator made since is not kept across it.
+fn holds_unwritten(id: &ProfileId, err: &std::io::Error) {
+    tracing::error!(
+        profile_id = %id,
+        error.cause = %err,
+        "could not write the record of what the boot or a paced set-online holds; a torrent \
+         paused since may come back running at the next boot",
+    );
 }
 
 /// What the operator paused while one paced resume runs: a pause of the whole
@@ -301,6 +378,7 @@ impl ProfileEntry {
             gates: Mutex::new(Vec::new()),
             holds: Arc::new(PacedHolds::in_memory()),
             saves: None,
+            releasing: Mutex::new(None),
             holding: Mutex::new(()),
             noted: Mutex::new(HashMap::new()),
         }
@@ -430,7 +508,7 @@ impl ProfileEntry {
             run.cancelled.store(true, Ordering::SeqCst);
         }
         if let Err(err) = self.holds.release_all(self.id()) {
-            self.holds_unwritten(&err);
+            holds_unwritten(self.id(), &err);
         }
     }
 
@@ -444,7 +522,7 @@ impl ProfileEntry {
             gate.exclude(h);
         }
         if let Err(err) = self.holds.release(self.id(), [h.infohash]) {
-            self.holds_unwritten(&err);
+            holds_unwritten(self.id(), &err);
         }
     }
 
@@ -453,46 +531,42 @@ impl ProfileEntry {
     /// set-online holds. A no-op, writing nothing, for any it does not hold.
     ///
     /// Each stays in the record on disk until its resume data, asked for here,
-    /// is saved ([`ProfileEntry::release_saved`]): what is saved may be the
-    /// pause, and released before, a crash would leave the torrent paused.
+    /// is saved: what is saved may be the pause, and released before, a crash
+    /// would leave the torrent paused. A task started here waits for that and
+    /// releases them ([`SavedRelease`]), so this must be called inside the
+    /// runtime, or on its blocking pool, where the registry has saves
+    /// ([`ProfileRegistry::with_saves`]).
     pub fn release_holds(&self, handles: &[TorrentHandle]) {
         let ihs = handles.iter().map(|h| h.infohash);
         let Some(saves) = &self.saves else {
             if let Err(err) = self.holds.release(self.id(), ihs) {
-                self.holds_unwritten(&err);
+                holds_unwritten(self.id(), &err);
             }
             return;
         };
-        self.holds.mark_resumed(self.id(), ihs, |ih| {
+        let marked = self.holds.mark_resumed(self.id(), ihs, |ih| {
             saves.state.queue_resume_save_now(ih);
         });
-    }
-
-    /// Take out of the record on disk every torrent
-    /// [`ProfileEntry::release_holds`] released whose resume data is saved.
-    /// `false` where saves are still on their way, and it should be asked
-    /// again.
-    ///
-    /// One whose file could not be written stays in the record, so the next
-    /// boot still loads it unpaused. Blocking: it flushes the resume store.
-    pub fn release_saved(&self) -> bool {
-        let Some(saves) = &self.saves else {
-            return true;
+        if marked.is_empty() {
+            return;
+        }
+        let release = SavedRelease {
+            id: self.id().clone(),
+            holds: Arc::clone(&self.holds),
+            saves: saves.clone(),
         };
-        // Read before the count, so each one's save is in it.
-        let mut resumed = self.holds.resumed(self.id());
-        if resumed.is_empty() {
-            return true;
+        // One task a profile: the newest reads every mark, so it takes over
+        // from the one before. Started under the lock, so the one kept
+        // started after the marks of all it replaced.
+        let mut releasing = self.releasing.lock();
+        let task = crate::startup::spawn_transient(
+            "hold_release",
+            "the profile's resumed torrents stay in paced_holds.json until the next boot",
+            release.run(),
+        );
+        if let Some(before) = releasing.replace(task.abort_handle()) {
+            before.abort();
         }
-        if saves.state.pending_resume_count() > 0 {
-            return false;
-        }
-        saves.store.flush();
-        resumed.retain(|(ih, _)| !saves.state.get(ih).is_some_and(|st| st.resume_write_failed));
-        if let Err(err) = self.holds.release_resumed(self.id(), &resumed) {
-            self.holds_unwritten(&err);
-        }
-        true
     }
 
     /// Resume `h` by the operator's hand through `resume`, then, where
@@ -612,18 +686,6 @@ impl ProfileEntry {
             .collect();
         *noted = kept;
         running
-    }
-
-    /// Log a [`PacedHolds`] release that could not be written. The record
-    /// then still names those torrents, and the next boot loads them
-    /// unpaused, so a pause the operator made since is not kept across it.
-    fn holds_unwritten(&self, err: &std::io::Error) {
-        tracing::error!(
-            profile_id = %self.id(),
-            error.cause = %err,
-            "could not write the record of what the boot or a paced set-online holds; a torrent \
-             paused since may come back running at the next boot",
-        );
     }
 
     fn live_gates(&self) -> Vec<Arc<ResumeGate>> {

@@ -1,10 +1,12 @@
 //! Lifting a pause a batch at a time: every bulk resume, a fence's lift, a
 //! profile set online or a boot, goes through [`resume_paced`].
 
+use std::collections::HashSet;
 use std::sync::atomic;
 use std::sync::Arc;
 use std::time::Duration;
 
+use torrentd_engine::EngineError;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::ProfileId;
 use torrentd_engine::StateMap;
@@ -148,10 +150,9 @@ pub(crate) fn pace_boot(
 /// [`ProfileEntry::exclude_from_resumes`]). What it resumed, or left out for
 /// the operator's pause, is then released from what a paced set-online holds,
 /// if the run is still the profile's ([`ProfileEntry::end_resume`]); what it
-/// did not reach, or refused, stays held. The task then waits for the resume
-/// data of what it released to be saved, and only then takes them out of the
-/// record on disk ([`ProfileEntry::release_saved`]). Must
-/// be called inside the runtime: every caller runs on its blocking pool.
+/// did not reach, or refused, stays held. One removed before its batch is
+/// released with what it resumed. Must be called inside the runtime: every
+/// caller runs on its blocking pool.
 pub(crate) fn spawn_lift(
     profiles: &Arc<ProfileRegistry>,
     metrics: &Arc<PromSink>,
@@ -184,7 +185,7 @@ pub(crate) fn spawn_run(
         "fence_lift",
         "the lifted profile's torrents not yet resumed stay paused",
         async move {
-            let mut failed = std::collections::HashSet::new();
+            let mut failed = HashSet::new();
             let resumed = resume_paced(
                 profiles.clone(),
                 id.clone(),
@@ -196,13 +197,10 @@ pub(crate) fn spawn_run(
                 },
                 run.gate().clone(),
                 metrics,
-                |h, err| {
+                |h, refusal| {
                     // Removed before its batch came: nothing is left paused,
                     // so nothing is left held.
-                    if let torrentd_engine::EngineError::Safe(
-                        libtorrent_safe::Error::TorrentNotFound(_),
-                    ) = err
-                    {
+                    if refusal.removed {
                         debug!(
                             target: "torrentd::vpn_monitor",
                             profile_id = %id,
@@ -218,7 +216,7 @@ pub(crate) fn spawn_run(
                         profile_id = %id,
                         lift = lift.as_str(),
                         infohash = %h.infohash,
-                        error.cause = %err,
+                        error.cause = %refusal.err,
                         "could not resume a torrent while lifting the profile's fence",
                     )
                 },
@@ -261,22 +259,6 @@ pub(crate) fn spawn_run(
                 "finished resuming the torrents of a lifted fence; any not reached were stopped \
                  by a fence, a newer lift or a pause of the profile that landed first",
             );
-            loop {
-                let (profiles, id) = (profiles.clone(), id.clone());
-                let released = crate::startup::tasks::spawn_blocking(move || {
-                    profiles
-                        .resolve(&id)
-                        .active()
-                        .is_none_or(ProfileEntry::release_saved)
-                });
-                match released.await {
-                    Ok(true) => break,
-                    Ok(false) => tokio::time::sleep(REANNOUNCE_PACE).await,
-                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                    // Only a runtime shutting down cancels a blocking task.
-                    Err(_) => break,
-                }
-            }
             resumed
         },
     )
@@ -298,12 +280,21 @@ pub(crate) struct Resumed {
     pub(crate) halted: bool,
 }
 
+/// Why the session refused to resume a torrent.
+pub(crate) struct Refusal {
+    pub(crate) err: EngineError,
+    /// Whether the session no longer holds the torrent, by its own list. The
+    /// error alone does not say: the shim answers `TorrentNotFound` for any
+    /// failed resume. `false` where the list could not be read.
+    pub(crate) removed: bool,
+}
+
 /// How one batch of [`resume_paced`] ended.
 pub(super) enum Batch {
     /// Resumed, each refusal with why, unless a pause stopped it partway.
     Done {
         resumed: u64,
-        refused: Vec<(TorrentHandle, torrentd_engine::EngineError)>,
+        refused: Vec<(TorrentHandle, Refusal)>,
         excluded: u64,
         /// How many of the batch a pause of the profile left unreached.
         halted: Option<usize>,
@@ -351,7 +342,7 @@ pub(crate) async fn resume_paced(
     cancelled: impl Fn() -> bool + Clone + Send + 'static,
     gate: Arc<ResumeGate>,
     metrics: Arc<PromSink>,
-    mut refused: impl FnMut(TorrentHandle, torrentd_engine::EngineError),
+    mut refused: impl FnMut(TorrentHandle, Refusal),
 ) -> Resumed {
     let mut out = Resumed::default();
     let mut pacer = Pacer::new(handles.len(), pace);
@@ -389,8 +380,8 @@ pub(crate) async fn resume_paced(
                 out.resumed += resumed;
                 out.refused += failed.len() as u64;
                 out.excluded += excluded;
-                for (h, err) in failed {
-                    refused(h, err);
+                for (h, refusal) in failed {
+                    refused(h, refusal);
                 }
                 if let Some(in_batch) = halted {
                     out.not_reached = in_batch + (handles.len() - end);
@@ -424,6 +415,34 @@ pub(super) static BEFORE_GATED_RESUME: std::sync::Mutex<Option<(ProfileId, Befor
 /// [`BEFORE_GATED_RESUME`]'s hook.
 #[cfg(test)]
 pub(super) type BeforeGatedResume = Box<dyn Fn(usize) + Send>;
+
+/// Tell the torrents removed before their batch from those the session still
+/// holds and refused. The session is listed at most once a batch, and only
+/// where one of `refused` could be a removal.
+fn refusals(
+    entry: &ProfileEntry,
+    refused: Vec<(TorrentHandle, EngineError)>,
+) -> Vec<(TorrentHandle, Refusal)> {
+    let not_found = |err: &EngineError| {
+        matches!(
+            err,
+            EngineError::Safe(libtorrent_safe::Error::TorrentNotFound(_))
+        )
+    };
+    let loaded: Option<HashSet<TorrentHandle>> = refused
+        .iter()
+        .any(|(_, err)| not_found(err))
+        .then(|| entry.engine.torrents().ok())
+        .flatten()
+        .map(|all| all.into_iter().collect());
+    refused
+        .into_iter()
+        .map(|(h, err)| {
+            let removed = not_found(&err) && loaded.as_ref().is_some_and(|l| !l.contains(&h));
+            (h, Refusal { err, removed })
+        })
+        .collect()
+}
 
 /// One batch of [`resume_paced`], on the blocking pool.
 pub(super) fn resume_batch(
@@ -487,7 +506,7 @@ pub(super) fn resume_batch(
     if entry.health().status != ProfileStatus::VpnDown {
         return Batch::Done {
             resumed: resumed.len() as u64,
-            refused,
+            refused: refusals(entry, refused),
             excluded,
             halted,
         };
@@ -519,8 +538,6 @@ pub(super) fn resume_batch(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use libtorrent_safe::alert::TorrentStatusView;
     use torrentd_engine::InfoHash;
     use torrentd_engine::MemoryResumeStore;
@@ -528,6 +545,7 @@ mod tests {
     use torrentd_engine::RecordedCall;
     use torrentd_engine::TorrentEngine;
     use torrentd_engine::TorrentFlags;
+    use torrentd_engine::TorrentPhase;
 
     use super::*;
     use crate::pacing::REANNOUNCE_BATCH;
@@ -710,6 +728,139 @@ mod tests {
         b.state.note_resume_write_failed(&ih(1));
         tokio::time::sleep(2 * REANNOUNCE_PACE).await;
         assert_eq!(b.recorded(), HashSet::from([ih(1)]));
+
+        // A later sweep's save of it reached the disk.
+        b.state.update(&ih(1), |st| st.resume_write_failed = false);
+        tokio::time::sleep(2 * REANNOUNCE_PACE).await;
+        assert!(b.recorded().is_empty(), "{:?}", b.recorded());
+    }
+
+    fn not_found(h: TorrentHandle) -> EngineError {
+        EngineError::Safe(libtorrent_safe::Error::TorrentNotFound(h.infohash))
+    }
+
+    /// A torrent removed before its batch is released: nothing is left paused.
+    /// One the session still holds is not, whatever its error says, since the
+    /// real session answers every failed resume with `TorrentNotFound`.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_torrent_the_session_no_longer_holds_is_released_unresumed() {
+        for removed in [true, false] {
+            let b = Booted::new(2, false, &[]);
+            b.pace(|_| false);
+            if removed {
+                b.engine.remove_torrent(b.handles[1], false).unwrap();
+            }
+            b.engine
+                .inject_error("resume_torrent", not_found(b.handles[1]));
+            tokio::time::sleep(REANNOUNCE_PACE / 2).await;
+            assert_eq!(b.resumed(), HashSet::from([b.handles[1]]), "asked once");
+            b.save();
+            tokio::time::sleep(2 * REANNOUNCE_PACE).await;
+            let held = b.profiles.holds().holds(&ProfileId::new("p"), &ih(1));
+            assert_eq!(held, !removed, "removed: {removed}");
+            assert_eq!(b.recorded().contains(&ih(1)), !removed);
+        }
+    }
+
+    /// Where the session cannot be listed either, the refused torrent may
+    /// still be paused, so it stays held.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_torrent_stays_held_where_the_session_cannot_be_listed() {
+        let b = Booted::new(2, false, &[]);
+        b.pace(|_| false);
+        b.engine
+            .inject_error("resume_torrent", not_found(b.handles[1]));
+        b.engine.inject_error("torrents", EngineError::Shutdown);
+        tokio::time::sleep(REANNOUNCE_PACE / 2).await;
+        b.save();
+        tokio::time::sleep(2 * REANNOUNCE_PACE).await;
+        assert_eq!(b.recorded(), HashSet::from([ih(1)]));
+    }
+
+    /// A torrent whose paced resume was refused, then resumed by hand, leaves
+    /// the record once that resume's own save is on disk, with no later run
+    /// to release it.
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_resume_releases_its_hold_once_saved() {
+        let b = Booted::new(2, false, &[]);
+        b.engine
+            .inject_error("resume_torrent", EngineError::Shutdown);
+        b.pace(|_| false);
+        tokio::time::sleep(3 * REANNOUNCE_PACE).await;
+        assert_eq!(b.recorded(), HashSet::from([ih(1)]), "refused");
+
+        let h = b.handles[1];
+        let entry = b.profiles.iter().next().unwrap();
+        entry
+            .resume_by_hand(h, || b.engine.resume_torrent(h), |()| true)
+            .unwrap();
+        tokio::time::sleep(2 * REANNOUNCE_PACE).await;
+        assert_eq!(b.recorded(), HashSet::from([ih(1)]), "not saved yet");
+        b.save();
+        tokio::time::sleep(2 * REANNOUNCE_PACE).await;
+        assert!(b.recorded().is_empty(), "{:?}", b.recorded());
+    }
+
+    /// A session that will not start after the scans stays off the network
+    /// with its torrents held, and setting the profile online paces them.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_will_not_start_keeps_its_holds_for_a_set_online() {
+        let b = Booted::new(REANNOUNCE_BATCH + 3, false, &[]);
+        let running: HashSet<TorrentHandle> = b.handles[1..].iter().copied().collect();
+        let names: HashSet<InfoHash> = running.iter().map(|h| h.infohash).collect();
+        b.engine
+            .inject_error("resume_session", EngineError::Shutdown);
+        b.pace(|_| false);
+        tokio::time::sleep(3 * REANNOUNCE_PACE).await;
+        assert!(b.engine.session_paused().unwrap());
+        assert!(b.resumed().is_empty(), "{:?}", b.resumed());
+        assert_eq!(b.recorded(), names);
+
+        // The next state update: the boot's pauses, and the operator's.
+        for h in &b.handles {
+            b.state
+                .update(&h.infohash, |st| st.phase = TorrentPhase::Paused);
+        }
+        let id = ProfileId::new("p");
+        b.profiles
+            .change_states(
+                |r| r.set(&id, DesiredState::Online),
+                b.metrics.as_ref(),
+                &OnlinePace {
+                    profiles: &b.profiles,
+                    state: &b.state,
+                    metrics: &b.metrics,
+                },
+            )
+            .unwrap();
+        assert!(!b.engine.session_paused().unwrap());
+        tokio::time::sleep(REANNOUNCE_PACE / 2).await;
+        assert_eq!(b.resumed().len(), REANNOUNCE_BATCH, "the first batch");
+        tokio::time::sleep(REANNOUNCE_PACE).await;
+        assert_eq!(b.resumed(), running, "all but the operator's");
+    }
+
+    /// A session that will not pause for the scans runs through them, and what
+    /// they loaded is still recorded, paused and paced.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_will_not_pause_for_the_scans_is_still_paced() {
+        let b = Booted::new(REANNOUNCE_BATCH + 3, false, &[]);
+        b.engine.resume_session().unwrap();
+        b.engine
+            .inject_error("pause_session", EngineError::Shutdown);
+        b.profiles.pause_for_boot();
+        assert!(!b.engine.session_paused().unwrap());
+
+        b.pace(|_| false);
+        let running: HashSet<TorrentHandle> = b.handles[1..].iter().copied().collect();
+        assert_eq!(
+            b.recorded(),
+            running.iter().map(|h| h.infohash).collect::<HashSet<_>>()
+        );
+        tokio::time::sleep(REANNOUNCE_PACE / 2).await;
+        assert_eq!(b.resumed().len(), REANNOUNCE_BATCH, "the first batch");
+        tokio::time::sleep(REANNOUNCE_PACE).await;
+        assert_eq!(b.resumed(), running);
     }
 
     /// The operator's pause of a torrent, before its batch, takes it out of
