@@ -1,6 +1,171 @@
 //! The disk-error retry timer: fences, check slots, and the backoff.
 
 use super::*;
+use crate::downloads::WriteStop;
+
+/// A download stopped by `stop`, whose save path is `save_path`, with its
+/// retry due now. Runs the due retry, and returns what the session was told
+/// and the state after it.
+fn retry_a_stopped_download(
+    stop: WriteStop,
+    save_path: &str,
+) -> (Vec<bool>, Arc<StateMap>, TorrentHandle, Arc<MockClock>) {
+    let (calls, state, h, clock) = retry_a_stopped_torrent(stop, save_path, false);
+    let told = calls
+        .iter()
+        .filter_map(|c| match c {
+            crate::mock::RecordedCall::SetDownload { enable, .. } => Some(*enable),
+            crate::mock::RecordedCall::ForceRecheck(_)
+            | crate::mock::RecordedCall::ResumeTorrent(_) => panic!("{c:?}"),
+            _ => None,
+        })
+        .collect();
+    (told, state, h, clock)
+}
+
+/// The same, where `has_error` says libtorrent paused it with an error, and
+/// every call the session was given is returned.
+fn retry_a_stopped_torrent(
+    stop: WriteStop,
+    save_path: &str,
+    has_error: bool,
+) -> (
+    Vec<crate::mock::RecordedCall>,
+    Arc<StateMap>,
+    TorrentHandle,
+    Arc<MockClock>,
+) {
+    let clock = Arc::new(MockClock::new());
+    let dyn_clock: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
+    let engine = Arc::new(MockEngine::new());
+    let state = Arc::new(StateMap::new());
+    let p = ProfileId::new("p");
+    let ih = InfoHash([9; 20]);
+    let h = crate::downloads::add(
+        &*engine,
+        &state,
+        &MemoryTorrentStore::new(),
+        &p,
+        ih,
+        libtorrent_safe::AddParams::Magnet {
+            uri: format!("magnet:?xt=urn:btih:{}", ih.to_hex()),
+            save_path: save_path.into(),
+            flags: TorrentFlags::empty(),
+        },
+    )
+    .unwrap();
+    engine.set_torrent_details(
+        h,
+        libtorrent_safe::TorrentDetails {
+            save_path: save_path.into(),
+            ..MockEngine::default_details()
+        },
+    );
+    state.update_download(&p, h, |d| d.stopped = Some(stop));
+    let mut st = crate::state::TorrentState::newly_added(h, p, clock.now());
+    st.phase = if stop.is_disk_full() {
+        TorrentPhase::DiskFull
+    } else {
+        TorrentPhase::DiskError
+    };
+    st.has_error = has_error;
+    st.disk_errors.checks = crate::state::RetryState::MAX_CHECKS - 1;
+    st.retry = Some(crate::state::RetryState {
+        next_attempt: clock.now(),
+        attempts: 3,
+    });
+    state.insert(ih, st);
+    let source: Arc<dyn AlertSource> = Arc::new(single_profile_source(
+        Arc::clone(&engine) as Arc<dyn TorrentEngine>
+    ));
+    let metrics: Arc<dyn MetricsSink> = Arc::new(NoopSink);
+    let now = clock.now();
+    execute_due_retries(&source, &state, &metrics, &dyn_clock, None, None, now);
+    (engine.calls(), state, h, clock)
+}
+
+/// libtorrent pauses a download on a used-up quota. Resuming it checks
+/// nothing, so it spends none of the retry's checks and the retry stays armed
+/// to restart it; a pause on any other error may have come from a check.
+#[test]
+fn resuming_a_download_its_quota_paused_spends_no_check() {
+    let max = crate::state::RetryState::MAX_CHECKS;
+    for (stop, spent) in [(WriteStop::Quota, max - 1), (WriteStop::Refused, max)] {
+        let (calls, state, h, _) = retry_a_stopped_torrent(stop, "/nonexistent/826", true);
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(c, crate::mock::RecordedCall::ResumeTorrent(_))),
+            "{stop:?}"
+        );
+        let st = state.get(&h.infohash).unwrap();
+        assert_eq!(st.disk_errors.checks, spent, "{stop:?}");
+        assert_eq!(st.retry.is_some(), spent < max, "{stop:?}");
+    }
+}
+
+/// A full disk with room again restarts its download; one that cannot be
+/// asked stays stopped, and is asked again as soon, however often it failed.
+#[test]
+fn a_full_disk_restarts_its_download_once_it_has_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path().to_str().unwrap();
+    for (path, restarted) in [(here, true), ("/nonexistent/826", false)] {
+        let (told, state, h, clock) = retry_a_stopped_download(WriteStop::NoSpace, path);
+        assert_eq!(told, vec![true; usize::from(restarted)], "{path}");
+        let st = state.get(&h.infohash).unwrap();
+        let d = state.download(&st.profile_id, h).unwrap();
+        assert_eq!(d.is_taking(), restarted, "{path}");
+        let phase = if restarted {
+            TorrentPhase::Downloading
+        } else {
+            TorrentPhase::DiskFull
+        };
+        assert_eq!(st.phase, phase, "{path}");
+        let retry = st.retry.unwrap();
+        // Asking is no attempt; restarting is.
+        let (attempts, delay) = if restarted {
+            (4, crate::state::RetryState::delay_for_attempt(4))
+        } else {
+            (3, crate::state::RetryState::INITIAL_DELAY)
+        };
+        assert_eq!(retry.attempts, attempts, "{path}");
+        assert_eq!(retry.next_attempt, clock.now() + delay, "{path}");
+    }
+}
+
+/// A quota and a refused write cannot be asked about: each restart is an
+/// attempt, and backs off.
+#[test]
+fn a_write_stopped_otherwise_is_restarted_on_the_backoff() {
+    for stop in [WriteStop::Quota, WriteStop::Refused] {
+        let (told, state, h, clock) = retry_a_stopped_download(stop, "/nonexistent/826");
+        assert_eq!(told, [true], "{stop:?}");
+        let st = state.get(&h.infohash).unwrap();
+        assert_eq!(st.phase, TorrentPhase::Downloading, "{stop:?}");
+        let retry = st.retry.unwrap();
+        assert_eq!(retry.attempts, 4, "{stop:?}");
+        assert_eq!(
+            retry.next_attempt,
+            clock.now() + crate::state::RetryState::delay_for_attempt(4)
+        );
+    }
+}
+
+#[test]
+fn room_is_what_is_left_to_fetch_within_bounds() {
+    const MIB: u64 = 1024 * 1024;
+    for (free, left, room) in [
+        (MIB - 1, 0, false),
+        (MIB, 0, true),
+        (2 * MIB - 1, 2 * MIB, false),
+        (2 * MIB, 2 * MIB, true),
+        (64 * MIB - 1, u64::MAX, false),
+        (64 * MIB, u64::MAX, true),
+    ] {
+        assert_eq!(enough_room(free, left), room, "{free} free, {left} left");
+    }
+}
 
 #[test]
 fn a_fenced_profile_is_not_resumed_by_the_retry_timer() {

@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use tokio::sync::broadcast;
+use torrentd_engine::downloads::add_at_boot;
 use torrentd_engine::AddParams;
 use torrentd_engine::AlertSource;
 use torrentd_engine::MetricsSink;
@@ -866,7 +867,7 @@ pub(super) async fn resume_scan(
                 );
                 continue;
             }
-            match engine.add_torrent(params) {
+            match add_at_boot(&*engine, state, torrent_store, &profile, ih, params) {
                 // The session keyed it by another infohash than the one it was
                 // filed under, which the check above reads from the params as
                 // the add does, so only a session that reads them otherwise,
@@ -993,6 +994,7 @@ pub(super) async fn torrent_dir_scan(
         torrent_store,
         registry,
         metrics,
+        state,
         pool,
         checks,
         checked_hold,
@@ -1212,7 +1214,7 @@ pub(super) async fn torrent_dir_scan(
             if held_for_check {
                 params = with_paused(params);
             }
-            match engine.add_torrent(params) {
+            match add_at_boot(&*engine, state, torrent_store, &profile, ih, params) {
                 Ok(h) => {
                     added += 1;
                     loaded.insert(ih);
@@ -1330,6 +1332,7 @@ async fn readd_magnets(
         torrent_store,
         registry,
         metrics,
+        state,
         checked_hold,
         boot_progress,
         ..
@@ -1453,7 +1456,7 @@ async fn readd_magnets(
             );
             continue;
         }
-        match engine.add_torrent(params) {
+        match add_at_boot(engine, state, torrent_store, profile, ih, params) {
             Ok(h) => {
                 added += 1;
                 loaded.insert(ih);
@@ -2511,5 +2514,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod download_tests;
 #[cfg(test)]
 mod tombstone_tests;
