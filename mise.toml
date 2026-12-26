@@ -298,7 +298,7 @@ run = "crates/libtorrent-sys/tests/asan/rust.sh"
 # parser and what it asserts of the answer. libFuzzer runs each target under
 # AddressSanitizer, with debug assertions and overflow checks on, for
 # `seconds`; a panic, a failed assertion or a sanitizer report fails the
-# task, and the input that caused it is written to
+# task once every target has run, and the input that caused it is written to
 # target/fuzz/artifacts/<t>/. Each run starts from target/fuzz/corpus/<t>,
 # which it grows, and from the committed inputs in fuzz/seeds/<t>, which it
 # only reads: an input that once failed belongs there once it is fixed, so
@@ -324,6 +324,7 @@ if [ "$usage_target" = all ]; then
 else
   targets=$usage_target
 fi
+failed=
 for t in $targets; do
   mkdir -p "$out/corpus/$t" "$out/artifacts/$t"
   set -- "$out/corpus/$t"
@@ -331,10 +332,17 @@ for t in $targets; do
     set -- "$@" "fuzz/seeds/$t"
   fi
   echo "fuzzing $t for ${usage_seconds}s"
-  cargo "+$SANITIZER_TOOLCHAIN" fuzz run --debug-assertions --target "$host" \
+  if ! cargo "+$SANITIZER_TOOLCHAIN" fuzz run --debug-assertions --target "$host" \
     --target-dir "$out/build" "$t" "$@" -- \
     -max_total_time="$usage_seconds" -artifact_prefix="$out/artifacts/$t/" -print_final_stats=1
+  then
+    failed="$failed $t"
+  fi
 done
+if [ -n "$failed" ]; then
+  echo "::error::fuzz: failed targets:$failed" >&2
+  exit 1
+fi
 '''
 
 [tasks.test-lifecycle]
