@@ -312,6 +312,9 @@ arg "[seconds]" default="30" help="How long each target runs"
 run = '''
 set -eu
 out=$PWD/target/fuzz
+# Named, because cargo-fuzz otherwise builds for the target it was itself
+# built for: a prebuilt one is a musl build, where ASan cannot link.
+host=$(rustc "+$SANITIZER_TOOLCHAIN" -vV | sed -n 's/^host: //p')
 if [ "$usage_target" = all ]; then
   targets=$(cargo "+$SANITIZER_TOOLCHAIN" fuzz list)
 else
@@ -324,7 +327,8 @@ for t in $targets; do
     set -- "$@" "fuzz/seeds/$t"
   fi
   echo "fuzzing $t for ${usage_seconds}s"
-  cargo "+$SANITIZER_TOOLCHAIN" fuzz run --debug-assertions --target-dir "$out/build" "$t" "$@" -- \
+  cargo "+$SANITIZER_TOOLCHAIN" fuzz run --debug-assertions --target "$host" \
+    --target-dir "$out/build" "$t" "$@" -- \
     -max_total_time="$usage_seconds" -artifact_prefix="$out/artifacts/$t/" -print_final_stats=1
 done
 '''
