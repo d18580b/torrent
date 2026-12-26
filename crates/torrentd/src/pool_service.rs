@@ -2115,4 +2115,6 @@ pub(crate) fn now_secs() -> i64 {
 }
 
 #[cfg(test)]
+pub(crate) mod download_tests;
+#[cfg(test)]
 pub(crate) mod tests;

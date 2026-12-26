@@ -34,7 +34,7 @@ mod delete;
 /// under: a fast-path adoption reads the key its session would give the
 /// torrent before the add, and refuses one filed under another (issue #412).
 /// It sorts before [`IH_B`] and [`IH_C`].
-const IH_A: &str = "161198fb49b44a081ed02da0b8f4f036e5cab471";
+pub(super) const IH_A: &str = "161198fb49b44a081ed02da0b8f4f036e5cab471";
 /// Partial, based under `movies/`, claiming nothing.
 const IH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 /// The note the match left on [`IH_B`].
@@ -94,7 +94,7 @@ fn file_row(infohash: &str, idx: i64, rel_path: &str, size: u64) -> TorrentFileR
 /// with IH_B partial and IH_C unmatched in the library. Written straight into
 /// the index: a scan would need real `.torrent` files, and would rebuild the
 /// claims this lays down.
-fn fixture(dir: &Path, allow_mutations: bool) -> (Arc<PoolService>, i64) {
+pub(super) fn fixture(dir: &Path, allow_mutations: bool) -> (Arc<PoolService>, i64) {
     let root = dir.join("pool");
     write(&root, "junk/orphan.bin", 16);
     write(&root, "movies/a.bin", 64);
@@ -151,7 +151,7 @@ fn fixture(dir: &Path, allow_mutations: bool) -> (Arc<PoolService>, i64) {
 }
 
 /// Profiles `p` (live), `down` (live, fenced) and `acct_b` (failed at boot).
-fn profiles(s: &mut crate::app_state::AppState) {
+pub(super) fn profiles(s: &mut crate::app_state::AppState) {
     let reg = Arc::new(
         ProfileRegistry::new(vec![
             test_entry("p", ProfileStatus::Active),
@@ -745,7 +745,7 @@ async fn a_store_call_waiting_on_the_writer_does_not_take_a_runtime_worker() {
     holder.join().unwrap();
 }
 
-fn adopt(profile_id: &str, dry_run: bool, selector: Value) -> Option<Value> {
+pub(super) fn adopt(profile_id: &str, dry_run: bool, selector: Value) -> Option<Value> {
     Some(json!({"profile_id": profile_id, "dry_run": dry_run, "selector": selector}))
 }
 
