@@ -67,19 +67,14 @@ impl World {
             p,
             engine,
         };
-        torrentd_engine::downloads::set_gate(&*w.engine, &w.state, &w.p, gate);
+        w.gate(gate);
         w.file()
     }
 
     fn file(mut self) -> Self {
         for b in [1, 2] {
             let ih = InfoHash([b; 20]);
-            let mut data =
-                b"d11:file-format22:libtorrent resume file12:file-versioni1e9:info-hash20:"
-                    .to_vec();
-            data.extend_from_slice(&ih.0);
-            data.extend_from_slice(b"e");
-            self.resume.write(&self.p, &ih, &data).unwrap();
+            self.file_resume(&ih);
             self.filed.push(ih);
         }
         for name in ['a', 'b'] {
@@ -110,8 +105,26 @@ impl World {
         self.filed.chunks(2).map(|pair| pair[0]).collect()
     }
 
+    /// File resume data for `ih`.
+    fn file_resume(&self, ih: &InfoHash) {
+        let mut data =
+            b"d11:file-format22:libtorrent resume file12:file-versioni1e9:info-hash20:".to_vec();
+        data.extend_from_slice(&ih.0);
+        data.extend_from_slice(b"e");
+        self.resume.write(&self.p, ih, &data).unwrap();
+    }
+
+    fn gate(&self, gate: Gate) {
+        torrentd_engine::downloads::set_gate(&*self.engine, &self.state, &self.p, gate);
+    }
+
     /// Run both scans, as a boot does.
     async fn scan(&self) -> ScanTally {
+        self.scan_with(|| {}).await
+    }
+
+    /// Run both scans, with `between` run between the two.
+    async fn scan_with(&self, between: impl FnOnce()) -> ScanTally {
         let cfg = cfg_with(self.dir.path(), &[]);
         let source = ProfileSource::new(vec![(
             self.p.clone(),
@@ -141,6 +154,7 @@ impl World {
         resume_scan(&inputs, &mut tally, &mut fence, &mut shutdown)
             .await
             .unwrap();
+        between();
         torrent_dir_scan(&inputs, &mut tally, &mut fence, &mut shutdown)
             .await
             .unwrap();
@@ -258,15 +272,102 @@ async fn a_download_with_no_directory_to_write_to_is_left_out_of_the_boot() {
 async fn a_download_left_out_by_one_scan_is_left_out_by_the_next() {
     let w = World::new(Gate::Held(Hold::DirMissing));
     let ih = w.downloads()[1];
-    let data = [
-        b"d11:file-format22:libtorrent resume file12:file-versioni1e9:info-hash20:".as_slice(),
-        &ih.0,
-        b"e",
-    ]
-    .concat();
-    w.resume.write(&w.p, &ih, &data).unwrap();
+    w.file_resume(&ih);
     let tally = w.scan().await;
     assert!(!tally.loaded.contains(&ih));
     let failures = tally.load_failures[&w.p];
     assert_eq!((failures.resume_add, failures.torrent_dir_add), (2, 1));
+}
+
+/// How many torrents the session was asked to add as downloads, and how many
+/// under upload mode.
+fn added(w: &World) -> (usize, usize) {
+    let calls = w.engine.calls();
+    let count = |of: fn(&RecordedCall) -> bool| calls.iter().filter(|c| of(c)).count();
+    (
+        count(|c| matches!(c, RecordedCall::AddTorrentDownload(_))),
+        count(|c| matches!(c, RecordedCall::AddTorrent(_))),
+    )
+}
+
+/// The monitor opens the gate between the two scans. The download the resume
+/// scan left out stays out: the `.torrent` beside it would load it without its
+/// resume data, and an operator's pause with that.
+#[tokio::test]
+async fn a_download_left_out_stays_out_when_its_directory_is_back_for_the_next_scan() {
+    let w = World::new(Gate::Held(Hold::DirMissing));
+    let [_, ih, magnet] = w.downloads()[..] else {
+        unreachable!()
+    };
+    w.file_resume(&ih);
+    let tally = w.scan_with(|| w.gate(Gate::Open)).await;
+    assert!(!tally.loaded.contains(&ih));
+    assert_eq!(added(&w), (1, 3), "the magnet, and the seeds");
+    assert!(w.torrents.is_download(&w.p, &ih).unwrap());
+    assert!(tally.loaded.contains(&magnet), "no scan had left it out");
+    let failures = tally.load_failures[&w.p];
+    assert_eq!((failures.resume_add, failures.torrent_dir_add), (2, 0));
+}
+
+/// Run both scans over `w` with resume data beside the `.torrent` `a`, and
+/// `during` run as the resume scan reads that `.torrent`: after it chose where
+/// the torrent goes and before it adds it. The gate is open again, and the
+/// file as it was, by the second scan. The download with resume data alone is
+/// left out of it.
+fn scan_changing_before_the_add(w: &World, during: impl FnOnce() + Send) -> ScanTally {
+    let ih = w.downloads()[1];
+    w.resume.delete(&w.p, &w.downloads()[0]).unwrap();
+    w.file_resume(&ih);
+    let path = w.torrents.path_for(&w.p, &ih);
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // Opens once the scan does, which then waits for the bytes.
+            let mut to = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            during();
+            std::io::Write::write_all(&mut to, &torrent('a')).unwrap();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(w.scan_with(|| {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, torrent('a')).unwrap();
+            w.gate(Gate::Open);
+        }))
+    })
+}
+
+/// The directory goes between the scan's look at the gate and its add, and is
+/// back for the next scan: left out by both, as above.
+#[test]
+fn a_download_its_add_refused_is_left_out_by_the_next_scan() {
+    let w = World::new(Gate::Open);
+    let ih = w.downloads()[1];
+    let tally = scan_changing_before_the_add(&w, || w.gate(Gate::Held(Hold::DirMissing)));
+    assert_eq!(added(&w), (1, 3), "the magnet, and the seeds");
+    assert!(!tally.loaded.contains(&ih));
+    assert!(w.torrents.is_download(&w.p, &ih).unwrap());
+}
+
+/// A record the scan could not read, and that reads by the time of the add,
+/// does not make the torrent a download: where it goes was chosen for a seed.
+#[test]
+fn a_record_that_reads_again_by_the_add_is_not_followed() {
+    let w = World::new(Gate::Open);
+    let ih = w.downloads()[1];
+    let record = w.torrents.path_for(&w.p, &ih).with_extension("download");
+    // A link to itself: neither there nor missing.
+    std::fs::remove_file(&record).unwrap();
+    std::os::unix::fs::symlink(&record, &record).unwrap();
+    let tally = scan_changing_before_the_add(&w, || {
+        std::fs::remove_file(&record).unwrap();
+        w.torrents.record_download(&w.p, &ih).unwrap();
+    });
+    assert_eq!(added(&w), (1, 4), "added as the seeds are");
+    assert!(tally.loaded.contains(&ih));
+    assert!(w.torrents.is_download(&w.p, &ih).unwrap(), "kept");
 }

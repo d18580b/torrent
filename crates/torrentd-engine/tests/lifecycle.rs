@@ -1172,8 +1172,8 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
                     flags_set: resume_flags_set(&profile),
                     flags_clear: resume_flags_clear(),
                 };
-                downloads::add_at_boot(&*b.engine, &b.state, &*torrent_store, p, hashes[i], params)
-                    .unwrap()
+                let intent = downloads::read_intent(&*torrent_store, p, &hashes[i]);
+                downloads::add_at_boot(&*b.engine, &b.state, p, hashes[i], params, intent).unwrap()
             })
             .collect()
     };

@@ -8,6 +8,9 @@ use std::collections::HashSet;
 use anyhow::Context;
 use tokio::sync::broadcast;
 use torrentd_engine::downloads::add_at_boot;
+use torrentd_engine::downloads::read_intent;
+use torrentd_engine::downloads::AddDownloadError;
+use torrentd_engine::downloads::Intent;
 use torrentd_engine::AddParams;
 use torrentd_engine::AlertSource;
 use torrentd_engine::MetricsSink;
@@ -465,12 +468,15 @@ fn torrent_dir_trackers(
 /// logged and counted it.
 struct DownloadRefused;
 
-/// Where a boot scan loads `ih` if it is a recorded download, checked before
-/// anything is claimed; `None` where it is none, and is loaded as any seed is.
+/// Whether `ih` is a recorded download, for its add to follow, and where a
+/// boot scan loads it if so, checked before anything is claimed; no path where
+/// it is none, and is loaded as any seed is.
 ///
 /// One that may not run is left out, its record and any claim kept: loaded
 /// without its opt-in it would lose the record, and never finish. It loads at
-/// the next boot that finds its directory in place.
+/// the next boot that finds its directory in place. One an earlier scan left
+/// out stays out though its directory is back since: this scan would load it
+/// without its resume data, and an operator's pause with that.
 fn download_save_path(
     state: &StateMap,
     store: &dyn TorrentStore,
@@ -478,9 +484,15 @@ fn download_save_path(
     ih: &libtorrent_safe::InfoHash,
     refused: &mut HashSet<(ProfileId, libtorrent_safe::InfoHash)>,
     failures: &mut u64,
-) -> Result<Option<String>, DownloadRefused> {
-    crate::download_dir::boot_save_path(state, store, profile, ih).map_err(|why| {
-        if refused.insert((profile.id.clone(), *ih)) {
+) -> Result<(Intent, Option<String>), DownloadRefused> {
+    let key = (profile.id.clone(), *ih);
+    if refused.contains(&key) {
+        return Err(DownloadRefused);
+    }
+    let intent = read_intent(store, &profile.id, ih);
+    match crate::download_dir::boot_save_path(state, store, profile, ih, &intent) {
+        Ok(path) => Ok((intent, path)),
+        Err(why) => {
             error!(
                 profile_id = %profile.id,
                 infohash = %ih,
@@ -489,9 +501,10 @@ fn download_save_path(
                  kept, and loaded by the next start that finds this put right",
             );
             *failures += 1;
+            refused.insert(key);
+            Err(DownloadRefused)
         }
-        DownloadRefused
-    })
+    }
 }
 
 /// Whether the boot torrent-dir scan must leave a torrent this profile has
@@ -638,7 +651,7 @@ pub(super) struct ScanTally {
     pub(super) rekeyed_at_boot: HashSet<(ProfileId, libtorrent_safe::InfoHash)>,
     /// Each recorded download a scan would not load ([`download_save_path`]),
     /// and counted. A later scan finds the same torrent by another of its
-    /// files, and passes over it.
+    /// files, and passes over it, even where its directory is back by then.
     pub(super) refused_downloads: HashSet<(ProfileId, libtorrent_safe::InfoHash)>,
 }
 
@@ -767,7 +780,7 @@ pub(super) async fn resume_scan(
             }
             // A recorded download is loaded where its record says or not at
             // all, whatever directory its resume data names.
-            let Ok(download_path) = download_save_path(
+            let Ok((intent, download_path)) = download_save_path(
                 state,
                 torrent_store,
                 profile_cfg,
@@ -918,7 +931,7 @@ pub(super) async fn resume_scan(
                 );
                 continue;
             }
-            match add_at_boot(&*engine, state, torrent_store, &profile, ih, params) {
+            match add_at_boot(&*engine, state, &profile, ih, params, intent) {
                 // The session keyed it by another infohash than the one it was
                 // filed under, which the check above reads from the params as
                 // the add does, so only a session that reads them otherwise,
@@ -991,6 +1004,10 @@ pub(super) async fn resume_scan(
                 Err(e) => {
                     warn!(profile_id = %profile, infohash = %ih, error.cause = %e, "resume add failed");
                     load_failures.entry(profile.clone()).or_default().resume_add += 1;
+                    // Its directory went since `download_save_path` looked.
+                    if matches!(e, AddDownloadError::Off | AddDownloadError::DirMissing) {
+                        refused_downloads.insert((profile.clone(), ih));
+                    }
                 }
             }
         }
@@ -1223,7 +1240,7 @@ pub(super) async fn torrent_dir_scan(
             // The account-isolation guard, before the claim: a `.torrent`
             // dropped into this profile's directory is held to its
             // allow-list like one posted to the API.
-            let save_path = match download_save_path(
+            let (intent, save_path) = match download_save_path(
                 state,
                 torrent_store,
                 profile_cfg,
@@ -1234,10 +1251,11 @@ pub(super) async fn torrent_dir_scan(
                     .or_default()
                     .torrent_dir_add,
             ) {
-                Ok(Some(recorded)) => recorded,
-                Ok(None) => {
-                    torrent_dir_save_path(metrics, torrent_store, &profile, &ih, &scan_save_path)
-                }
+                Ok((intent, Some(recorded))) => (intent, recorded),
+                Ok((intent, None)) => (
+                    intent,
+                    torrent_dir_save_path(metrics, torrent_store, &profile, &ih, &scan_save_path),
+                ),
                 Err(DownloadRefused) => continue,
             };
             let trackers = torrent_dir_trackers(torrent_store, &profile, &ih);
@@ -1281,7 +1299,7 @@ pub(super) async fn torrent_dir_scan(
             if held_for_check {
                 params = with_paused(params);
             }
-            match add_at_boot(&*engine, state, torrent_store, &profile, ih, params) {
+            match add_at_boot(&*engine, state, &profile, ih, params, intent) {
                 Ok(h) => {
                     added += 1;
                     loaded.insert(ih);
@@ -1492,7 +1510,7 @@ async fn readd_magnets(
         };
         // No `pool_holds_back`: the pool adopts `.torrent`s, never a magnet,
         // so no magnet record is an adoption the verify queue owns.
-        let save_path = match download_save_path(
+        let (intent, save_path) = match download_save_path(
             state,
             torrent_store,
             profile_cfg,
@@ -1503,10 +1521,11 @@ async fn readd_magnets(
                 .or_default()
                 .torrent_dir_add,
         ) {
-            Ok(Some(recorded)) => recorded,
-            Ok(None) => {
-                torrent_dir_save_path(metrics, torrent_store, profile, &ih, default_save_path)
-            }
+            Ok((intent, Some(recorded))) => (intent, recorded),
+            Ok((intent, None)) => (
+                intent,
+                torrent_dir_save_path(metrics, torrent_store, profile, &ih, default_save_path),
+            ),
             Err(DownloadRefused) => continue,
         };
         let params = AddParams::Magnet {
@@ -1541,7 +1560,7 @@ async fn readd_magnets(
             );
             continue;
         }
-        match add_at_boot(engine, state, torrent_store, profile, ih, params) {
+        match add_at_boot(engine, state, profile, ih, params, intent) {
             Ok(h) => {
                 added += 1;
                 loaded.insert(ih);

@@ -24,6 +24,7 @@ use std::time::Duration;
 use torrentd_engine::downloads::set_gate;
 use torrentd_engine::downloads::Gate;
 use torrentd_engine::downloads::Hold;
+use torrentd_engine::downloads::Intent;
 use torrentd_engine::DownloadConfig;
 use torrentd_engine::InfoHash;
 use torrentd_engine::ProfileConfig;
@@ -304,10 +305,10 @@ async fn watch(
     }
 }
 
-/// Where the boot loads `ih` in `profile` if it is recorded as a download:
+/// Where the boot loads `ih` in `profile` if `intent` says it is a download:
 /// the save path recorded beside it, once that is inside the `download_dir`.
-/// `None` where it is no download, or that cannot be read, in which case the
-/// add itself loads it in upload mode.
+/// `None` where it is no download, or that could not be read, in which case
+/// the add, given the same `intent`, loads it in upload mode.
 ///
 /// `Err` says why it may not be loaded. A download is never given
 /// `default_save_path`, nor any other directory in place of its own: it would
@@ -317,8 +318,9 @@ pub(crate) fn boot_save_path(
     store: &dyn TorrentStore,
     profile: &ProfileConfig,
     ih: &InfoHash,
+    intent: &Intent,
 ) -> Result<Option<String>, String> {
-    if !store.is_download(&profile.id, ih).unwrap_or(false) {
+    if !matches!(intent, Intent::Download) {
         return Ok(None);
     }
     let Some(downloads) = &profile.downloads else {

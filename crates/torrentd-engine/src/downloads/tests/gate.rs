@@ -37,7 +37,7 @@ fn a_profile_that_does_not_download_is_refused_one() {
     // Another profile's open gate opens nothing here.
     set_gate(&mock, &state, &ProfileId::new("q"), Gate::Open);
     let (_, params) = magnet(1);
-    let r = add_at_boot(&mock, &state, &torrents, &p(), ih, params);
+    let r = boot_add(&mock, &state, &torrents, ih, params);
     assert!(matches!(r, Err(AddDownloadError::Off)), "{r:?}");
     assert!(torrents.is_download(&p(), &ih).unwrap());
     assert!(mock.calls().is_empty(), "nothing reached the session");
@@ -45,7 +45,7 @@ fn a_profile_that_does_not_download_is_refused_one() {
 
     // What is no download loads whatever the gate says.
     let (seed, params) = magnet(2);
-    add_at_boot(&mock, &state, &torrents, &p(), seed, params).unwrap();
+    boot_add(&mock, &state, &torrents, seed, params).unwrap();
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn a_missing_directory_refuses_an_add_and_a_short_one_makes_it_wait() {
     assert!(matches!(r, Err(AddDownloadError::DirMissing)), "{r:?}");
     w.torrents.record_download(&p(), &ih).unwrap();
     let (_, params) = magnet(1);
-    let r = add_at_boot(&*w.mock, &w.state, &w.torrents, &p(), ih, params);
+    let r = boot_add(&w.mock, &w.state, &w.torrents, ih, params);
     assert!(matches!(r, Err(AddDownloadError::DirMissing)), "{r:?}");
     assert!(w.torrents.is_download(&p(), &ih).unwrap());
     assert!(w.mock.calls().is_empty());

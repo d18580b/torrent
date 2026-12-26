@@ -243,6 +243,18 @@ impl World {
     }
 }
 
+/// Read `ih`'s record and add it by that, as a boot scan does.
+fn boot_add(
+    mock: &MockEngine,
+    state: &StateMap,
+    torrents: &dyn TorrentStore,
+    ih: InfoHash,
+    params: AddParams,
+) -> Result<TorrentHandle, AddDownloadError> {
+    let intent = read_intent(torrents, &p(), &ih);
+    add_at_boot(mock, state, &p(), ih, params, intent)
+}
+
 fn injected() -> EngineError {
     EngineError::MockInjected {
         op: "op",
@@ -264,7 +276,7 @@ fn an_add_records_its_intent_and_the_next_boot_reads_it() {
     let state = downloading_state(&mock);
     for b in [1, 2] {
         let (ih, params) = magnet(b);
-        let h = add_at_boot(&mock, &state, &w.torrents, &p(), ih, params).unwrap();
+        let h = boot_add(&mock, &state, &w.torrents, ih, params).unwrap();
         assert_eq!(state.download(&p(), h).is_some(), b == 1);
     }
     let calls = mock.calls();
@@ -311,7 +323,7 @@ fn an_add_the_session_refuses_leaves_no_intent() {
     w.torrents.record_download(&p(), &ih).unwrap();
     w.mock.inject_error("add_torrent_download", injected());
     let (_, params) = magnet(1);
-    assert!(add_at_boot(&*w.mock, &w.state, &w.torrents, &p(), ih, params).is_err());
+    assert!(boot_add(&w.mock, &w.state, &w.torrents, ih, params).is_err());
     assert!(w.state.downloads().is_empty());
     assert!(
         w.torrents.is_download(&p(), &ih).unwrap(),
@@ -382,14 +394,14 @@ fn a_record_that_could_not_be_read_is_kept_for_the_next_boot() {
     assert!(torrents.is_download(&p(), &ih).is_err());
 
     w.mock.inject_error("add_torrent", injected());
-    assert!(add_at_boot(&*w.mock, &w.state, &torrents, &p(), ih, params.clone()).is_err());
+    assert!(boot_add(&w.mock, &w.state, &torrents, ih, params.clone()).is_err());
     let failed = TorrentHandle {
         id: 99,
         infohash: ih,
     };
     assert!(!w.state.intent_unread(&p(), failed), "nothing was added");
 
-    let h = add_at_boot(&*w.mock, &w.state, &torrents, &p(), ih, params.clone()).unwrap();
+    let h = boot_add(&w.mock, &w.state, &torrents, ih, params.clone()).unwrap();
     assert!(w.download(h).is_none());
     assert!(matches!(
         w.mock.calls().last(),
@@ -516,7 +528,7 @@ fn completion_waits_for_the_disk_and_then_ends_the_opt_in_for_good() {
     let mock = MockEngine::new();
     let state = downloading_state(&mock);
     let (ih, params) = magnet(1);
-    add_at_boot(&mock, &state, &w.torrents, &p(), ih, params).unwrap();
+    boot_add(&mock, &state, &w.torrents, ih, params).unwrap();
     assert!(matches!(mock.calls()[..], [RecordedCall::AddTorrent(_)]));
 }
 

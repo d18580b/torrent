@@ -232,8 +232,28 @@ pub fn add(
     Err(AddDownloadError::NotRecorded(h, e))
 }
 
-/// Add `ih` at boot: as a download where its record says it is one, and under
-/// upload mode otherwise. Every boot path adds through this.
+/// Whether a torrent the boot is about to add is recorded as a download.
+#[derive(Debug)]
+pub enum Intent {
+    Seed,
+    Download,
+    /// The record could not be read.
+    Unread(TorrentStoreError),
+}
+
+/// Read `ih`'s [`Intent`]. Read once for an add: where the torrent is loaded
+/// from and how it is added must follow one answer.
+pub fn read_intent(torrents: &dyn TorrentStore, profile: &ProfileId, ih: &InfoHash) -> Intent {
+    match torrents.is_download(profile, ih) {
+        Ok(false) => Intent::Seed,
+        Ok(true) => Intent::Download,
+        Err(e) => Intent::Unread(e),
+    }
+}
+
+/// Add `ih` at boot: as a download where `intent`, which [`read_intent`] read,
+/// says it is one, and under upload mode otherwise. Every boot path adds
+/// through this.
 ///
 /// A recorded download its profile may not have ([`AddDownloadError::Off`],
 /// [`AddDownloadError::DirMissing`]) is not added at all: a torrent added
@@ -244,14 +264,15 @@ pub fn add(
 pub fn add_at_boot(
     engine: &dyn TorrentEngine,
     state: &StateMap,
-    torrents: &dyn TorrentStore,
     profile: &ProfileId,
     ih: InfoHash,
     params: AddParams,
+    intent: Intent,
 ) -> Result<TorrentHandle, AddDownloadError> {
-    let recorded = match torrents.is_download(profile, &ih) {
-        Ok(recorded) => recorded,
-        Err(e) => {
+    match intent {
+        Intent::Seed => return Ok(engine.add_torrent(params)?),
+        Intent::Download => {}
+        Intent::Unread(e) => {
             error!(
                 target: "torrentd_engine::downloads",
                 profile_id = %profile,
@@ -268,11 +289,9 @@ pub fn add_at_boot(
             state.note_unread_intent(profile, ih, Some(h));
             return Ok(h);
         }
-    };
-    if recorded {
-        admit(state, profile)?;
     }
-    if !recorded || !state.begin_download(profile, ih) {
+    admit(state, profile)?;
+    if !state.begin_download(profile, ih) {
         return Ok(engine.add_torrent(params)?);
     }
     let h = add_opted_in(engine, state, profile, ih, params)?;
