@@ -23,6 +23,8 @@ use crate::state::RetryState;
 use crate::torrent_store::FsTorrentStore;
 use crate::torrent_store::MemoryTorrentStore;
 
+mod gate;
+
 const SIZE: u64 = 4096;
 
 fn magnet(b: u8) -> (InfoHash, AddParams) {
@@ -49,6 +51,13 @@ fn p() -> ProfileId {
     ProfileId::new("p")
 }
 
+/// A state map in which `p`'s downloads may write.
+fn downloading_state(mock: &MockEngine) -> StateMap {
+    let state = StateMap::new();
+    set_gate(mock, &state, &p(), Gate::Open);
+    state
+}
+
 /// A daemon's alert-loop side over a mock session.
 struct World {
     mock: Arc<MockEngine>,
@@ -66,8 +75,8 @@ impl World {
         let mock = Arc::new(MockEngine::new());
         Self {
             engine: Arc::clone(&mock) as Arc<dyn TorrentEngine>,
+            state: downloading_state(&mock),
             mock,
-            state: StateMap::new(),
             resume: MemoryResumeStore::new(),
             torrents: MemoryTorrentStore::new(),
             metrics: RecordingSink::new(),
@@ -234,6 +243,18 @@ impl World {
     }
 }
 
+/// Read `ih`'s record and add it by that, as a boot scan does.
+fn boot_add(
+    mock: &MockEngine,
+    state: &StateMap,
+    torrents: &dyn TorrentStore,
+    ih: InfoHash,
+    params: AddParams,
+) -> Result<TorrentHandle, AddDownloadError> {
+    let intent = read_intent(torrents, &p(), &ih);
+    add_at_boot(mock, state, &p(), ih, params, intent)
+}
+
 fn injected() -> EngineError {
     EngineError::MockInjected {
         op: "op",
@@ -251,10 +272,11 @@ fn an_add_records_its_intent_and_the_next_boot_reads_it() {
     assert_eq!(d.handle, Some(h));
 
     // The next boot: the same stores, another session and state map.
-    let (mock, state) = (MockEngine::new(), StateMap::new());
+    let mock = MockEngine::new();
+    let state = downloading_state(&mock);
     for b in [1, 2] {
         let (ih, params) = magnet(b);
-        let h = add_at_boot(&mock, &state, &w.torrents, &p(), ih, params).unwrap();
+        let h = boot_add(&mock, &state, &w.torrents, ih, params).unwrap();
         assert_eq!(state.download(&p(), h).is_some(), b == 1);
     }
     let calls = mock.calls();
@@ -301,7 +323,7 @@ fn an_add_the_session_refuses_leaves_no_intent() {
     w.torrents.record_download(&p(), &ih).unwrap();
     w.mock.inject_error("add_torrent_download", injected());
     let (_, params) = magnet(1);
-    assert!(add_at_boot(&*w.mock, &w.state, &w.torrents, &p(), ih, params).is_err());
+    assert!(boot_add(&w.mock, &w.state, &w.torrents, ih, params).is_err());
     assert!(w.state.downloads().is_empty());
     assert!(
         w.torrents.is_download(&p(), &ih).unwrap(),
@@ -372,14 +394,14 @@ fn a_record_that_could_not_be_read_is_kept_for_the_next_boot() {
     assert!(torrents.is_download(&p(), &ih).is_err());
 
     w.mock.inject_error("add_torrent", injected());
-    assert!(add_at_boot(&*w.mock, &w.state, &torrents, &p(), ih, params.clone()).is_err());
+    assert!(boot_add(&w.mock, &w.state, &torrents, ih, params.clone()).is_err());
     let failed = TorrentHandle {
         id: 99,
         infohash: ih,
     };
     assert!(!w.state.intent_unread(&p(), failed), "nothing was added");
 
-    let h = add_at_boot(&*w.mock, &w.state, &torrents, &p(), ih, params.clone()).unwrap();
+    let h = boot_add(&w.mock, &w.state, &torrents, ih, params.clone()).unwrap();
     assert!(w.download(h).is_none());
     assert!(matches!(
         w.mock.calls().last(),
@@ -503,9 +525,10 @@ fn completion_waits_for_the_disk_and_then_ends_the_opt_in_for_good() {
     w.status(h, 5, TorrentFlags::UPLOAD_MODE);
     assert_eq!(w.phase(h), TorrentPhase::Seeding);
     // Nor does the next boot opt it in.
-    let (mock, state) = (MockEngine::new(), StateMap::new());
+    let mock = MockEngine::new();
+    let state = downloading_state(&mock);
     let (ih, params) = magnet(1);
-    add_at_boot(&mock, &state, &w.torrents, &p(), ih, params).unwrap();
+    boot_add(&mock, &state, &w.torrents, ih, params).unwrap();
     assert!(matches!(mock.calls()[..], [RecordedCall::AddTorrent(_)]));
 }
 
@@ -846,6 +869,41 @@ fn a_write_that_failed_has_the_payload_checked_before_it_completes() {
     assert_eq!(w.rechecks(), 1);
 }
 
+/// Neither resume data that may claim lost payload nor the check that would
+/// take the claim back goes ahead of the record that a check is due.
+#[test]
+fn no_save_and_no_check_goes_ahead_of_the_record_that_one_is_due() {
+    let w = World::new();
+    let h = w.add(1);
+    let blocked = w.dir.path().join("blocked");
+    std::fs::write(&blocked, b"").unwrap();
+    let torrents = FsTorrentStore::new(&blocked);
+    let blocked = HandlerCtx {
+        torrents: &torrents,
+        ..w.ctx()
+    };
+    w.file_error(h, libc::EIO, "file_write");
+    w.status(h, 3, TorrentFlags::empty());
+    w.has(h, SIZE / 2);
+    assert!(matches!(
+        payload_behind(&h.infohash, &blocked),
+        PayloadBehind::Unwritten
+    ));
+    w.has(h, SIZE);
+    complete(h, &blocked);
+    assert_eq!(w.rechecks(), 0);
+    // Its add has yet to write the record.
+    w.state.update_download(&p(), h, |d| d.recorded = false);
+    complete(h, &w.ctx());
+    assert_eq!(w.rechecks(), 0);
+    w.state.update_download(&p(), h, |d| d.recorded = true);
+
+    complete(h, &w.ctx());
+    assert_eq!(w.rechecks(), 1);
+    let due = w.torrents.download_needs_check(&p(), &h.infohash);
+    assert!(due.unwrap(), "for resume data from before the check");
+}
+
 #[test]
 fn progress_is_saved_unless_it_may_claim_unwritten_payload() {
     let w = World::new();
@@ -961,6 +1019,17 @@ fn the_record_goes_with_the_torrent_in_either_store() {
         store.record_download(&p(), &ih).unwrap();
         store.delete(&p(), &ih).unwrap();
         assert!(!store.is_download(&p(), &ih).unwrap());
+    }
+    for store in [&fs as &dyn TorrentStore, &memory] {
+        store.record_download_check(&p(), &ih).unwrap();
+        assert!(!store.is_download(&p(), &ih).unwrap(), "no record made");
+        store.record_download(&p(), &ih).unwrap();
+        assert!(!store.download_needs_check(&p(), &ih).unwrap());
+        store.record_download_check(&p(), &ih).unwrap();
+        assert!(store.is_download(&p(), &ih).unwrap());
+        assert!(store.download_needs_check(&p(), &ih).unwrap());
+        store.clear_download(&p(), &ih).unwrap();
+        assert!(!store.download_needs_check(&p(), &ih).unwrap());
     }
     fs.record_download(&p(), &ih).unwrap();
     let reopened = FsTorrentStore::new(dir.path());

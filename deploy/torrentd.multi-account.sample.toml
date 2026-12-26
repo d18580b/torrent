@@ -121,6 +121,9 @@ network_kill_switch = false
 #     not equal another profile's. One that *contains* another's is fine: each
 #     store lists a single directory and keeps only the `.resume` / `.torrent`
 #     files in it, never descending into a profile subdirectory.
+#   * No profile downloads unless it names a `download_dir`, which none here
+#     does. One that does needs a directory overlapping no other profile's and
+#     no path above, marked by hand: see deploy/torrentd.sample.toml.
 
 # The untunnelled profile: public trackers and DHT content. Peers and trackers
 # see this machine's address, so nothing that must not be traced here belongs

@@ -192,6 +192,58 @@ fn resumes(engine: &torrentd_engine::MockEngine) -> Vec<TorrentHandle> {
         .collect()
 }
 
+/// Issue #827: the fence stops a download as it stops a seed, by pausing it,
+/// and its download gate opening while the tunnel is down starts neither: the
+/// gate only lifts upload mode, which a paused torrent moves nothing under.
+#[test]
+fn the_fence_pauses_a_download_and_an_opening_gate_does_not_resume_it() {
+    use torrentd_engine::downloads;
+    use torrentd_engine::downloads::Gate;
+    use torrentd_engine::downloads::Hold;
+
+    let (entry, engine) = mock_entry(ProfileStatus::Active);
+    let state = StateMap::new();
+    downloads::set_gate(&*engine, &state, entry.id(), Gate::Open);
+    let ih = torrentd_engine::InfoHash([9; 20]);
+    let download = downloads::add(
+        &*engine,
+        &state,
+        &torrentd_engine::MemoryTorrentStore::new(),
+        entry.id(),
+        ih,
+        torrentd_engine::AddParams::Magnet {
+            uri: format!("magnet:?xt=urn:btih:{}", ih.to_hex()),
+            save_path: "/downloads".to_owned(),
+            flags: torrentd_engine::TorrentFlags::empty(),
+        },
+    )
+    .unwrap();
+    // Its add alert handled, as the alert loop tracks it.
+    let mut tracked = torrentd_engine::TorrentState::newly_added(
+        download,
+        entry.id().clone(),
+        std::time::Instant::now(),
+    );
+    tracked.phase = TorrentPhase::Downloading;
+    state.insert(ih, tracked);
+    loaded(&state, 200, "acct_a", TorrentPhase::Seeding);
+
+    let fenced = fence(
+        &entry,
+        &state,
+        ip(9),
+        DownReason::IpLostOrChanged,
+        &PromSink::new(),
+    );
+    assert_eq!(fenced, 2);
+    assert!(pauses(&engine).contains(&download));
+
+    // The disk goes and comes back while the tunnel is down.
+    downloads::set_gate(&*engine, &state, entry.id(), Gate::Held(Hold::DirMissing));
+    downloads::set_gate(&*engine, &state, entry.id(), Gate::Open);
+    assert!(resumes(&engine).is_empty(), "still paused by the fence");
+}
+
 fn handle(id: u64) -> TorrentHandle {
     TorrentHandle {
         id,

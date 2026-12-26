@@ -312,6 +312,12 @@ where
     if let Some(limit) = p.upload_rate_limit {
         settings.upload_rate_limit = Some(limit);
     }
+    // Only where the profile downloads: a seed-only session's settings do not
+    // change because another profile has a `download_dir`.
+    if let Some(downloads) = &p.downloads {
+        torrentd_engine::apply_download_settings(&mut settings);
+        settings.download_rate_limit = downloads.rate_limit;
+    }
 
     // What differs between the two postures, and nothing else: where the
     // sockets bind, and whether discovery may run.
@@ -919,6 +925,43 @@ mod profile_construction_tests {
             built,
             cleanup,
         }
+    }
+
+    /// A `download_dir` gives its own profile's session the download settings
+    /// and rate limit, and leaves the seed-only session's exactly as they
+    /// are in a daemon where nothing downloads.
+    #[tokio::test]
+    async fn only_a_profile_with_a_download_dir_gets_download_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloading = format!(
+            "{}\ndownload_dir = \"/dl\"\ndownload_rate_limit = 5000\n",
+            host("dl", false)
+        );
+        let settings = |profiles: Vec<String>| {
+            let cfg = cfg_with(dir.path(), &profiles);
+            async move {
+                build(&cfg, &MockVpn::new(), &MockForwarder::new(), None)
+                    .await
+                    .built
+            }
+        };
+        let alone = settings(vec![host("public", false)]).await;
+        let both = settings(vec![host("public", false), downloading]).await;
+        assert_eq!(
+            both[0].0.to_shim_json().unwrap(),
+            alone[0].0.to_shim_json().unwrap()
+        );
+        assert_eq!(both[0].0.download_rate_limit, None);
+        let dl = &both[1].0;
+        assert_eq!(dl.download_rate_limit, Some(5000));
+        let mut want = alone[0].0.clone();
+        torrentd_engine::apply_download_settings(&mut want);
+        assert_ne!(
+            want.request_timeout, alone[0].0.request_timeout,
+            "the download settings differ from the seeding ones"
+        );
+        assert_eq!(dl.request_timeout, want.request_timeout);
+        assert_eq!(dl.max_failcount, want.max_failcount);
     }
 
     #[tokio::test]

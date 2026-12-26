@@ -913,6 +913,29 @@ pub async fn boot(
     // `pace_boot` below starts them a batch at a time.
     profile_registry.pause_for_boot();
 
+    // Each download directory is checked before the scans load a download,
+    // and watched from then on: the scans run for minutes on a large pool,
+    // and a disk that goes during them stops the downloads they loaded. It
+    // stops on `fencing`, as the monitors above do: the sessions download
+    // through the drain too.
+    if profile_registry
+        .iter()
+        .any(|e| e.config.downloads.is_some())
+    {
+        let unanswered = crate::download_dir::open_at_boot(&profile_registry, &state).await;
+        boot_progress.advance();
+        spawn_supervised(
+            "download_dir_monitor",
+            metrics.clone(),
+            crate::download_dir::run(
+                profile_registry.clone(),
+                state.clone(),
+                fencing.subscribe(),
+                unanswered,
+            ),
+        );
+    }
+
     // The two boot scans, resume files first: a torrent with resume data is
     // loaded from it, and the torrent-dir scan adds only what no resume file
     // covered: a `.torrent`, else a magnet's recorded URI.

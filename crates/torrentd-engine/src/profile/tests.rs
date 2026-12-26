@@ -28,6 +28,7 @@ fn cfg(id: &str, port: u16, iface: &str, fp: &str, ua: &str) -> ProfileConfig {
         allowed_tracker_domains: vec![format!("tracker-{id}.example.com")],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     }
 }
 
@@ -45,6 +46,7 @@ fn host(id: &str, listen: &str, dht: bool) -> ProfileConfig {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     }
 }
 
@@ -95,6 +97,75 @@ fn a_profile_may_exceed_the_top_level_upload_rate_limit() {
             ProfileConfig::validate_set(&[s]).is_ok(),
             "upload_rate_limit = {v} is a legal profile limit",
         );
+    }
+}
+
+/// Downloads are off unless `download_dir` is written, whatever the posture,
+/// and the directory alone turns them on with the default reserve.
+#[test]
+fn a_profile_downloads_only_where_it_names_a_download_dir() {
+    let mut vpn = vpn_table();
+    vpn["identity"] = "honest".into();
+    for base in [host_table(), vpn] {
+        let off = parse_with(base.clone(), serde_json::json!({})).unwrap();
+        assert_eq!(off.downloads, None);
+        let on = parse_with(base, serde_json::json!({"download_dir": "/data/dl"})).unwrap();
+        assert_eq!(
+            on.downloads,
+            Some(DownloadConfig {
+                dir: "/data/dl".into(),
+                rate_limit: None,
+                free_space_reserve: 5 * 1024 * 1024 * 1024,
+            })
+        );
+    }
+}
+
+/// A key that qualifies downloads, on a profile that has none, would be
+/// inert; it is refused by name. Beside `download_dir` both are read.
+#[test]
+fn the_download_keys_are_refused_without_a_download_dir() {
+    for key in ["download_rate_limit", "download_free_space_reserve"] {
+        let err = parse_with(host_table(), serde_json::json!({key: 0})).unwrap_err();
+        assert!(
+            err.contains(key) && err.contains("without download_dir"),
+            "{err}"
+        );
+    }
+    let both = parse_with(
+        host_table(),
+        serde_json::json!({
+            "download_dir": "/data/dl",
+            "download_rate_limit": 1000,
+            "download_free_space_reserve": 0,
+        }),
+    )
+    .unwrap();
+    let d = both.downloads.unwrap();
+    assert_eq!((d.rate_limit, d.free_space_reserve), (Some(1000), 0));
+}
+
+#[test]
+fn a_relative_download_dir_or_an_unrepresentable_rate_is_refused() {
+    let with = |dir: &str, rate_limit| {
+        let mut p = host("public", "eth0:6881", false);
+        p.downloads = Some(DownloadConfig {
+            dir: dir.into(),
+            rate_limit,
+            free_space_reserve: 0,
+        });
+        ProfileConfig::validate_set(&[p])
+    };
+    assert!(matches!(
+        with("downloads", None),
+        Err(ProfileConfigError::RelativeDownloadDir { .. })
+    ));
+    assert!(matches!(
+        with("/dl", Some(ProfileConfig::MAX_DOWNLOAD_RATE_LIMIT + 1)),
+        Err(ProfileConfigError::DownloadRateLimitOutOfRange { .. })
+    ));
+    for v in [0, 1, ProfileConfig::MAX_DOWNLOAD_RATE_LIMIT] {
+        with("/dl", Some(v)).unwrap();
     }
 }
 
@@ -167,7 +238,14 @@ fn a_profile_survives_a_serialize_deserialize_round_trip() {
     // serialize a config.
     let mut honest_vpn = cfg("acct_b", 6882, "wg1", "-AA1000-", "qB/5.0");
     honest_vpn.identity = ClientIdentity::Honest;
+    let mut downloading = host("public3", "0.0.0.0:6883", false);
+    downloading.downloads = Some(DownloadConfig {
+        dir: "/data/dl".into(),
+        rate_limit: Some(0),
+        free_space_reserve: 7,
+    });
     for original in [
+        downloading,
         cfg("acct_a", 6881, "wg0", "-AA1000-", "qB/5.0"),
         honest_vpn,
         host("public", "0.0.0.0:6881,[::]:6881", true),

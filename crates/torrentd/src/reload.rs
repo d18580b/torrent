@@ -567,6 +567,7 @@ mod tests {
             allowed_tracker_domains: vec![],
             allowed_tracker_urls: vec![],
             upload_rate_limit,
+            downloads: None,
         }
     }
 
@@ -607,6 +608,7 @@ mod tests {
             allowed_tracker_domains: vec![],
             allowed_tracker_urls: vec![],
             upload_rate_limit: None,
+            downloads: None,
         }
     }
 

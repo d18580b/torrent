@@ -924,6 +924,7 @@ pub(crate) fn test_vpn_entry(id: &str, status: ProfileStatus) -> ProfileEntry {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let engine: Arc<dyn TorrentEngine> = Arc::new(MockEngine::new());
     let entry = ProfileEntry::new(
@@ -965,6 +966,7 @@ pub(crate) fn test_host_entry(id: &str) -> ProfileEntry {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let engine: Arc<dyn TorrentEngine> = Arc::new(MockEngine::new());
     ProfileEntry::new(config, engine, None, None, 0)

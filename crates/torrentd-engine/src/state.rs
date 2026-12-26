@@ -23,6 +23,7 @@ use libtorrent_safe::TorrentHandle;
 use parking_lot::Mutex;
 
 use crate::downloads::Download;
+use crate::downloads::Gate;
 use crate::profile::ProfileId;
 
 /// Lifecycle phases the daemon tracks for a torrent. Mostly mirrors
@@ -51,8 +52,9 @@ pub enum TorrentPhase {
     /// An opted-in download taking the pieces it is missing (libtorrent's
     /// `downloading`, out of upload mode).
     Downloading,
-    /// An opted-in download whose disk or quota is full. It stays in upload
-    /// mode until the disk-error retry restarts it.
+    /// An opted-in download whose disk or quota is full, or whose disk has
+    /// less free than its profile reserves. It stays in upload mode until the
+    /// disk-error retry, or the reserve being free again, restarts it.
     DiskFull,
     /// Has metadata but no peers yet; rare for a seeder.
     Idle,
@@ -473,6 +475,10 @@ pub struct StateMap {
     generation: AtomicU64,
     /// The opted-in downloads, by info-hash: see [`crate::downloads`].
     downloads: DashMap<InfoHash, Download>,
+    /// Whether each profile's downloads may write; one not listed may not.
+    /// Held while a session is told to start or stop one: see
+    /// [`crate::downloads::set_gate`].
+    pub(crate) download_gates: Mutex<HashMap<ProfileId, Gate>>,
     /// The torrents this boot added under upload mode because it could not
     /// read whether they are downloads; the handle is `None` while the add is
     /// running.
@@ -503,6 +509,7 @@ impl Default for StateMap {
             inner: DashMap::new(),
             generation: AtomicU64::new(0),
             downloads: DashMap::new(),
+            download_gates: Mutex::new(HashMap::new()),
             unread_intents: DashMap::new(),
             saves: Mutex::new(ResumeSaves::default()),
             retry_heap: Mutex::new(BinaryHeap::new()),
@@ -676,8 +683,9 @@ impl StateMap {
     /// Note that `ih` is about to be added to `profile`'s session as a
     /// download, before it is, so that no status of it is read as one of a
     /// torrent that should be in upload mode. Returns `false`, and notes
-    /// nothing, where a download of it is being added or is loaded.
-    pub(crate) fn begin_download(&self, profile: &ProfileId, ih: InfoHash) -> bool {
+    /// nothing, where a download of it is being added or is loaded. `check` is
+    /// whether its record says its payload is to be checked first.
+    pub(crate) fn begin_download(&self, profile: &ProfileId, ih: InfoHash, check: bool) -> bool {
         use dashmap::mapref::entry::Entry;
         // Read before the entry is taken: no lock order between the two maps
         // is assumed.
@@ -685,12 +693,12 @@ impl StateMap {
         match self.downloads.entry(ih) {
             // Of a removed torrent whose alert is not handled yet.
             Entry::Occupied(mut e) if e.get().handle.is_some() && !loaded => {
-                e.insert(Download::new(profile.clone()));
+                e.insert(Download::new(profile.clone(), check));
                 true
             }
             Entry::Occupied(_) => false,
             Entry::Vacant(e) => {
-                e.insert(Download::new(profile.clone()));
+                e.insert(Download::new(profile.clone(), check));
                 true
             }
         }
@@ -707,6 +715,15 @@ impl StateMap {
     /// Every download.
     pub fn downloads(&self) -> Vec<Download> {
         self.downloads.iter().map(|e| e.value().clone()).collect()
+    }
+
+    /// Whether `profile`'s downloads may write now.
+    pub fn download_gate(&self, profile: &ProfileId) -> Gate {
+        self.download_gates
+            .lock()
+            .get(profile)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Change the download `profile`'s torrent `h` is, where it is one.

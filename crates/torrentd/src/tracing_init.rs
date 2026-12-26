@@ -751,6 +751,7 @@ pub const LOG_EVENT_TARGETS: &[&str] = &[
     "torrentd",
     "torrentd::api_socket",
     "torrentd::auth",
+    "torrentd::download_dir",
     "torrentd::http",
     "torrentd::metrics",
     "torrentd::panic_hook",

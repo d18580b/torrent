@@ -7,6 +7,7 @@ use super::mounts::parse_mountinfo;
 use super::*;
 
 mod diff;
+mod downloads;
 
 fn write_cfg(dir: &Path, body: &str) -> PathBuf {
     let p = dir.join("torrentd.toml");
@@ -113,6 +114,7 @@ fn host_profile() -> ProfileConfig {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     }
 }
 
@@ -137,6 +139,7 @@ fn vpn_profile() -> ProfileConfig {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     }
 }
 
@@ -2065,6 +2068,22 @@ fn a_bind_mount_of_a_directory_inside_another_root_is_refused() {
         .expect("roots on different devices are allowed");
 }
 
+/// Two roots on separate exports of one server filesystem, which share a
+/// device and read `/` as their root, are distinct; nested ones are not.
+#[test]
+fn roots_on_separate_nfs_exports_of_one_filesystem_are_allowed() {
+    let check = |b: &str| {
+        let mountinfo = format!(
+            "40 22 0:50 / /mnt/a rw,relatime shared:1 - nfs4 nas:/srv/a rw\n\
+             41 22 0:50 / /mnt/b rw,relatime shared:2 - nfs4 nas:{b} rw\n"
+        );
+        let roots = [PathBuf::from("/mnt/a"), PathBuf::from("/mnt/b")];
+        check_roots_do_not_alias(&roots, Some(&mountinfo))
+    };
+    check("/srv/b").expect("separate exports");
+    check("/srv/a/sub").expect_err("one export inside the other");
+}
+
 #[test]
 fn mountinfo_paths_are_unescaped_and_the_deepest_mount_wins() {
     let mountinfo = "\
@@ -2157,6 +2176,7 @@ fn an_http_listen_port_a_profile_listens_on_is_refused() {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let msg = format!("{:#}", c.validate_http_listen_port().unwrap_err());
     assert!(msg.contains("\"acct_a\""), "got: {msg}");
