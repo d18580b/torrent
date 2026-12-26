@@ -488,9 +488,11 @@ announcing from one IP. The daemons run separately, so neither can see the
 other's config: nothing warns about this across daemons.
 
 Either kind may set `identity`, `resume_dir`, `torrent_dir`,
-`allowed_tracker_domains`, `allowed_tracker_urls` and `upload_rate_limit`.
+`allowed_tracker_domains`, `allowed_tracker_urls`, `upload_rate_limit` and
+`download_dir` (with `download_rate_limit` and `download_free_space_reserve`).
 `id`, `listen_port`, `vpn_interface`, `resume_dir` and `torrent_dir` must all
-be unique across profiles; `identity` need not be.
+be unique across profiles, and no `download_dir` may overlap another
+profile's; `identity` need not be.
 
 #### Account isolation
 
@@ -852,6 +854,58 @@ libtorrent would read the value as a negative rate limit and the config is
 refused; the top-level key has the same bound. It is not reloadable: a change
 to it is reported on SIGHUP and ignored until a restart, and a SIGHUP that
 changes the *top-level* limit is withheld from any profile that sets its own.
+
+**`[[profile]] download_dir`** (optional, an absolute path) lets a profile
+download, into that directory and nowhere else. **A profile that omits it
+never downloads**: every torrent it holds stays in upload mode. The HTTP API
+has no way to add a download yet, so for now the key governs only the
+downloads a profile's `torrent_dir` already records. None of the three keys is
+reloadable.
+
+```toml
+[[profile]]
+id = "public"
+# …
+download_dir                = "/srv/downloads/public"
+download_rate_limit         = 0           # bytes/sec for the profile; 0 or omitted: unlimited
+download_free_space_reserve = 5368709120  # bytes left free on its disk; the default, 5 GiB
+```
+
+- **It is a directory of its own.** The config is refused where it overlaps,
+  in either direction and through symlinks and bind mounts,
+  `default_save_path`, a `[pool]` root, `library_dir` or `db_path`, the state
+  directory, any profile's `resume_dir` or `torrent_dir`, or another profile's
+  `download_dir`. Peers choose what lands in it.
+- **You mark it.** With the disk mounted, create an empty file named
+  `.torrentd-download-dir` in it, once:
+
+  ```bash
+  sudo install -d -o torrentd -g torrentd /srv/downloads/public
+  sudo -u torrentd touch /srv/downloads/public/.torrentd-download-dir
+  ```
+
+  The daemon checks for that file at boot and every two seconds after, and
+  lets the profile download only while it is there. When the disk is not
+  mounted the file is missing, and the empty mount point is not filled in its
+  place. The daemon never creates the file: if it did, it would mark an empty
+  mount point too. For the seconds between two checks, leave the mount point
+  itself owned by root and not writable by the daemon.
+- **A missing directory stops downloads and nothing else.** The profile keeps
+  seeding, and an ERROR from `torrentd::download_dir` says why. Downloads that
+  were loaded go on by themselves once the directory is back, and are hashed
+  again before they count as complete. A boot that finds it missing does not load the profile's
+  downloads at all (counted in `torrentd_boot_torrent_load_failures`), nor one
+  whose recorded save path is missing or outside `download_dir`. Their records
+  are kept: mount the disk, or fix the path, and restart the daemon.
+- **The reserve is free space downloads leave alone.** When less is free on
+  the filesystem that holds `download_dir`, the profile's downloads stop, shown
+  as `disk_error`, with a WARN in the log. They go on once a tenth more than the
+  reserve is free. Free space is read every two seconds, so downloads can pass
+  the line by what arrives in that time: keep the reserve well above it. `0`
+  turns it off. Only the one filesystem is read, so do not mount another
+  inside the directory.
+- **The tunnel fence covers downloads.** On a `vpn` profile, a lost tunnel
+  pauses downloads as it pauses seeds.
 
 Validate without starting anything, as the daemon's own user:
 
@@ -1502,6 +1556,7 @@ changed and cannot be applied without a restart: the Safety Rule 7 warning
 identity — the network block, `identity` (with a custom one's
 `peer_fingerprint` and `user_agent`) — and the
 ordinary non-reloadable-field warning where it is not: `upload_rate_limit`,
+`download_dir`, `download_rate_limit`, `download_free_space_reserve`,
 `allowed_tracker_domains`, `allowed_tracker_urls`, and the two store
 directories. The field name is on the event either way, and never its value.
 
@@ -1644,6 +1699,7 @@ the same list beside the directories it creates:
 | --- | --- | --- |
 | `/var/lib/torrentd` | The state directory, `resume_dir`'s parent: the resume and `.torrent` stores, `registry.db`, `pool.db`, each profile's session state, `last_shutdown.json`, the single-instance lock, and the WireGuard and OpenVPN link records | A persistent volume |
 | `/data/torrents` | `default_save_path` and any `[pool]` root: the payload, and `<root>/.torrentd-trash` | A persistent volume |
+| Each profile's `download_dir`, where one is set | What the profile downloads. The marker file in it is yours to create, once, on the volume | A persistent volume |
 | `/tmp` | SQLite's temporary files (large sorts, statement journals), which it puts in the first writable of `/var/tmp`, `/usr/tmp` and `/tmp` | `tmpfs`: an `emptyDir` with `medium: Memory`, or compose's `tmpfs:` |
 
 A `unix:` `http_listen` also needs its directory writable. Logs go to
@@ -1779,8 +1835,8 @@ on the daemon's host, or `{"kind":"metainfo","data":"<base64 .torrent>"}`;
 A `.torrent` added this way, or found in a profile's `torrent_dir` at boot
 with no resume file beside it, is hashed before it seeds. A payload that is
 absent, truncated or still being copied ends `incomplete`, never announced as
-complete, and stays there, since the daemon never downloads. Put the payload
-in place, then `POST /v1/torrents/{infohash}/recheck`.
+complete, and stays there, since a torrent added this way never downloads. Put
+the payload in place, then `POST /v1/torrents/{infohash}/recheck`.
 
 That first check waits its turn. The daemon bounds hash checks at
 `[pool] max_concurrent_verify` (`4` without `[pool]`) at once, adoptions,
