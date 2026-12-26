@@ -27,9 +27,21 @@
 //! durable the `.download` record is removed and the opt-in ended. A crash
 //! before the last step boots a torrent that still opts in, from resume data
 //! that claims no more than the disk holds.
+//!
+//! # The gate
+//!
+//! A download takes payload only while its profile's [`Gate`] is open:
+//! [`set_gate`] stops and restarts them. Nothing is added as a download to a
+//! profile that has none, or whose download directory is missing.
+
+mod gate;
 
 use std::sync::OnceLock;
 
+pub(crate) use gate::drive;
+pub use gate::set_gate;
+pub use gate::Gate;
+pub use gate::Hold;
 use libtorrent_safe::alert::TorrentStatusView;
 use libtorrent_safe::AddParams;
 use libtorrent_safe::InfoHash;
@@ -113,6 +125,10 @@ pub struct Download {
     /// passed a piece's hash from memory before its write failed, and counts
     /// it, so the payload is checked before the torrent may complete.
     pub recheck: bool,
+    /// Its profile's gate put it in upload mode, and no status has shown it
+    /// out of it since the gate opened: one that shows upload mode may be
+    /// from before that.
+    pub held: bool,
 }
 
 impl Download {
@@ -124,6 +140,7 @@ impl Download {
             stage: DownloadStage::Fetching,
             stopped: None,
             recheck: false,
+            held: false,
         }
     }
 
@@ -132,15 +149,23 @@ impl Download {
         self.profile_id == *profile && self.handle.is_none_or(|own| own == h)
     }
 
-    /// Whether the torrent should be out of upload mode now.
+    /// Whether the torrent should be out of upload mode now, as far as it is
+    /// concerned: its profile's [`Gate`] may still keep it in.
     pub fn is_taking(&self) -> bool {
         self.stage == DownloadStage::Fetching && self.stopped.is_none()
     }
 }
 
-/// Why [`add`] did not add a download.
+/// Why [`add`] or [`add_at_boot`] did not add a download.
 #[derive(Debug, Error)]
 pub enum AddDownloadError {
+    /// The profile's [`Gate`] is off. The torrent is not in the session.
+    #[error("the profile does not download: it names no download_dir")]
+    Off,
+    /// The profile's download directory is missing. The torrent is not in the
+    /// session.
+    #[error("the profile's download_dir is missing or not marked")]
+    DirMissing,
     /// The info-hash is loaded, or is being added. A torrent never gains the
     /// opt-in after its add.
     #[error("the torrent is already loaded")]
@@ -157,6 +182,16 @@ pub enum AddDownloadError {
     NotRecorded(TorrentHandle, #[source] TorrentStoreError),
 }
 
+/// Refuse a download `profile` may not have at all now. One it may have and
+/// not write yet, for want of space, is taken and waits.
+fn admit(state: &StateMap, profile: &ProfileId) -> Result<(), AddDownloadError> {
+    match state.download_gate(profile) {
+        Gate::Off => Err(AddDownloadError::Off),
+        Gate::Held(Hold::DirMissing) => Err(AddDownloadError::DirMissing),
+        Gate::Open | Gate::Held(Hold::LowSpace) => Ok(()),
+    }
+}
+
 /// Add `ih` to `profile`'s session as a download, and record that it is one.
 pub fn add(
     engine: &dyn TorrentEngine,
@@ -166,6 +201,7 @@ pub fn add(
     ih: InfoHash,
     params: AddParams,
 ) -> Result<TorrentHandle, AddDownloadError> {
+    admit(state, profile)?;
     if state.contains(&ih) || !state.begin_download(profile, ih) {
         return Err(AddDownloadError::AlreadyLoaded);
     }
@@ -197,11 +233,12 @@ pub fn add(
 /// Add `ih` at boot: as a download where its record says it is one, and under
 /// upload mode otherwise. Every boot path adds through this.
 ///
-/// A caller that must not let a recorded download run (its directory is
-/// missing, say) must not add it at all: a torrent added without its opt-in
-/// loses its record once its add alert is handled
-/// ([`drop_unclaimed_record`]). One whose record could not be read keeps it,
-/// for the next boot to read.
+/// A recorded download its profile may not have ([`AddDownloadError::Off`],
+/// [`AddDownloadError::DirMissing`]) is not added at all: a torrent added
+/// without its opt-in loses its record once its add alert is handled
+/// ([`drop_unclaimed_record`]). A caller with a reason of its own not to let
+/// one run must leave it out likewise. One whose record could not be read
+/// keeps it, for the next boot to read.
 pub fn add_at_boot(
     engine: &dyn TorrentEngine,
     state: &StateMap,
@@ -209,7 +246,7 @@ pub fn add_at_boot(
     profile: &ProfileId,
     ih: InfoHash,
     params: AddParams,
-) -> Result<TorrentHandle, EngineError> {
+) -> Result<TorrentHandle, AddDownloadError> {
     let recorded = match torrents.is_download(profile, &ih) {
         Ok(recorded) => recorded,
         Err(e) => {
@@ -230,8 +267,11 @@ pub fn add_at_boot(
             return Ok(h);
         }
     };
+    if recorded {
+        admit(state, profile)?;
+    }
     if !recorded || !state.begin_download(profile, ih) {
-        return engine.add_torrent(params);
+        return Ok(engine.add_torrent(params)?);
     }
     let h = add_opted_in(engine, state, profile, ih, params)?;
     state.update_download(profile, h, |d| d.recorded = true);
@@ -253,6 +293,7 @@ fn add_opted_in(
         .inspect_err(|_| state.forget_download(&ih))?;
     if h.infohash == ih {
         state.update_download(profile, h, |d| d.handle = Some(h));
+        gate::settle_added(engine, state, profile, h);
     } else {
         state.forget_download(&ih);
         end_opt_in(engine, h);
@@ -304,11 +345,16 @@ pub(crate) fn drop_unclaimed_record(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
     }
 }
 
-/// The phase of a torrent libtorrent reports `downloading`.
-pub(crate) fn phase(download: Option<&Download>) -> TorrentPhase {
+/// The phase of a torrent libtorrent reports `downloading`, under its
+/// profile's gate.
+pub(crate) fn phase(download: Option<&Download>, gate: Gate) -> TorrentPhase {
     match download {
         Some(d) if d.stopped.is_some_and(WriteStop::is_disk_full) => TorrentPhase::DiskFull,
-        Some(d) if d.is_taking() => TorrentPhase::Downloading,
+        Some(d) if d.is_taking() => match gate {
+            Gate::Open => TorrentPhase::Downloading,
+            Gate::Held(Hold::LowSpace) => TorrentPhase::DiskFull,
+            Gate::Off | Gate::Held(Hold::DirMissing) => TorrentPhase::Incomplete,
+        },
         _ => TorrentPhase::Incomplete,
     }
 }
@@ -321,7 +367,13 @@ pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &Handle
     let upload_mode = flags.contains(TorrentFlags::UPLOAD_MODE);
     let forbidden = flags.intersects(crate::policy::forbidden());
     let running = s.state == 3 && !flags.contains(TorrentFlags::PAUSED) && !s.has_error;
+    let open = ctx.state.download_gate(&ctx.profile_id) == Gate::Open;
 
+    if d.held && open && !upload_mode {
+        d.held = false;
+        ctx.state
+            .update_download(&ctx.profile_id, h, |d| d.held = false);
+    }
     if s.is_finished && matches!(s.state, 4 | 5) {
         complete(h, ctx);
     } else if d.stage != DownloadStage::Fetching && d.stopped.is_none() {
@@ -333,7 +385,7 @@ pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &Handle
         // status without it is of a torrent restarted since.
         ctx.state
             .update_download(&ctx.profile_id, h, |d| d.stopped = None);
-    } else if d.is_taking() && running && upload_mode && !forbidden {
+    } else if d.is_taking() && open && !d.held && running && upload_mode && !forbidden {
         // Upload mode nobody here set: the failed write's alert was lost.
         // Left alone, nothing would ever restart it.
         ctx.state.update_download(&ctx.profile_id, h, |d| {
@@ -355,10 +407,12 @@ pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &Handle
             }
         });
     }
-    let taking = d.is_taking();
+    let taking = d.is_taking() && open;
     // Stopped by libtorrent's own upload mode, or its pause; only a forbidden
     // flag, or an upload mode that should not be there or is not, is acted on.
-    if !forbidden && (d.stopped.is_some() || taking != upload_mode) {
+    // A gate that is not open puts even a stopped one in upload mode: what
+    // resumes it from its pause does not ask.
+    if !forbidden && ((d.stopped.is_some() && open) || taking != upload_mode) {
         return;
     }
     if forbidden {
@@ -377,7 +431,7 @@ pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &Handle
 }
 
 fn set_download(h: TorrentHandle, enable: bool, ctx: &HandlerCtx<'_>) -> bool {
-    let done = ctx.engine.set_download(h, enable);
+    let done = drive(ctx.engine.as_ref(), ctx.state, &ctx.profile_id, h, enable);
     if let Err(e) = &done {
         error!(
             target: "torrentd_engine::downloads",
@@ -398,7 +452,14 @@ fn set_download(h: TorrentHandle, enable: bool, ctx: &HandlerCtx<'_>) -> bool {
 /// is also what tells a report from before a check of the payload from one
 /// after it: a check takes back every piece as it is asked for, ahead of any
 /// later question, and gives each back only once it has read it.
+///
+/// Not while the download directory is missing: neither a check nor a save
+/// would find the payload. Its restart once the directory is back posts the
+/// status that asks again.
 pub(crate) fn complete(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
+    if ctx.state.download_gate(&ctx.profile_id) == Gate::Held(Hold::DirMissing) {
+        return;
+    }
     let Some(d) = ctx
         .state
         .download(&ctx.profile_id, h)

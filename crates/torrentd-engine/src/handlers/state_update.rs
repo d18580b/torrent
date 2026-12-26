@@ -55,6 +55,7 @@ pub(crate) fn apply(s: &TorrentStatusView, ctx: &HandlerCtx<'_>) {
         .as_ref()
         .and_then(|d| d.stopped)
         .is_some_and(WriteStop::is_disk_full);
+    let gate = ctx.state.download_gate(&ctx.profile_id);
     ctx.state.update(&s.handle.infohash, |st| {
         st.last_alert = now;
         st.upload_rate = s.upload_rate;
@@ -123,7 +124,7 @@ pub(crate) fn apply(s: &TorrentStatusView, ctx: &HandlerCtx<'_>) {
                 // those pieces, or stopped because the disk is full. A
                 // full disk outlives a finished report too: what is
                 // finished has a piece that was not written.
-                3 if !sticky => downloads::phase(download.as_ref()),
+                3 if !sticky => downloads::phase(download.as_ref(), gate),
                 4 | 5 if disk_full => TorrentPhase::DiskFull,
                 4 | 5 if st.phase == TorrentPhase::DiskError => st.phase,
                 4 | 5 => {

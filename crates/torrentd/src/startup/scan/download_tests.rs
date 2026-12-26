@@ -37,6 +37,12 @@ async fn every_boot_add_reads_the_recorded_intent() {
     let torrents = FsTorrentStore::new(dir.path().join("torrents"));
     let metrics = PromSink::new();
     let state = StateMap::new();
+    torrentd_engine::downloads::set_gate(
+        &*engine,
+        &state,
+        &p,
+        torrentd_engine::downloads::Gate::Open,
+    );
     let checks = crate::check_queue::VerifyQueue::for_daemon(None);
     let checked_hold = CheckedHold::new(&source, Arc::new(|_: &ProfileId, _: &str| Ok(())));
     let progress = sd_notify::Progress::new();

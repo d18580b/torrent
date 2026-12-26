@@ -23,6 +23,8 @@ use crate::state::RetryState;
 use crate::torrent_store::FsTorrentStore;
 use crate::torrent_store::MemoryTorrentStore;
 
+mod gate;
+
 const SIZE: u64 = 4096;
 
 fn magnet(b: u8) -> (InfoHash, AddParams) {
@@ -49,6 +51,13 @@ fn p() -> ProfileId {
     ProfileId::new("p")
 }
 
+/// A state map in which `p`'s downloads may write.
+fn downloading_state(mock: &MockEngine) -> StateMap {
+    let state = StateMap::new();
+    set_gate(mock, &state, &p(), Gate::Open);
+    state
+}
+
 /// A daemon's alert-loop side over a mock session.
 struct World {
     mock: Arc<MockEngine>,
@@ -66,8 +75,8 @@ impl World {
         let mock = Arc::new(MockEngine::new());
         Self {
             engine: Arc::clone(&mock) as Arc<dyn TorrentEngine>,
+            state: downloading_state(&mock),
             mock,
-            state: StateMap::new(),
             resume: MemoryResumeStore::new(),
             torrents: MemoryTorrentStore::new(),
             metrics: RecordingSink::new(),
@@ -251,7 +260,8 @@ fn an_add_records_its_intent_and_the_next_boot_reads_it() {
     assert_eq!(d.handle, Some(h));
 
     // The next boot: the same stores, another session and state map.
-    let (mock, state) = (MockEngine::new(), StateMap::new());
+    let mock = MockEngine::new();
+    let state = downloading_state(&mock);
     for b in [1, 2] {
         let (ih, params) = magnet(b);
         let h = add_at_boot(&mock, &state, &w.torrents, &p(), ih, params).unwrap();
@@ -503,7 +513,8 @@ fn completion_waits_for_the_disk_and_then_ends_the_opt_in_for_good() {
     w.status(h, 5, TorrentFlags::UPLOAD_MODE);
     assert_eq!(w.phase(h), TorrentPhase::Seeding);
     // Nor does the next boot opt it in.
-    let (mock, state) = (MockEngine::new(), StateMap::new());
+    let mock = MockEngine::new();
+    let state = downloading_state(&mock);
     let (ih, params) = magnet(1);
     add_at_boot(&mock, &state, &w.torrents, &p(), ih, params).unwrap();
     assert!(matches!(mock.calls()[..], [RecordedCall::AddTorrent(_)]));

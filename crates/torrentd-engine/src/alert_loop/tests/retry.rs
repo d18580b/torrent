@@ -1,6 +1,9 @@
 //! The disk-error retry timer: fences, check slots, and the backoff.
 
 use super::*;
+use crate::downloads::set_gate;
+use crate::downloads::Gate;
+use crate::downloads::Hold;
 use crate::downloads::WriteStop;
 
 /// A download stopped by `stop`, whose save path is `save_path`, with its
@@ -35,12 +38,29 @@ fn retry_a_stopped_torrent(
     TorrentHandle,
     Arc<MockClock>,
 ) {
+    retry_a_stopped_torrent_under(Gate::Open, stop, save_path, has_error)
+}
+
+/// The same, with the profile's gate at `gate` when the retry comes due. What
+/// changing the gate told the session is not returned.
+fn retry_a_stopped_torrent_under(
+    gate: Gate,
+    stop: WriteStop,
+    save_path: &str,
+    has_error: bool,
+) -> (
+    Vec<crate::mock::RecordedCall>,
+    Arc<StateMap>,
+    TorrentHandle,
+    Arc<MockClock>,
+) {
     let clock = Arc::new(MockClock::new());
     let dyn_clock: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
     let engine = Arc::new(MockEngine::new());
     let state = Arc::new(StateMap::new());
     let p = ProfileId::new("p");
     let ih = InfoHash([9; 20]);
+    set_gate(&*engine, &state, &p, Gate::Open);
     let h = crate::downloads::add(
         &*engine,
         &state,
@@ -62,6 +82,8 @@ fn retry_a_stopped_torrent(
         },
     );
     state.update_download(&p, h, |d| d.stopped = Some(stop));
+    set_gate(&*engine, &state, &p, gate);
+    let before = engine.calls().len();
     let mut st = crate::state::TorrentState::newly_added(h, p, clock.now());
     st.phase = if stop.is_disk_full() {
         TorrentPhase::DiskFull
@@ -81,7 +103,42 @@ fn retry_a_stopped_torrent(
     let metrics: Arc<dyn MetricsSink> = Arc::new(NoopSink);
     let now = clock.now();
     execute_due_retries(&source, &state, &metrics, &dyn_clock, None, None, now);
-    (engine.calls(), state, h, clock)
+    (engine.calls().split_off(before), state, h, clock)
+}
+
+/// While a profile's downloads are held, its retry restarts none; where the
+/// directory is missing it starts nothing at all, not even the resume of one
+/// libtorrent paused with an error. It looks again soon, at no cost.
+#[test]
+fn the_retry_leaves_a_held_download_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path().to_str().unwrap();
+    for (hold, has_error, acts) in [
+        (Hold::LowSpace, false, false),
+        (Hold::DirMissing, false, false),
+        (Hold::DirMissing, true, false),
+        // Short of space, an error is cleared as ever; the restart after it
+        // is what waits.
+        (Hold::LowSpace, true, true),
+    ] {
+        let (calls, state, h, clock) =
+            retry_a_stopped_torrent_under(Gate::Held(hold), WriteStop::NoSpace, here, has_error);
+        assert_eq!(!calls.is_empty(), acts, "{hold:?} {has_error}: {calls:?}");
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, crate::mock::RecordedCall::SetDownload { .. })),
+            "{calls:?}"
+        );
+        if !acts {
+            let retry = state.get(&h.infohash).unwrap().retry.unwrap();
+            assert_eq!(retry.attempts, 3);
+            assert_eq!(
+                retry.next_attempt,
+                clock.now() + crate::state::RetryState::INITIAL_DELAY
+            );
+        }
+    }
 }
 
 /// libtorrent pauses a download on a used-up quota. Resuming it checks
