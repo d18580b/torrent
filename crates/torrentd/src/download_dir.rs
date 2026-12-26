@@ -12,6 +12,7 @@
 //! profile's download gate ([`torrentd_engine::downloads::Gate`]), which stops
 //! the downloads and nothing else: the profile goes on seeding.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -26,6 +27,7 @@ use torrentd_engine::downloads::Hold;
 use torrentd_engine::DownloadConfig;
 use torrentd_engine::InfoHash;
 use torrentd_engine::ProfileConfig;
+use torrentd_engine::ProfileId;
 use torrentd_engine::StateMap;
 use torrentd_engine::TorrentStore;
 use tracing::error;
@@ -164,11 +166,15 @@ fn settle(entry: &ProfileEntry, downloads: &DownloadConfig, state: &StateMap, fo
     }
 }
 
+/// The boot's checks that did not answer in time and still run, by profile.
+/// [`run`] waits for each before it starts another on the same directory.
+pub(crate) type Unanswered = HashMap<ProfileId, tokio::task::JoinHandle<Found>>;
+
 /// Check every opted-in profile's directory once, before the scans load any
 /// download, and set its gate. A profile that names none keeps the gate it
 /// has, which is off.
-pub(crate) async fn open_at_boot(profiles: &ProfileRegistry, state: &StateMap) {
-    open_at_boot_with(profiles, state, Arc::new(probe), PROBE_TIMEOUT).await;
+pub(crate) async fn open_at_boot(profiles: &ProfileRegistry, state: &StateMap) -> Unanswered {
+    open_at_boot_with(profiles, state, Arc::new(probe), PROBE_TIMEOUT).await
 }
 
 async fn open_at_boot_with(
@@ -176,16 +182,21 @@ async fn open_at_boot_with(
     state: &StateMap,
     probe: Probe,
     timeout: Duration,
-) {
+) -> Unanswered {
     let checks = profiles.iter().filter_map(|entry| {
         let downloads = entry.config.downloads.as_ref()?;
         let mut check = start(&probe, &downloads.dir);
         Some(async move {
-            let found = within(timeout, &mut check).await;
-            settle(entry, downloads, state, &found.unwrap_or_else(unanswered));
+            let (found, unanswered) = match within(timeout, &mut check).await {
+                Ok(found) => (found, None),
+                Err(after) => (unanswered(after), Some((entry.id().clone(), check))),
+            };
+            settle(entry, downloads, state, &found);
+            unanswered
         })
     });
-    futures_util::future::join_all(checks).await;
+    let checked = futures_util::future::join_all(checks).await;
+    checked.into_iter().flatten().collect()
 }
 
 /// Run one check on the blocking pool.
@@ -212,16 +223,19 @@ fn unanswered(timeout: Duration) -> Found {
 
 /// Check every opted-in profile's directory every [`POLL_INTERVAL`], until
 /// `stop` says the shutdown is about to close the sessions: they go on
-/// downloading through the drain before it.
+/// downloading through the drain before it. `unanswered` is what
+/// [`open_at_boot`] left running.
 pub(crate) async fn run(
     profiles: Arc<ProfileRegistry>,
     state: Arc<StateMap>,
     stop: FencingStopped,
+    unanswered: Unanswered,
 ) {
     run_with(
         profiles,
         state,
         stop,
+        unanswered,
         Arc::new(probe),
         POLL_INTERVAL,
         PROBE_TIMEOUT,
@@ -233,6 +247,7 @@ async fn run_with(
     profiles: Arc<ProfileRegistry>,
     state: Arc<StateMap>,
     mut stop: FencingStopped,
+    mut unanswered: Unanswered,
     probe: Probe,
     interval: Duration,
     timeout: Duration,
@@ -241,10 +256,15 @@ async fn run_with(
     // Each directory on its own: one that hangs holds back no other.
     let watches = profiles.iter().filter_map(|entry| {
         let downloads = entry.config.downloads.as_ref()?;
+        let pending = unanswered.remove(entry.id());
         let (gate, probe, state) = (&gate, &probe, &*state);
-        Some(watch(
-            entry, downloads, state, gate, probe, interval, timeout,
-        ))
+        Some(async move {
+            if let Some(check) = pending {
+                // ignore-result: as in `watch`, its answer is out of date.
+                let _ = check.await;
+            }
+            watch(entry, downloads, state, gate, probe, interval, timeout).await;
+        })
     });
     tokio::select! {
         _ = futures_util::future::join_all(watches) => {}
@@ -329,6 +349,8 @@ pub(crate) fn boot_save_path(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::sync::Mutex;
 
     use torrentd_engine::AddParams;
@@ -474,23 +496,52 @@ mod tests {
         );
     }
 
-    /// A check that never returns holds up the boot no longer than its bound,
-    /// and its profile's downloads stay off.
+    /// A check that does not return holds up the boot no longer than its
+    /// bound, and its profile's downloads stay off. The monitor starts none
+    /// beside it, and opens the gate once it is over.
     #[tokio::test]
     async fn a_directory_that_does_not_answer_at_boot_is_held_as_missing() {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = Mutex::new(released);
-        let hung: Probe = Arc::new(move |_| {
-            // ignore-result: a dropped sender releases it too.
-            let _ = released.lock().unwrap().recv();
-            Ok(u64::MAX)
+        let started = Arc::new(AtomicUsize::new(0));
+        let hung: Probe = Arc::new({
+            let started = started.clone();
+            move |_| {
+                started.fetch_add(1, Ordering::SeqCst);
+                // ignore-result: a dropped sender releases it too.
+                let _ = released.lock().unwrap().recv();
+                Ok(u64::MAX)
+            }
         });
-        let profiles = ProfileRegistry::new(vec![entry("p", Some(Path::new("/x"))).0]);
-        let state = StateMap::new();
-        open_at_boot_with(&profiles, &state, hung, Duration::from_millis(20)).await;
-        let gate = state.download_gate(&torrentd_engine::ProfileId::new("p"));
-        assert_eq!(gate, Gate::Held(Hold::DirMissing));
+        let profiles = Arc::new(ProfileRegistry::new(vec![
+            entry("p", Some(Path::new("/x"))).0,
+        ]));
+        let state = Arc::new(StateMap::new());
+        let gate = || state.download_gate(&ProfileId::new("p"));
+        let bound = Duration::from_millis(20);
+        let unanswered = open_at_boot_with(&profiles, &state, hung.clone(), bound).await;
+        assert_eq!(gate(), Gate::Held(Hold::DirMissing));
+
+        let stop = FencingStop::new();
+        let monitor = tokio::spawn(run_with(
+            profiles.clone(),
+            state.clone(),
+            stop.subscribe(),
+            unanswered,
+            hung,
+            Duration::from_millis(1),
+            Duration::from_secs(20),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 1, "none beside the first");
         drop(release);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while gate() != Gate::Open {
+            assert!(tokio::time::Instant::now() < deadline, "never opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(stop.stop(Duration::from_secs(20)).await);
+        monitor.await.unwrap();
     }
 
     /// Issue #827: the running daemon stops a profile's downloads when the
@@ -515,7 +566,8 @@ mod tests {
         let profiles = Arc::new(ProfileRegistry::new(vec![entry]));
         let state = Arc::new(StateMap::new());
         let bound = Duration::from_secs(2);
-        open_at_boot_with(&profiles, &state, probe.clone(), bound).await;
+        let unanswered = open_at_boot_with(&profiles, &state, probe.clone(), bound).await;
+        assert!(unanswered.is_empty());
         add(profiles.iter().next().unwrap(), &state);
         assert!(told(&engine).is_empty());
 
@@ -524,6 +576,7 @@ mod tests {
             profiles.clone(),
             state.clone(),
             stop.subscribe(),
+            unanswered,
             probe,
             Duration::from_millis(5),
             bound,
