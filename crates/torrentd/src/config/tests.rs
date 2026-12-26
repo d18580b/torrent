@@ -2068,6 +2068,22 @@ fn a_bind_mount_of_a_directory_inside_another_root_is_refused() {
         .expect("roots on different devices are allowed");
 }
 
+/// Two roots on separate exports of one server filesystem, which share a
+/// device and read `/` as their root, are distinct; nested ones are not.
+#[test]
+fn roots_on_separate_nfs_exports_of_one_filesystem_are_allowed() {
+    let check = |b: &str| {
+        let mountinfo = format!(
+            "40 22 0:50 / /mnt/a rw,relatime shared:1 - nfs4 nas:/srv/a rw\n\
+             41 22 0:50 / /mnt/b rw,relatime shared:2 - nfs4 nas:{b} rw\n"
+        );
+        let roots = [PathBuf::from("/mnt/a"), PathBuf::from("/mnt/b")];
+        check_roots_do_not_alias(&roots, Some(&mountinfo))
+    };
+    check("/srv/b").expect("separate exports");
+    check("/srv/a/sub").expect_err("one export inside the other");
+}
+
 #[test]
 fn mountinfo_paths_are_unescaped_and_the_deepest_mount_wins() {
     let mountinfo = "\

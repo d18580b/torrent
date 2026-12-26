@@ -155,6 +155,39 @@ fn a_download_dir_reaching_a_managed_root_through_a_bind_mount_is_refused() {
     );
 }
 
+/// The kernel gives every NFS mount `/` as its root and the exports of one
+/// server filesystem one device: only the mount source tells them apart.
+#[test]
+fn nfs_exports_of_one_filesystem_overlap_only_where_their_sources_nest() {
+    let d = Path::new("/nonexistent-827");
+    let refused = |fs: &str, pool: &str, dl: &str| {
+        let table = format!(
+            "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+             40 22 0:50 / /nonexistent-827/pool rw shared:2 master:3 - {fs} {pool} rw,vers=4.2\n\
+             41 22 0:50 / /nonexistent-dl rw - {fs} {dl} rw,vers=4.2\n"
+        );
+        refusal(d, Path::new("/nonexistent-dl"), Some(&table))
+    };
+    for (pool, dl) in [
+        ("nas:/srv/pool", "nas:/srv/downloads"),
+        ("[fd00::1]:/srv/pool", "[fd00::1]:/srv/pool\\040two"),
+    ] {
+        assert_eq!(refused("nfs4", pool, dl), None, "{pool} {dl}");
+        assert_eq!(refused("nfs", pool, dl), None, "{pool} {dl}");
+    }
+    for (pool, dl) in [
+        ("nas:/srv/pool", "nas:/srv/pool"),
+        ("nas:/srv/pool", "nas:/srv/pool/dl"),
+        ("nas:/srv/pool", "nas:/srv"),
+        ("nas:/srv/pool", "nas:/"),
+    ] {
+        let msg = refused("nfs4", pool, dl).unwrap_or_else(|| panic!("{pool} {dl}"));
+        assert!(msg.contains("managed root"), "{msg}");
+    }
+    // Any other filesystem's source says nothing: its root does.
+    assert!(refused("cifs", "nas:/srv/pool", "nas:/srv/downloads").is_some());
+}
+
 /// Without the mount table, the same directory by another path is known by
 /// its identity. A symlink `overlap` is handed unresolved stands in for the
 /// bind mount a test may not make.

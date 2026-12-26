@@ -149,6 +149,11 @@ pub(super) struct MountEntry<'a> {
 }
 
 /// Parse `mountinfo`'s fields 3-5, skipping any line too short to carry them.
+///
+/// The kernel reports `/` as the mounted directory of every NFS mount
+/// (`nfs_show_path`), whichever export or directory below one it shows, and
+/// gives one device to all the exports of one server filesystem. The mount
+/// source, `server:/path`, names the directory in its place.
 pub(super) fn parse_mountinfo(text: &str) -> Vec<MountEntry<'_>> {
     text.lines()
         .filter_map(|line| {
@@ -156,9 +161,16 @@ pub(super) fn parse_mountinfo(text: &str) -> Vec<MountEntry<'_>> {
             let dev = f.nth(2)?;
             let fs_root = f.next()?;
             let mount_point = f.next()?;
+            // The options, then optional fields up to a lone `-`.
+            let mut after = f.skip_while(|field| *field != "-").skip(1);
+            let nfs = matches!(after.next(), Some("nfs" | "nfs4"));
+            let exported = after
+                .next()
+                .filter(|_| nfs)
+                .and_then(|source| Some(&source[source.find(":/")? + 1..]));
             Some(MountEntry {
                 dev,
-                fs_root: PathBuf::from(unescape_mountinfo(fs_root)),
+                fs_root: PathBuf::from(unescape_mountinfo(exported.unwrap_or(fs_root))),
                 mount_point: PathBuf::from(unescape_mountinfo(mount_point)),
             })
         })
