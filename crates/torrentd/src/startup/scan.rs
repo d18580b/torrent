@@ -461,6 +461,39 @@ fn torrent_dir_trackers(
     })
 }
 
+/// A recorded download the boot leaves unloaded; [`download_save_path`]
+/// logged and counted it.
+struct DownloadRefused;
+
+/// Where a boot scan loads `ih` if it is a recorded download, checked before
+/// anything is claimed; `None` where it is none, and is loaded as any seed is.
+///
+/// One that may not run is left out, its record and any claim kept: loaded
+/// without its opt-in it would lose the record, and never finish. It loads at
+/// the next boot that finds its directory in place.
+fn download_save_path(
+    state: &StateMap,
+    store: &dyn TorrentStore,
+    profile: &ProfileConfig,
+    ih: &libtorrent_safe::InfoHash,
+    refused: &mut HashSet<(ProfileId, libtorrent_safe::InfoHash)>,
+    failures: &mut u64,
+) -> Result<Option<String>, DownloadRefused> {
+    crate::download_dir::boot_save_path(state, store, profile, ih).map_err(|why| {
+        if refused.insert((profile.id.clone(), *ih)) {
+            error!(
+                profile_id = %profile.id,
+                infohash = %ih,
+                error.cause = %why,
+                "boot scan: download not loaded, as it has no download_dir to write to; it is \
+                 kept, and loaded by the next start that finds this put right",
+            );
+            *failures += 1;
+        }
+        DownloadRefused
+    })
+}
+
 /// Whether the boot torrent-dir scan must leave a torrent this profile has
 /// claimed unloaded rather than re-add it.
 ///
@@ -603,6 +636,10 @@ pub(super) struct ScanTally {
     /// finds the `.torrent` filed beside it under the same name, and counts it
     /// only once.
     pub(super) rekeyed_at_boot: HashSet<(ProfileId, libtorrent_safe::InfoHash)>,
+    /// Each recorded download a scan would not load ([`download_save_path`]),
+    /// and counted. A later scan finds the same torrent by another of its
+    /// files, and passes over it.
+    pub(super) refused_downloads: HashSet<(ProfileId, libtorrent_safe::InfoHash)>,
 }
 
 /// The boot's resume scan: load every profile's saved resume files into its
@@ -637,6 +674,7 @@ pub(super) async fn resume_scan(
         misplaced,
         removed_at_boot,
         rekeyed_at_boot,
+        refused_downloads,
     } = tally;
     // Resume scan: load every saved resume file per profile. The shim
     // already deduplicates duplicate adds so a future torrent dir scan
@@ -727,6 +765,18 @@ pub(super) async fn resume_scan(
                     continue;
                 }
             }
+            // A recorded download is loaded where its record says or not at
+            // all, whatever directory its resume data names.
+            let Ok(download_path) = download_save_path(
+                state,
+                torrent_store,
+                profile_cfg,
+                &ih,
+                refused_downloads,
+                &mut load_failures.entry(profile.clone()).or_default().resume_add,
+            ) else {
+                continue;
+            };
             // Re-attach metadata. libtorrent writes the info dict into resume
             // data only when save_resume_data was called with SAVE_INFO_DICT
             // (vendor/libtorrent/src/torrent.cpp: `ret.ti = m_torrent_file` is
@@ -782,7 +832,8 @@ pub(super) async fn resume_scan(
             // one exception is a pause the record of paced resumes names,
             // which is the daemon's own and is released by any pause the
             // operator makes over it.
-            let relocated = relocated_save_path(torrent_store, pool, &profile, &ih);
+            let relocated =
+                download_path.or_else(|| relocated_save_path(torrent_store, pool, &profile, &ih));
             let paced = held.contains(&ih);
             let mut params =
                 resume_scan_params(profile_cfg, data.into_inner(), torrent, relocated, paced);
@@ -1008,6 +1059,7 @@ pub(super) async fn torrent_dir_scan(
         misplaced,
         removed_at_boot,
         rekeyed_at_boot,
+        refused_downloads,
     } = tally;
     // Torrent-dir scan: add any .torrent whose info-hash has no resume file
     // (resume always wins; startup inventory). After this the torrent
@@ -1171,8 +1223,23 @@ pub(super) async fn torrent_dir_scan(
             // The account-isolation guard, before the claim: a `.torrent`
             // dropped into this profile's directory is held to its
             // allow-list like one posted to the API.
-            let save_path =
-                torrent_dir_save_path(metrics, torrent_store, &profile, &ih, &scan_save_path);
+            let save_path = match download_save_path(
+                state,
+                torrent_store,
+                profile_cfg,
+                &ih,
+                refused_downloads,
+                &mut load_failures
+                    .entry(profile.clone())
+                    .or_default()
+                    .torrent_dir_add,
+            ) {
+                Ok(Some(recorded)) => recorded,
+                Ok(None) => {
+                    torrent_dir_save_path(metrics, torrent_store, &profile, &ih, &scan_save_path)
+                }
+                Err(DownloadRefused) => continue,
+            };
             let trackers = torrent_dir_trackers(torrent_store, &profile, &ih);
             let mut params = torrent_dir_scan_params(profile_cfg, bytes, save_path, trackers);
             if let Err(refusal) = boot_scan_guard(metrics, profile_cfg, &ih, &params, "torrent_dir")
@@ -1271,6 +1338,7 @@ pub(super) async fn torrent_dir_scan(
                 default_save_path: &scan_save_path,
                 misplaced,
                 removed_at_boot,
+                refused_downloads,
             },
             loaded,
             load_failures,
@@ -1301,6 +1369,7 @@ struct MagnetScan<'a> {
     default_save_path: &'a str,
     misplaced: &'a HashSet<(ProfileId, libtorrent_safe::InfoHash)>,
     removed_at_boot: &'a HashSet<(ProfileId, libtorrent_safe::InfoHash)>,
+    refused_downloads: &'a mut HashSet<(ProfileId, libtorrent_safe::InfoHash)>,
 }
 
 /// The torrent-dir scan's last step for one profile: re-add each magnet
@@ -1345,6 +1414,7 @@ async fn readd_magnets(
         default_save_path,
         misplaced,
         removed_at_boot,
+        refused_downloads,
     } = scan;
     // `listing.unreadable` is not counted: it counts the directory entries
     // that could not be read, and the `.torrent` listing of this same
@@ -1422,8 +1492,23 @@ async fn readd_magnets(
         };
         // No `pool_holds_back`: the pool adopts `.torrent`s, never a magnet,
         // so no magnet record is an adoption the verify queue owns.
-        let save_path =
-            torrent_dir_save_path(metrics, torrent_store, profile, &ih, default_save_path);
+        let save_path = match download_save_path(
+            state,
+            torrent_store,
+            profile_cfg,
+            &ih,
+            refused_downloads,
+            &mut load_failures
+                .entry(profile.clone())
+                .or_default()
+                .torrent_dir_add,
+        ) {
+            Ok(Some(recorded)) => recorded,
+            Ok(None) => {
+                torrent_dir_save_path(metrics, torrent_store, profile, &ih, default_save_path)
+            }
+            Err(DownloadRefused) => continue,
+        };
         let params = AddParams::Magnet {
             uri,
             save_path,
@@ -1505,12 +1590,14 @@ pub(super) struct BootLoadFailures {
     /// A resume file that read but libtorrent refused to add, or whose
     /// torrent its session keys by another infohash than the one it is filed
     /// under, or by one hybrid metadata would change
-    /// (`torrent_keys::resume_key_refusal`).
+    /// (`torrent_keys::resume_key_refusal`), or a recorded download with no
+    /// download directory to write to ([`download_save_path`]).
     pub(super) resume_add: u64,
     /// A `.torrent` that could not be read to re-attach metadata.
     pub(super) torrent_read: u64,
     /// A torrent-dir `.torrent` libtorrent refused to add, or that its
-    /// session keys by another infohash than the one it is filed under.
+    /// session keys by another infohash than the one it is filed under, or a
+    /// recorded download as in `resume_add`.
     pub(super) torrent_dir_add: u64,
     /// A resume file the scan could not read at all, skipped.
     pub(super) resume_file: u64,

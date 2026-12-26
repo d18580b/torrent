@@ -159,6 +159,7 @@ pub const TASKS: &[&str] = &[
     "reload",
     "verify_queue",
     "kill_switch_watch",
+    "download_dir_monitor",
     "watchdog",
     "runtime_tick",
 ];

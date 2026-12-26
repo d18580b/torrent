@@ -28,6 +28,7 @@ pub use diff::ConfigDiff;
 pub use diff::ProfileChange;
 pub use diff::ProfileChangeKind;
 pub use diff::RESTART_PENDING_KEYS;
+pub(crate) use validate::resolve_creatable;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
