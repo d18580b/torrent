@@ -322,8 +322,8 @@ pub(crate) fn force_recheck_marking_checking(
 /// loaded, paused, or without metadata is dropped, since libtorrent would not
 /// hash it and it would hold a slot for nothing. One whose profile went off
 /// the network is put back, as an adoption is held, because a re-hash puts
-/// the torrent back on the network once it ends. So is one whose torrent a
-/// paced set-online holds paused until its batch comes
+/// the torrent back on the network once it ends. So is one whose torrent the
+/// boot or a paced set-online holds paused until its batch comes
 /// ([`crate::profile_state::PacedHolds`]), and one paused that a fence's lift
 /// has yet to resume ([`crate::profile_registry::ProfileEntry::resume_pending`]):
 /// neither is paused for good. A torrent the operator resumes by hand is no
@@ -391,11 +391,11 @@ pub(super) fn admit_recheck(
         q.pending_rechecks.lock().push_back(r);
         return Admission::Skipped;
     }
-    // A paced set-online pauses each running torrent until its batch, and
-    // holds it meanwhile: it is paused by the daemon, not the operator, and
-    // runs again once its batch comes, so its re-hash waits for that. The
-    // hold is read whatever the phase: right after the set-online the phase
-    // still reads as running until the next state update, since the
+    // The boot and a paced set-online pause each running torrent until its
+    // batch, and hold it meanwhile: it is paused by the daemon, not the
+    // operator, and runs again once its batch comes, so its re-hash waits for
+    // that. The hold is read whatever the phase: right after either pauses it
+    // the phase still reads as running until the next state update, since the
     // session's pause never set the torrent's own flag. One the operator
     // resumes by hand is released from its hold by that resume.
     if profiles.holds().holds(&st.profile_id, &st.handle.infohash) {

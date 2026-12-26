@@ -667,12 +667,13 @@ pub(super) async fn resume_scan(
         let mut missing_metadata = 0usize;
         let mut from_library = 0usize;
         let mut added_from_resume = 0usize;
-        // Paused by a paced set-online the daemon stopped in, not by the
-        // operator: loaded unpaused, as they were before the profile went
-        // offline.
+        // Paused by a boot or a paced set-online the daemon stopped in, not
+        // by the operator: loaded unpaused, as they were before it. They stay
+        // in the record, which `fence::pace_boot` writes anew before it
+        // pauses them again.
         let held = profile_registry.holds().held(&profile);
         let held_for_check = checks.holds().held(&profile);
-        let mut unheld = Vec::new();
+        let mut unheld = 0usize;
         let engine = source
             .engine_for(&profile)
             .ok_or_else(|| anyhow::anyhow!("no engine for profile {}", profile))?;
@@ -777,7 +778,7 @@ pub(super) async fn resume_scan(
             // The flags re-asserted are `torrentd_engine::policy`'s. PAUSED is
             // not cleared: resume data does not say why a torrent was paused,
             // and restarting one an operator paused is not recoverable. The
-            // one exception is a pause the record of paced set-onlines names,
+            // one exception is a pause the record of paced resumes names,
             // which is the daemon's own and is released by any pause the
             // operator makes over it.
             let relocated = relocated_save_path(torrent_store, pool, &profile, &ih);
@@ -931,7 +932,7 @@ pub(super) async fn resume_scan(
                     added_from_resume += 1;
                     loaded.insert(ih);
                     if paced {
-                        unheld.push(ih);
+                        unheld += 1;
                     }
                     scan_fence.added(profile_registry, metrics, &profile, h);
                 }
@@ -943,29 +944,12 @@ pub(super) async fn resume_scan(
         }
         checked_hold.hold_all();
         checked_hold.verdict()?;
-        if !unheld.is_empty() {
-            // Loaded unpaused, so no longer the record's: saved now, so their
-            // resume data stops saying paused, and released, so a pause the
-            // operator makes from here on is kept by the next boot.
-            for ih in &unheld {
-                state.queue_resume_save_now(*ih);
-            }
-            if let Err(e) = profile_registry
-                .holds()
-                .release(&profile, unheld.iter().copied())
-            {
-                warn!(
-                    profile_id = %profile,
-                    error.cause = %e,
-                    "could not release the paced set-online's holds the boot loaded unpaused; \
-                     the next boot loads them unpaused again",
-                );
-            }
+        if unheld > 0 {
             info!(
                 profile_id = %profile,
-                torrent_count = unheld.len(),
-                "loaded unpaused the torrents a paced set-online had paused and not resumed \
-                 when the daemon stopped",
+                torrent_count = unheld,
+                "loaded unpaused the torrents a boot or a paced set-online had paused and not \
+                 resumed when the daemon stopped",
             );
         }
         if from_library > 0 {
