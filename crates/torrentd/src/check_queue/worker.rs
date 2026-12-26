@@ -394,9 +394,8 @@ pub(super) fn admit_recheck(
     // The boot and a paced set-online pause each running torrent until its
     // batch, and hold it meanwhile: it is paused by the daemon, not the
     // operator, and runs again once its batch comes, so its re-hash waits for
-    // that. The
-    // hold is read whatever the phase: right after either pauses it the phase
-    // still reads as running until the next state update, since the
+    // that. The hold is read whatever the phase: right after either pauses it
+    // the phase still reads as running until the next state update, since the
     // session's pause never set the torrent's own flag. One the operator
     // resumes by hand is released from its hold by that resume.
     if profiles.holds().holds(&st.profile_id, &st.handle.infohash) {

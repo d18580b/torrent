@@ -281,6 +281,11 @@ authentication posture, and at least one `[[profile]]`:
 Numeric overrides are range-checked at startup, so `aio_threads = 0` is refused
 rather than producing a daemon that starts and cannot seed.
 
+`max_concurrent_http_announces` bounds the HTTP announces one session has in
+flight, and nothing sent to a UDP tracker. What bounds both at boot is the
+pace: each profile starts 100 of its torrents a second once all are loaded
+([operations.md, Planned restart](operations.md#planned-restart)).
+
 **`[[profile]]`** — at least one is required. There is no default profile and
 no implicit one: every profile states how it reaches the network, because the
 alternative (the host's own interfaces, with DHT on) is the least private
@@ -651,10 +656,10 @@ Every other name the host looks up keeps using the host's resolvers.
 
 resolved forgets a link's settings when the link is removed, and the daemon
 applies no `DNS` line to a link it raises itself and runs no hooks (§11.6).
-It also adds torrents, which announce at once, before it reports ready, so
-nothing run after it starts would be in place for the first lookups. So raise
-each link **as root with `wg-quick` before the daemon starts**, and set the
-DNS in the config's hooks. The daemon adopts a link standing under the
+It also starts torrents, whose first 100 announce at once, before it reports
+ready, so nothing run after it starts would be in place for the first lookups.
+So raise each link **as root with `wg-quick` before the daemon starts**, and
+set the DNS in the config's hooks. The daemon adopts a link standing under the
 profile's interface name when its key matches the profile's config, and
 leaves it standing at shutdown (§11.6). A Proton profile, with
 `allowed_tracker_domains = ["tracker-a.example"]`:

@@ -26,7 +26,7 @@ The small state files are described in full in
 | `torrents/<profile>/<infohash>.magnet` (beside the `.torrent`) | The magnet URI a torrent was added from through `POST /v1/torrents`, as UTF-8 text. | A magnet stopped before its metadata arrived and before its first resume save: the boot has nothing to re-add it from, and its claim stays as an unloaded claim. | Nothing. Each magnet add writes it. It is read only where no resume file loaded the torrent and no `.torrent` is filed beside it, and deleted with the `.torrent`. |
 | `session_state-<profile>.dat` | That profile's DHT routing table. | A few minutes of DHT bootstrap. | The session, on its own. |
 | `profile_state.json` | The operator's online/offline choices: the profiles set offline through `PATCH /v1/profiles/{id}`, and whether `offline_all` is on. Rewritten whole before each change takes effect, and read at boot before any torrent is loaded. | Every profile comes up online at the next boot, including one you held offline. A file that exists but cannot be parsed holds every profile offline instead, until `POST /v1/profiles/online-all` rewrites it. | Nothing. Each `PATCH` or `offline-all`/`online-all` writes it again. |
-| `paced_holds.json` | The torrents a profile set online paused itself and has not started again yet. Going online pauses every torrent that was running, then starts them 100 a second; this names them, so a boot in the middle loads them unpaused rather than as paused as their resume data says. Written before those pauses, and again as they start or as you pause one of them. | Those torrents come back paused after a restart in the middle of a set-online, like ones you paused yourself. `POST /v1/profiles/{id}/resume-all` starts them, and any you paused on purpose with them. | Nothing. Each set-online writes it again. |
+| `paced_holds.json` | The torrents a boot, or a profile set online, paused itself and has not started again yet. Both pause every torrent that is to run, then start them 100 a second; this names them, so a boot in the middle loads them unpaused rather than as paused as their resume data says. Written before those pauses, again once the last has started and its resume data is saved, and as you pause one of them. | Where the daemon stopped before that last write, those torrents come back paused after the restart, like ones you paused yourself. `POST /v1/profiles/{id}/resume-all` starts them, and any you paused on purpose with them. | Nothing. Each boot and each set-online writes it again. |
 | `last_shutdown.json` | The last exit's unsaved-resume count and kill-switch-removal result. The next boot exports it as the `torrentd_last_shutdown_*` gauges, then deletes it. | One boot's report. | Every graceful exit writes a new one. |
 | `torrentd.lock` | The single-instance lock for this state directory, holding the running daemon's pid. The kill switch's table is per uid, so a second daemon of the same uid is kept off it by the abstract socket `@torrentd_ks_<uid>`, which is not a file and is not here (running.md §11). | Nothing while the daemon is stopped. | Every start. |
 | `wireguard-<iface>.raised` | A note that this boot of this host raised the WireGuard link standing under that name, with the public key it carried. | For every profile: shutdown leaves the daemon's own link standing instead of removing it, because teardown removes only a link this record names by the key it carries. A config that carries its private key is still adopted by that key at the next start. For a config the daemon derives no key from (no `PrivateKey` line, or a file it cannot read; the `PostUp = wg set %i private-key …` pattern that once kept the key out of the file is refused, running.md §11.6) the record is the only ground for adoption, so a restart finds the link still standing, after an unclean exit or after that shutdown, and cannot adopt it: that profile stays dark until you remove the link by hand and restart. | Every WireGuard bring-up. |
@@ -532,6 +532,17 @@ stops seeding for the length of the stop and the boot. Every `vpn` profile's
 tunnel is torn down and raised again, taking up to 30 s each. A
 `port_forward = "natpmp"` profile negotiates its port again, and the gateway
 may hand out a different one.
+
+No torrent announces or seeds until the boot has loaded every profile's
+torrents. Each profile then starts 100 of its torrents a second, over HTTP and
+UDP trackers alike, so its trackers do not see the whole library announce at
+once: 10,000 torrents take about 100 seconds, during which `/readyz` already
+answers 200 and the torrents still waiting read `paused`. Each profile keeps
+its own pace, so two profiles start 200 a second between them. Stopping or
+killing the daemon part-way is safe: the next boot starts the rest as well, as
+recorded in `paced_holds.json`, and a torrent you paused stays paused. A
+`.torrent` whose first check had not ended is started by the check queue as it
+gets to it, not by this pace.
 
 Once it is back, read what the previous exit left behind:
 
