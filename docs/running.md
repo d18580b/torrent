@@ -893,10 +893,11 @@ download_free_space_reserve = 5368709120  # bytes left free on its disk; the def
 - **A missing directory stops downloads and nothing else.** The profile keeps
   seeding, and an ERROR from `torrentd::download_dir` says why. Downloads that
   were loaded go on by themselves once the directory is back, and are hashed
-  again before they count as complete. A boot that finds it missing does not load the profile's
-  downloads at all (counted in `torrentd_boot_torrent_load_failures`), nor one
-  whose recorded save path is missing or outside `download_dir`. Their records
-  are kept: mount the disk, or fix the path, and restart the daemon.
+  again before they count as complete, across a restart too. A boot that finds
+  it missing does not load the profile's downloads at all (counted in
+  `torrentd_boot_torrent_load_failures`), nor one whose recorded save path is
+  missing or outside `download_dir`. Their records are kept: mount the disk,
+  or fix the path, and restart the daemon.
 - **The reserve is free space downloads leave alone.** When less is free on
   the filesystem that holds `download_dir`, the profile's downloads stop, shown
   as `disk_error`, with a WARN in the log. They go on once a tenth more than the

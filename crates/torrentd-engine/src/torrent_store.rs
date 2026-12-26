@@ -160,6 +160,23 @@ pub trait TorrentStore: Send + Sync + std::fmt::Debug {
     /// cannot be told.
     fn is_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<bool, TorrentStoreError>;
 
+    /// Add to the record of `(profile, ih)`, durably before returning, that
+    /// its payload is to be checked before it completes. Does nothing where
+    /// there is no record.
+    fn record_download_check(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<(), TorrentStoreError>;
+
+    /// Whether [`TorrentStore::record_download_check`] added to the record of
+    /// `(profile, ih)`.
+    fn download_needs_check(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<bool, TorrentStoreError>;
+
     /// Remove the record [`TorrentStore::record_download`] wrote, then
     /// `fsync` the directory. Missing is not an error.
     fn clear_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError>;
@@ -199,9 +216,9 @@ pub enum TorrentStoreError {
 /// sidecar in the same directory holding the UTF-8 save path it was added at,
 /// and, for a magnet add, an `<infohash>.magnet` sidecar holding its URI,
 /// and, for an adoption that announces to its previous client's trackers, an
-/// `<infohash>.trackers` sidecar holding them, and, for a download, an empty
-/// `<infohash>.download` sidecar. The `.torrent` scan reads only its own suffix, so the sidecars never show
-/// up as entries.
+/// `<infohash>.trackers` sidecar holding them, and, for a download, an
+/// `<infohash>.download` sidecar. The `.torrent` scan reads only its own
+/// suffix, so the sidecars never show up as entries.
 #[derive(Debug)]
 pub struct FsTorrentStore {
     torrents: PartitionedDir,
@@ -271,9 +288,13 @@ const MAGNET_SUFFIX: &str = ".magnet";
 /// The trackers sidecar's suffix, beside `<infohash>.torrent`.
 const TRACKERS_SUFFIX: &str = ".trackers";
 
-/// The download record's suffix, beside `<infohash>.torrent`. The file is
-/// empty: that it is there is the record.
+/// The download record's suffix, beside `<infohash>.torrent`. That the file is
+/// there is the record. It is empty, or holds [`CHECK_FIRST`].
 const DOWNLOAD_SUFFIX: &str = ".download";
+
+/// What a download record holds once the payload must be checked before the
+/// download completes.
+const CHECK_FIRST: &[u8] = b"check\n";
 
 /// The trackers sidecar's text: one announce URL per line, a blank line
 /// between tiers. A URL holding a line break, which no tracker's does, could
@@ -442,6 +463,26 @@ impl TorrentStore for FsTorrentStore {
         Ok(self.downloads.exists(profile, ih)?)
     }
 
+    fn record_download_check(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<(), TorrentStoreError> {
+        if self.downloads.exists(profile, ih)? {
+            self.downloads.write(profile, ih, CHECK_FIRST)?;
+        }
+        Ok(())
+    }
+
+    fn download_needs_check(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<bool, TorrentStoreError> {
+        let record = self.downloads.read(profile, ih)?;
+        Ok(record.is_some_and(|text| !text.is_empty()))
+    }
+
     fn clear_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
         Ok(self.downloads.delete(profile, ih)?)
     }
@@ -470,7 +511,8 @@ pub struct MemoryTorrentStore {
     save_paths: DashMap<(ProfileId, InfoHash), String>,
     magnets: DashMap<(ProfileId, InfoHash), String>,
     trackers: DashMap<(ProfileId, InfoHash), Vec<Vec<String>>>,
-    downloads: DashMap<(ProfileId, InfoHash), ()>,
+    /// Each recorded download, and whether it needs a check.
+    downloads: DashMap<(ProfileId, InfoHash), bool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -620,12 +662,32 @@ impl TorrentStore for MemoryTorrentStore {
     }
 
     fn record_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
-        self.downloads.insert((profile.clone(), *ih), ());
+        self.downloads.insert((profile.clone(), *ih), false);
         Ok(())
     }
 
     fn is_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<bool, TorrentStoreError> {
         Ok(self.downloads.contains_key(&(profile.clone(), *ih)))
+    }
+
+    fn record_download_check(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<(), TorrentStoreError> {
+        if let Some(mut check) = self.downloads.get_mut(&(profile.clone(), *ih)) {
+            *check = true;
+        }
+        Ok(())
+    }
+
+    fn download_needs_check(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<bool, TorrentStoreError> {
+        let check = self.downloads.get(&(profile.clone(), *ih));
+        Ok(check.is_some_and(|check| *check))
     }
 
     fn clear_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {

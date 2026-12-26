@@ -28,6 +28,11 @@
 //! before the last step boots a torrent that still opts in, from resume data
 //! that claims no more than the disk holds.
 //!
+//! One whose writes may have been lost ([`Download::recheck`]) is checked
+//! before the first step. Resume data saved before that check may claim a lost
+//! piece, so the `.download` record says a check is due before any is, and the
+//! next boot makes it.
+//!
 //! # The gate
 //!
 //! A download takes payload only while its profile's [`Gate`] is open:
@@ -125,6 +130,10 @@ pub struct Download {
     /// passed a piece's hash from memory before its write failed, and counts
     /// it, so the payload is checked before the torrent may complete.
     pub recheck: bool,
+    /// The `.download` file says so too. It goes on saying so once the payload
+    /// was checked, until the download completes: resume data from before the
+    /// check may still be on disk, or about to be.
+    pub recheck_recorded: bool,
     /// Its profile's gate put it in upload mode, and has not let it out.
     pub held: bool,
     /// The gate let it out, and no status has shown it out yet: one that
@@ -133,14 +142,15 @@ pub struct Download {
 }
 
 impl Download {
-    pub(crate) fn new(profile_id: ProfileId) -> Self {
+    pub(crate) fn new(profile_id: ProfileId, check: bool) -> Self {
         Self {
             profile_id,
             handle: None,
             recorded: false,
             stage: DownloadStage::Fetching,
             stopped: None,
-            recheck: false,
+            recheck: check,
+            recheck_recorded: check,
             held: false,
             reopened: false,
         }
@@ -204,7 +214,7 @@ pub fn add(
     params: AddParams,
 ) -> Result<TorrentHandle, AddDownloadError> {
     admit(state, profile)?;
-    if state.contains(&ih) || !state.begin_download(profile, ih) {
+    if state.contains(&ih) || !state.begin_download(profile, ih, false) {
         return Err(AddDownloadError::AlreadyLoaded);
     }
     let h = add_opted_in(engine, state, profile, ih, params)?;
@@ -236,7 +246,11 @@ pub fn add(
 #[derive(Debug)]
 pub enum Intent {
     Seed,
-    Download,
+    /// `check`: its payload is to be checked before it completes, as a write
+    /// may have been lost.
+    Download {
+        check: bool,
+    },
     /// The record could not be read.
     Unread(TorrentStoreError),
 }
@@ -246,7 +260,10 @@ pub enum Intent {
 pub fn read_intent(torrents: &dyn TorrentStore, profile: &ProfileId, ih: &InfoHash) -> Intent {
     match torrents.is_download(profile, ih) {
         Ok(false) => Intent::Seed,
-        Ok(true) => Intent::Download,
+        Ok(true) => match torrents.download_needs_check(profile, ih) {
+            Ok(check) => Intent::Download { check },
+            Err(e) => Intent::Unread(e),
+        },
         Err(e) => Intent::Unread(e),
     }
 }
@@ -269,9 +286,9 @@ pub fn add_at_boot(
     params: AddParams,
     intent: Intent,
 ) -> Result<TorrentHandle, AddDownloadError> {
-    match intent {
+    let check = match intent {
         Intent::Seed => return Ok(engine.add_torrent(params)?),
-        Intent::Download => {}
+        Intent::Download { check } => check,
         Intent::Unread(e) => {
             error!(
                 target: "torrentd_engine::downloads",
@@ -289,9 +306,9 @@ pub fn add_at_boot(
             state.note_unread_intent(profile, ih, Some(h));
             return Ok(h);
         }
-    }
+    };
     admit(state, profile)?;
-    if !state.begin_download(profile, ih) {
+    if !state.begin_download(profile, ih, check) {
         return Ok(engine.add_torrent(params)?);
     }
     let h = add_opted_in(engine, state, profile, ih, params)?;
@@ -510,7 +527,7 @@ pub(crate) fn complete(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
         }
     }
     if d.recheck {
-        check_before_completing(h, ctx);
+        check_before_completing(h, &d, ctx);
         return;
     }
     // The opt-in is kept until the resume data is durable: a write that
@@ -526,15 +543,44 @@ pub(crate) fn complete(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
     }
 }
 
+/// Have the `.download` record say that `d`'s payload is to be checked, where
+/// it is and the record does not yet. Returns `false` where it could not.
+fn record_check(h: TorrentHandle, d: &Download, ctx: &HandlerCtx<'_>) -> bool {
+    if !d.recheck || d.recheck_recorded {
+        return true;
+    }
+    if let Err(e) = ctx
+        .torrents
+        .record_download_check(&ctx.profile_id, &h.infohash)
+    {
+        error!(
+            target: "torrentd_engine::downloads",
+            infohash = %h.infohash,
+            error.cause = %e,
+            "could not record that a download is to be checked before it completes; its resume \
+             data is not saved until that is",
+        );
+        return false;
+    }
+    ctx.state
+        .update_download(&ctx.profile_id, h, |d| d.recheck_recorded = true);
+    true
+}
+
 /// Check a finished torrent that had a write fail, rather than complete it.
 /// Not while it is paused: libtorrent would not check it, and the report that
 /// follows its resume asks again.
-fn check_before_completing(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
+fn check_before_completing(h: TorrentHandle, d: &Download, ctx: &HandlerCtx<'_>) {
     if ctx
         .state
         .get(&h.infohash)
         .is_none_or(|st| st.phase == TorrentPhase::Paused)
     {
+        return;
+    }
+    // Resume data the session answered with before the check may be waiting to
+    // be saved after it.
+    if !record_check(h, d, ctx) {
         return;
     }
     if let Err(e) = ctx.engine.force_recheck(h) {
@@ -634,7 +680,8 @@ pub(crate) enum PayloadBehind {
     Settled,
     /// Every block it claims was written, and may not have been flushed.
     Unflushed(Payload),
-    /// It may claim a block that has not been written.
+    /// It may claim a block that has not been written, or one that was lost
+    /// with no record that a check is due.
     Unwritten,
 }
 
@@ -651,6 +698,9 @@ pub(crate) fn payload_behind(ih: &InfoHash, ctx: &HandlerCtx<'_>) -> PayloadBehi
     let Some(d) = ctx.state.download(&ctx.profile_id, h) else {
         return PayloadBehind::Settled;
     };
+    if !record_check(h, &d, ctx) {
+        return PayloadBehind::Unwritten;
+    }
     let read = || -> Result<PayloadBehind, EngineError> {
         let details = ctx.engine.torrent_details(h)?;
         let Some(files) = ctx.engine.torrent_files(h)? else {

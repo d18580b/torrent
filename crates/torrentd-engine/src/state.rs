@@ -683,8 +683,9 @@ impl StateMap {
     /// Note that `ih` is about to be added to `profile`'s session as a
     /// download, before it is, so that no status of it is read as one of a
     /// torrent that should be in upload mode. Returns `false`, and notes
-    /// nothing, where a download of it is being added or is loaded.
-    pub(crate) fn begin_download(&self, profile: &ProfileId, ih: InfoHash) -> bool {
+    /// nothing, where a download of it is being added or is loaded. `check` is
+    /// whether its record says its payload is to be checked first.
+    pub(crate) fn begin_download(&self, profile: &ProfileId, ih: InfoHash, check: bool) -> bool {
         use dashmap::mapref::entry::Entry;
         // Read before the entry is taken: no lock order between the two maps
         // is assumed.
@@ -692,12 +693,12 @@ impl StateMap {
         match self.downloads.entry(ih) {
             // Of a removed torrent whose alert is not handled yet.
             Entry::Occupied(mut e) if e.get().handle.is_some() && !loaded => {
-                e.insert(Download::new(profile.clone()));
+                e.insert(Download::new(profile.clone(), check));
                 true
             }
             Entry::Occupied(_) => false,
             Entry::Vacant(e) => {
-                e.insert(Download::new(profile.clone()));
+                e.insert(Download::new(profile.clone(), check));
                 true
             }
         }

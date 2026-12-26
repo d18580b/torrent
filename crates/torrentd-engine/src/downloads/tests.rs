@@ -869,6 +869,36 @@ fn a_write_that_failed_has_the_payload_checked_before_it_completes() {
     assert_eq!(w.rechecks(), 1);
 }
 
+/// Neither resume data that may claim lost payload nor the check that would
+/// take the claim back goes ahead of the record that a check is due.
+#[test]
+fn no_save_and_no_check_goes_ahead_of_the_record_that_one_is_due() {
+    let w = World::new();
+    let h = w.add(1);
+    let blocked = w.dir.path().join("blocked");
+    std::fs::write(&blocked, b"").unwrap();
+    let torrents = FsTorrentStore::new(&blocked);
+    let blocked = HandlerCtx {
+        torrents: &torrents,
+        ..w.ctx()
+    };
+    w.file_error(h, libc::EIO, "file_write");
+    w.status(h, 3, TorrentFlags::empty());
+    w.has(h, SIZE / 2);
+    assert!(matches!(
+        payload_behind(&h.infohash, &blocked),
+        PayloadBehind::Unwritten
+    ));
+    w.has(h, SIZE);
+    complete(h, &blocked);
+    assert_eq!(w.rechecks(), 0);
+
+    complete(h, &w.ctx());
+    assert_eq!(w.rechecks(), 1);
+    let due = w.torrents.download_needs_check(&p(), &h.infohash);
+    assert!(due.unwrap(), "for resume data from before the check");
+}
+
 #[test]
 fn progress_is_saved_unless_it_may_claim_unwritten_payload() {
     let w = World::new();
@@ -984,6 +1014,17 @@ fn the_record_goes_with_the_torrent_in_either_store() {
         store.record_download(&p(), &ih).unwrap();
         store.delete(&p(), &ih).unwrap();
         assert!(!store.is_download(&p(), &ih).unwrap());
+    }
+    for store in [&fs as &dyn TorrentStore, &memory] {
+        store.record_download_check(&p(), &ih).unwrap();
+        assert!(!store.is_download(&p(), &ih).unwrap(), "no record made");
+        store.record_download(&p(), &ih).unwrap();
+        assert!(!store.download_needs_check(&p(), &ih).unwrap());
+        store.record_download_check(&p(), &ih).unwrap();
+        assert!(store.is_download(&p(), &ih).unwrap());
+        assert!(store.download_needs_check(&p(), &ih).unwrap());
+        store.clear_download(&p(), &ih).unwrap();
+        assert!(!store.download_needs_check(&p(), &ih).unwrap());
     }
     fs.record_download(&p(), &ih).unwrap();
     let reopened = FsTorrentStore::new(dir.path());

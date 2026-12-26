@@ -201,3 +201,34 @@ fn a_download_finishes_short_of_space_and_not_without_its_directory() {
     w.status(h, 5, TorrentFlags::empty());
     assert_eq!(w.download(h).unwrap().stage, DownloadStage::Flushing);
 }
+
+/// Resume data saved while a check is due may claim what was lost. The next
+/// boot checks the payload before it completes all the same.
+#[test]
+fn a_check_still_due_at_a_restart_is_made_by_the_next_boot() {
+    let w = World::new();
+    let h = w.add(1);
+    w.has(h, SIZE / 2);
+    w.save_answered(h);
+    let due = || w.torrents.download_needs_check(&p(), &h.infohash).unwrap();
+    assert!(!due(), "nothing was lost");
+    w.gate(Gate::Held(Hold::DirMissing));
+    w.gate(Gate::Open);
+    w.save_answered(h);
+    assert!(w.saved(h) && due());
+
+    let next = World {
+        torrents: w.torrents,
+        ..World::new()
+    };
+    let (ih, params) = magnet(1);
+    let h = boot_add(&next.mock, &next.state, &next.torrents, ih, params).unwrap();
+    next.track(h);
+    next.has(h, SIZE);
+    next.status(h, 5, TorrentFlags::empty());
+    assert_eq!(next.rechecks(), 1, "checked, not completed");
+    assert_eq!(next.download(h).unwrap().stage, DownloadStage::Fetching);
+    next.status(h, 5, TorrentFlags::empty());
+    assert_eq!(next.download(h).unwrap().stage, DownloadStage::Flushing);
+    assert_eq!(next.rechecks(), 1);
+}

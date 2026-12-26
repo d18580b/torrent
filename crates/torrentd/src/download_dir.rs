@@ -320,7 +320,7 @@ pub(crate) fn boot_save_path(
     ih: &InfoHash,
     intent: &Intent,
 ) -> Result<Option<String>, String> {
-    if !matches!(intent, Intent::Download) {
+    if !matches!(intent, Intent::Download { .. }) {
         return Ok(None);
     }
     let Some(downloads) = &profile.downloads else {
