@@ -904,6 +904,10 @@ download_free_space_reserve = 5368709120  # bytes left free on its disk; the def
   the line by what arrives in that time: keep the reserve well above it. `0`
   turns it off. Only the one filesystem is read, so do not mount another
   inside the directory.
+- **Under the packaged unit, list it in `ReadWritePaths=`** (§4), in a drop-in
+  with `RequiresMountsFor=` naming it too, so the disk is mounted first. The
+  unit has a mount namespace of its own, which may not follow a disk mounted
+  or unmounted while it runs: restart the daemon after either.
 - **The tunnel fence covers downloads.** On a `vpn` profile, a lost tunnel
   pauses downloads as it pauses seeds.
 

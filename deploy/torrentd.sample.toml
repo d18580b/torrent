@@ -232,8 +232,8 @@ dht               = true
 # the state directories or another profile's. Create an empty file named
 # `.torrentd-download-dir` in it yourself, with its disk mounted: the profile
 # downloads only while that file is there, so an unmounted disk's mount point
-# is never filled instead. A vpn profile takes these keys too. See
-# docs/running.md §5.
+# is never filled instead. List it in the unit's ReadWritePaths= as well. A
+# vpn profile takes these keys too. See docs/running.md §5.
 # download_dir         = "/srv/downloads/public"
 # Bytes/sec for this profile's downloads together; `0` is unlimited.
 # download_rate_limit  = 0
