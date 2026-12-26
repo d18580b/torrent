@@ -1466,13 +1466,16 @@ The daemon sets none of these itself.
   `409` `torrent-exists`; re-read the torrent), and a pool verification's
   rechecks may still start. Every operation that takes a body checks the
   token from the request head, before it reads a byte of the body, except
-  `POST /v1/sessions`, which takes none: a request without a valid `write`
+  the ones that take none: `POST /v1/sessions`, `POST /v1/oidc/authorizations`,
+  `POST /v1/oidc/sessions` and `POST /v1/oidc/backchannel-logout`. To any
+  other, a request without a valid `write`
   credential is answered `401` or `403` at once, so it can neither hold a
   connection until the deadline nor make the daemon buffer its body. A body
   sent without `Content-Length` (chunked, or HTTP/2 without the header) is
   held in memory as it arrives, up to the operation's limit
   ([body limits](api/README.md#requests-and-responses)), so with `[auth]` configured only a
-  credential holder can make the daemon spend that. Without `[auth]`, any
+  credential holder can make the daemon spend that, beyond the 64 KiB a
+  request to one of those four may carry. Without `[auth]`, any
   same-site caller is admitted as anonymous and can. Every idle connection is
   bounded, but a caller that opens 256 connections, sends nothing on them, and
   opens another as each is closed holds every API connection, and `/healthz`
