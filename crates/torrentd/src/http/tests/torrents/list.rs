@@ -157,28 +157,38 @@ async fn status_counts_every_phase_across_profiles() {
             st.has_error = true;
             st.disk_errors.gave_up = true;
         });
+        // A download's own two phases, which v1 has no names for.
+        load(s, &e.p, InfoHash([26; 20]), "p", TorrentPhase::DiskFull);
+        load(s, &e.p, InfoHash([27; 20]), "p", TorrentPhase::Downloading);
     });
     let status: Value = h.read("/v1/status").await.json();
     // LOADED seeding, FENCED paused, ADDING and STALE assigned but not
-    // loaded, and the six above, the given-up one in error and not paused.
-    assert_eq!(status["torrents_total"], 10);
+    // loaded, and the eight above: the given-up one in error and not paused,
+    // the full disk's in error, and the downloading one in no count.
+    assert_eq!(status["torrents_total"], 12);
     assert_eq!(status["seeding"], 2);
     assert_eq!(status["paused"], 2);
     assert_eq!(status["checking"], 1);
-    assert_eq!(status["disk_error"], 2);
+    assert_eq!(status["disk_error"], 3);
     assert_eq!(status["errored"], 1);
     // The listing says the same.
-    let listed: Value = h.read("/v1/torrents?phase=disk_error").await.json();
-    let listed: Vec<_> = listed["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["infohash"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(listed, [hex(InfoHash([22; 20])), hex(InfoHash([25; 20]))]);
-    // Eight loaded torrents at 3 peers and 1234 B/s each.
-    assert_eq!(status["peers_total"], 24);
-    assert_eq!(status["upload_rate_total"], 8 * 1234);
+    for (phase, want) in [
+        ("disk_error", vec![[22; 20], [25; 20], [26; 20]]),
+        ("incomplete", vec![[27; 20]]),
+    ] {
+        let listed: Value = h.read(&format!("/v1/torrents?phase={phase}")).await.json();
+        let listed: Vec<_> = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["infohash"].as_str().unwrap().to_owned())
+            .collect();
+        let want: Vec<_> = want.into_iter().map(|ih| hex(InfoHash(ih))).collect();
+        assert_eq!(listed, want, "{phase}");
+    }
+    // Ten loaded torrents at 3 peers and 1234 B/s each.
+    assert_eq!(status["peers_total"], 30);
+    assert_eq!(status["upload_rate_total"], 10 * 1234);
     assert_eq!(status["download_rate_total"], 0);
     assert_eq!(status["profile_count"], 3);
 }
