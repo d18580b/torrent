@@ -113,9 +113,6 @@ pub struct Download {
     /// passed a piece's hash from memory before its write failed, and counts
     /// it, so the payload is checked before the torrent may complete.
     pub recheck: bool,
-    /// That check was asked for and has not completed, so the torrent's own
-    /// report of being finished is not to be believed.
-    pub checking: bool,
 }
 
 impl Download {
@@ -127,7 +124,6 @@ impl Download {
             stage: DownloadStage::Fetching,
             stopped: None,
             recheck: false,
-            checking: false,
         }
     }
 
@@ -398,12 +394,15 @@ fn set_download(h: TorrentHandle, enable: bool, ctx: &HandlerCtx<'_>) -> bool {
 /// Does nothing for any other torrent.
 ///
 /// Asked again of the session, because a torrent that wants nothing is
-/// `finished` too: one whose files are all deselected has not completed.
+/// `finished` too: one whose files are all deselected has not completed. It
+/// is also what tells a report from before a check of the payload from one
+/// after it: a check takes back every piece as it is asked for, ahead of any
+/// later question, and gives each back only once it has read it.
 pub(crate) fn complete(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
     let Some(d) = ctx
         .state
         .download(&ctx.profile_id, h)
-        .filter(|d| d.is_taking() && !d.checking && d.handle.is_some())
+        .filter(|d| d.is_taking() && d.handle.is_some())
     else {
         return;
     };
@@ -459,10 +458,8 @@ fn check_before_completing(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
         );
         return;
     }
-    ctx.state.update_download(&ctx.profile_id, h, |d| {
-        d.recheck = false;
-        d.checking = true;
-    });
+    ctx.state
+        .update_download(&ctx.profile_id, h, |d| d.recheck = false);
     ctx.state.update(&h.infohash, |st| {
         st.phase = TorrentPhase::Checking;
         st.is_finished = false;
@@ -472,14 +469,6 @@ fn check_before_completing(h: TorrentHandle, ctx: &HandlerCtx<'_>) {
         infohash = %h.infohash,
         "checking a finished download that had a write fail before it completes",
     );
-}
-
-/// A check completed: a finished report is worth believing again.
-pub(crate) fn note_checked(ih: &InfoHash, ctx: &HandlerCtx<'_>) {
-    if let Some(st) = ctx.state.get(ih) {
-        ctx.state
-            .update_download(&ctx.profile_id, st.handle, |d| d.checking = false);
-    }
 }
 
 /// Note a `file_error_alert` against an opted-in torrent. Returns what it

@@ -830,13 +830,15 @@ fn a_write_that_failed_has_the_payload_checked_before_it_completes() {
     w.status(h, 5, TorrentFlags::empty());
     assert_eq!(w.rechecks(), 1);
     assert_eq!(w.phase(h), TorrentPhase::Checking);
-    // A report from before the check is not believed.
+    // The check took every piece back: a report from before it is not
+    // believed.
+    w.has(h, 0);
     w.status(h, 5, TorrentFlags::empty());
     assert!(w.download(h).unwrap().is_taking());
     assert_eq!(w.rechecks(), 1);
 
-    let hdr = World::hdr(h, AlertKind::TorrentChecked);
-    handlers::storage::handle(&Alert::TorrentChecked { hdr }, &mut w.ctx());
+    // The check found them all, and its alert was dropped.
+    w.has(h, SIZE);
     w.status(h, 5, TorrentFlags::empty());
     assert_eq!(w.download(h).unwrap().stage, DownloadStage::Flushing);
     assert_eq!(w.rechecks(), 1);
