@@ -17,6 +17,12 @@
 //! Session tokens are looked up server-side, so they carry no claims to forge
 //! and revoking one is a real deletion rather than a hope that the client
 //! discards it.
+//!
+//! A session has two sources: the operator password, and an OpenID Connect
+//! provider ([`oidc`]), whose sessions name the person and carry the scopes
+//! their roles map to.
+
+pub mod oidc;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -97,8 +103,16 @@ impl Scope {
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Argon2id PHC string for the operator password. Generate with
-    /// `torrentd --config … hash-password`.
-    pub password_hash: String,
+    /// `torrentd --config … hash-password`. Required unless
+    /// `password_sign_in = false`.
+    #[serde(default)]
+    pub password_hash: Option<String>,
+
+    /// Whether `POST /v1/sessions` accepts the operator password. On by
+    /// default; it may be turned off only beside `[auth.oidc]`, so that the
+    /// shared password is not left as a side door past the provider.
+    #[serde(default = "AuthConfig::default_password_sign_in")]
+    pub password_sign_in: bool,
 
     /// How long a session token from `POST /v1/sessions` stays valid.
     /// Default 12 hours; [`MIN_SESSION_TTL_SECS`] to [`MAX_SESSION_TTL_SECS`].
@@ -108,6 +122,10 @@ pub struct AuthConfig {
     /// Long-lived credentials for scripts and scrapers.
     #[serde(default)]
     pub token: Vec<TokenConfig>,
+
+    /// Sign-in with an OpenID Connect provider. Absent → off.
+    #[serde(default)]
+    pub oidc: Option<oidc::OidcConfig>,
 }
 
 impl AuthConfig {
@@ -115,12 +133,31 @@ impl AuthConfig {
         12 * 60 * 60
     }
 
+    fn default_password_sign_in() -> bool {
+        true
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
-        if PasswordHash::new(&self.password_hash).is_err() {
-            anyhow::bail!(
+        match &self.password_hash {
+            Some(hash) if PasswordHash::new(hash).is_err() => anyhow::bail!(
                 "[auth] password_hash is not a valid PHC string; \
                  generate one with `torrentd --config … hash-password`"
+            ),
+            None if self.password_sign_in => anyhow::bail!(
+                "[auth] password_hash is missing; generate one with \
+                 `torrentd --config … hash-password`, or configure [auth.oidc] and set \
+                 password_sign_in = false to do without a password"
+            ),
+            _ => {}
+        }
+        if !self.password_sign_in && self.oidc.is_none() {
+            anyhow::bail!(
+                "[auth] password_sign_in = false without [auth.oidc] leaves no way to sign \
+                 in; configure [auth.oidc], or delete password_sign_in"
             );
+        }
+        if let Some(oidc) = &self.oidc {
+            oidc.validate()?;
         }
         // Bounded both ways. Zero would issue tokens that are dead on arrival,
         // and an unbounded value overflows the clock arithmetic that computes
@@ -188,8 +225,27 @@ pub struct TokenConfig {
 /// dump or a `Debug` slip hands out nothing that authenticates.
 #[derive(Debug, Default)]
 pub struct SessionStore {
-    inner: Mutex<HashMap<[u8; 32], (Instant, SystemTime)>>,
+    inner: Mutex<HashMap<[u8; 32], Session>>,
+    /// Lifetime of a session the operator password bought.
     ttl: Duration,
+    /// Logouts the provider sent within [`LOGOUT_MEMORY`], for a sign-in that
+    /// was already under way when one arrived. Locked only while `inner` is.
+    logouts: Mutex<Vec<(Instant, oidc::LogoutTarget)>>,
+}
+
+/// How long a provider's logout is remembered against sign-ins that started
+/// before it: longer than any sign-in request may run
+/// (`http::v1::REQUEST_DEADLINE`).
+const LOGOUT_MEMORY: Duration = Duration::from_secs(120);
+
+/// One live session.
+#[derive(Clone, Debug)]
+pub struct Session {
+    expires: Instant,
+    pub expires_at: SystemTime,
+    pub scopes: Vec<Scope>,
+    /// Who the provider said signed in; `None` for the operator password.
+    pub person: Option<oidc::Person>,
 }
 
 impl SessionStore {
@@ -197,43 +253,113 @@ impl SessionStore {
         Self {
             inner: Mutex::new(HashMap::new()),
             ttl,
+            logouts: Mutex::new(Vec::new()),
         }
     }
 
-    /// Mint a session token, returning it and the wall-clock time it expires.
+    /// Mint a session token for the operator, who holds `read` and `write`,
+    /// returning it and the wall-clock time it expires.
     pub fn create(&self) -> (String, SystemTime) {
-        let mut bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut bytes);
-        let token = format!("{SESSION_TOKEN_PREFIX}{}", hex::encode(bytes));
+        let (session, now) = Self::session_for(self.ttl, vec![Scope::Read, Scope::Write], None);
+        Self::insert(&mut self.inner.lock(), session, now)
+    }
+
+    /// Mint a session token for `person`, holding `scopes` for `ttl`.
+    ///
+    /// `None` where the provider logged them out after `since`, the moment
+    /// their sign-in began: the logout found no session to end yet, and one
+    /// issued now would outlive it.
+    pub fn create_for(
+        &self,
+        person: oidc::Person,
+        scopes: Vec<Scope>,
+        ttl: Duration,
+        since: Instant,
+    ) -> Option<(String, SystemTime)> {
+        let mut g = self.inner.lock();
+        if self
+            .logouts
+            .lock()
+            .iter()
+            .any(|(at, target)| *at >= since && target.names(&person))
+        {
+            return None;
+        }
+        let (session, now) = Self::session_for(ttl, scopes, Some(person));
+        Some(Self::insert(&mut g, session, now))
+    }
+
+    /// End every session `target` names, returning how many there were.
+    pub fn log_out(&self, target: oidc::LogoutTarget) -> usize {
+        let mut g = self.inner.lock();
+        let now = Instant::now();
+        let before = g.len();
+        g.retain(|_, s| !s.person.as_ref().is_some_and(|p| target.names(p)));
+        let ended = before - g.len();
+        let mut logouts = self.logouts.lock();
+        // A repeat replaces the logout it repeats, so replaying one token
+        // cannot grow the list.
+        logouts.retain(|(at, t)| now.duration_since(*at) < LOGOUT_MEMORY && *t != target);
+        logouts.push((now, target));
+        ended
+    }
+
+    fn session_for(
+        ttl: Duration,
+        scopes: Vec<Scope>,
+        person: Option<oidc::Person>,
+    ) -> (Session, Instant) {
         let now = Instant::now();
         // `AuthConfig::validate` bounds the TTL, but the store must not panic
         // on the login route whatever it was built with: `Instant + Duration`
         // and `SystemTime + Duration` both panic on overflow. A TTL too long
         // to represent is clamped to one that is.
         let expires = now
-            .checked_add(self.ttl)
+            .checked_add(ttl)
             .or_else(|| now.checked_add(Duration::from_secs(MAX_SESSION_TTL_SECS)))
             .unwrap_or(now);
         let lifetime = expires.saturating_duration_since(now);
         let wall_now = SystemTime::now();
         let expires_at = wall_now.checked_add(lifetime).unwrap_or(wall_now);
-        let mut g = self.inner.lock();
+        let session = Session {
+            expires,
+            expires_at,
+            scopes,
+            person,
+        };
+        (session, now)
+    }
+
+    fn insert(
+        sessions: &mut HashMap<[u8; 32], Session>,
+        session: Session,
+        now: Instant,
+    ) -> (String, SystemTime) {
+        let mut bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut bytes);
+        let token = format!("{SESSION_TOKEN_PREFIX}{}", hex::encode(bytes));
+        let expires_at = session.expires_at;
         // Opportunistic sweep; sessions are few and this keeps a long-running
         // daemon from accumulating expired entries with no separate task.
-        g.retain(|_, (exp, _)| *exp > now);
-        g.insert(digest(&token), (expires, expires_at));
+        sessions.retain(|_, s| s.expires > now);
+        sessions.insert(digest(&token), session);
         (token, expires_at)
     }
 
-    /// When `token` expires, if it is a live session token.
-    pub fn expiry(&self, token: &str) -> Option<SystemTime> {
+    /// The live session `token` names, if it is a live session token.
+    pub fn get(&self, token: &str) -> Option<Session> {
         if !token.starts_with(SESSION_TOKEN_PREFIX) {
             return None;
         }
         let g = self.inner.lock();
         g.get(&digest(token))
-            .filter(|(exp, _)| *exp > Instant::now())
-            .map(|(_, wall)| *wall)
+            .filter(|s| s.expires > Instant::now())
+            .cloned()
+    }
+
+    /// When `token` expires, if it is a live session token.
+    pub fn expiry(&self, token: &str) -> Option<SystemTime> {
+        self.get(token).map(|s| s.expires_at)
     }
 
     /// Whether `token` is a session token this store minted that has
@@ -244,7 +370,7 @@ impl SessionStore {
         }
         let g = self.inner.lock();
         g.get(&digest(token))
-            .is_some_and(|(exp, _)| *exp <= Instant::now())
+            .is_some_and(|s| s.expires <= Instant::now())
     }
 
     #[cfg(test)]
@@ -258,7 +384,11 @@ impl SessionStore {
 
     pub fn len(&self) -> usize {
         let now = Instant::now();
-        self.inner.lock().values().filter(|(e, _)| *e > now).count()
+        self.inner
+            .lock()
+            .values()
+            .filter(|s| s.expires > now)
+            .count()
     }
 }
 
@@ -273,6 +403,8 @@ pub struct Auth {
     pub sessions: Arc<SessionStore>,
     /// Throttle for failed password attempts. See [`LoginThrottle`].
     pub throttle: Arc<LoginThrottle>,
+    /// The OpenID Connect provider, with `[auth.oidc]`.
+    pub oidc: Option<Arc<oidc::Oidc>>,
 }
 
 /// Rate limiter for `POST /v1/sessions`, whose Argon2id verification costs
@@ -789,6 +921,7 @@ impl Auth {
     pub fn new(config: AuthConfig) -> Self {
         let ttl = Duration::from_secs(config.session_ttl_secs);
         Self {
+            oidc: config.oidc.clone().map(oidc::Oidc::new).map(Arc::new),
             config: Arc::new(config),
             sessions: Arc::new(SessionStore::new(ttl)),
             throttle: Arc::new(LoginThrottle::new()),
@@ -797,7 +930,10 @@ impl Auth {
 
     /// Verify the operator password against the stored Argon2id hash.
     pub fn verify_password(&self, candidate: &str) -> bool {
-        let Ok(parsed) = PasswordHash::new(&self.config.password_hash) else {
+        let Some(hash) = &self.config.password_hash else {
+            return false;
+        };
+        let Ok(parsed) = PasswordHash::new(hash) else {
             return false;
         };
         // The parameters come from the stored PHC string, not from here, so a
@@ -885,10 +1021,96 @@ mod tests {
 
     fn cfg(hash: String) -> AuthConfig {
         AuthConfig {
-            password_hash: hash,
+            password_hash: Some(hash),
+            password_sign_in: true,
             session_ttl_secs: 3600,
             token: vec![],
+            oidc: None,
         }
+    }
+
+    fn person(sub: &str, sid: Option<&str>) -> oidc::Person {
+        oidc::Person {
+            iss: "https://id.example".into(),
+            sub: sub.into(),
+            sid: sid.map(Into::into),
+        }
+    }
+
+    fn sign_in(s: &SessionStore, person: oidc::Person, since: Instant) -> Option<String> {
+        s.create_for(person, vec![Scope::Read], Duration::from_secs(60), since)
+            .map(|(token, _)| token)
+    }
+
+    /// A logout naming a person ends every session of theirs and nobody
+    /// else's, the operator's included; one naming only a provider session
+    /// ends that one.
+    #[test]
+    fn a_logout_ends_exactly_the_sessions_it_names() {
+        let s = SessionStore::new(Duration::from_secs(60));
+        let since = Instant::now();
+        let (operator, _) = s.create();
+        let a1 = sign_in(&s, person("a", Some("1")), since).unwrap();
+        let a2 = sign_in(&s, person("a", Some("2")), since).unwrap();
+        let a3 = sign_in(&s, person("a", None), since).unwrap();
+        let b = sign_in(&s, person("b", Some("3")), since).unwrap();
+        let target = |sub: Option<&str>, sid: Option<&str>| oidc::LogoutTarget {
+            iss: "https://id.example".into(),
+            sub: sub.map(Into::into),
+            sid: sid.map(Into::into),
+        };
+
+        assert_eq!(s.log_out(target(None, Some("1"))), 1);
+        assert!(!s.is_valid(&a1));
+        assert!(s.is_valid(&a2) && s.is_valid(&a3) && s.is_valid(&b));
+
+        let elsewhere = oidc::LogoutTarget {
+            iss: "https://other.example".into(),
+            ..target(Some("a"), None)
+        };
+        assert_eq!(s.log_out(elsewhere), 0, "another issuer's `a`");
+        assert_eq!(s.log_out(target(Some("a"), Some("2"))), 2);
+        assert!(!s.is_valid(&a2) && !s.is_valid(&a3));
+        assert!(s.is_valid(&b) && s.is_valid(&operator));
+    }
+
+    /// A logout that lands while its person's sign-in is under way is not
+    /// outlived by the session that sign-in would have issued; a sign-in
+    /// begun after it is a new one.
+    #[test]
+    fn a_logout_beats_a_sign_in_already_under_way() {
+        let s = SessionStore::new(Duration::from_secs(60));
+        let before = Instant::now();
+        let target = oidc::LogoutTarget {
+            iss: "https://id.example".into(),
+            sub: Some("a".into()),
+            sid: None,
+        };
+        s.log_out(target.clone());
+        s.log_out(target);
+        assert_eq!(s.logouts.lock().len(), 1, "a repeat is held once");
+        assert_eq!(sign_in(&s, person("a", None), before), None);
+        assert!(sign_in(&s, person("b", None), before).is_some());
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(sign_in(&s, person("a", None), Instant::now()).is_some());
+    }
+
+    #[test]
+    fn the_password_may_be_turned_off_only_beside_a_provider() {
+        let mut c = cfg(hash_password("pw").unwrap());
+        c.password_sign_in = false;
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("[auth.oidc]"), "{e}");
+
+        c.oidc = Some(oidc::tests::config("https://id.example"));
+        c.validate().unwrap();
+        c.password_hash = None;
+        c.validate().unwrap();
+        assert!(!Auth::new(c.clone()).verify_password(""));
+
+        c.password_sign_in = true;
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("password_hash is missing"), "{e}");
     }
 
     #[test]

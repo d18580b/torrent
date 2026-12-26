@@ -480,6 +480,32 @@ dht               = true
 # name   = "prometheus"
 # sha256 = "0870bd54c89de51c..."
 # scopes = ["metrics"]
+#
+# Sign-in with an OpenID Connect provider, beside the password or instead of
+# it. docs/running.md §6b says how to register the daemon at the provider, and
+# how to get back in when the provider is gone. Restart-only, like all of
+# [auth].
+#
+# With password_sign_in = false under [auth], nobody signs in with the
+# password, and password_hash may be left out. Static tokens keep working.
+#
+# roles maps the provider's roles to scopes. Someone none of whose roles is
+# listed gets no session. session_ttl_secs is between 60 and 86400 (a day):
+# without backchannel_logout, it is how long someone removed at the provider
+# keeps access.
+#
+# [auth.oidc]
+# issuer             = "https://id.example.com"
+# client_id          = "torrentd"
+# client_secret_file = "/etc/torrentd/oidc-secret"   # leave out for a public client
+# request_scopes     = ["groups"]                    # beside openid; default none
+# roles_claim        = "groups"                      # an array of strings in the ID token
+# session_ttl_secs   = 3600
+# backchannel_logout = false
+#
+# [auth.oidc.roles]
+# "torrent-admins"  = ["write"]
+# "torrent-viewers" = ["read"]
 
 # --- Traces (optional) ------------------------------------------------------
 #

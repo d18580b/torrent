@@ -45,8 +45,9 @@ pub const MAX_ADD_BODY_BYTES: usize = 96 * 1024 * 1024;
 /// past it is answered `408`.
 ///
 /// Thirty seconds is minutes more than any body here takes on a working
-/// link: the largest is 64 KiB, and the slowest handler awaits one Argon2id
-/// run on the blocking pool.
+/// link: the largest is 64 KiB. The slowest handler is an OpenID Connect
+/// sign-in, which makes at most three requests of eight seconds each to the
+/// provider.
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 
 /// [`REQUEST_DEADLINE`] for `POST /v1/torrents`, whose body may be 96 MiB:
@@ -73,7 +74,7 @@ pub struct Server;
 #[derive(Tag)]
 #[tag(
     name = "sessions",
-    description = "Exchanging the operator password for a session token, inspecting the presented credential, and revoking a session."
+    description = "Signing in for a session token, with the operator password or an OpenID Connect provider, inspecting the presented credential, and ending a session."
 )]
 pub struct Sessions;
 
@@ -147,8 +148,8 @@ pub(crate) type Untimed = Group<AppCtx, Propagate, kynos::stack![BodySize<(), Bo
 /// limit — 96 MiB for `POST /v1/torrents` — and may stall for as long as the
 /// deadline allows before it is answered `401`. Only when the guard runs
 /// moves: the document describes it as the handler declares it, either way.
-/// `POST /v1/sessions` is the one body operation that takes no credential,
-/// so it has a group of its own ([`open`]).
+/// The body operations that take no credential, which are the ones that sign
+/// in and the provider's logout, have a group of their own ([`open`]).
 ///
 /// The deadline is kynos' `Timeout`, mounted *before* `BodySize` so that it
 /// wraps the body read as well as the handler — kynos runs interceptors in the
@@ -211,12 +212,18 @@ macro_rules! mount {
             server::reload_config,
             sessions::get_current_session,
             sessions::delete_current_session,
+            sessions::get_sign_in,
+            sessions::start_oidc_device_authorization,
         ]);
         let bodyless = pool::bodyless_routes!(profiles::bodyless_routes!(
             torrents::bodyless_routes!(bodyless)
         ));
-        let open =
-            open(MAX_BODY_BYTES, REQUEST_DEADLINE).mount(kynos::routes![sessions::create_session]);
+        let open = open(MAX_BODY_BYTES, REQUEST_DEADLINE).mount(kynos::routes![
+            sessions::create_session,
+            sessions::start_oidc_authorization,
+            sessions::create_oidc_session,
+            sessions::end_oidc_sessions,
+        ]);
         let body = pool::body_routes!(profiles::body_routes!(torrents::body_routes!(guarded(
             MAX_BODY_BYTES,
             REQUEST_DEADLINE

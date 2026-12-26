@@ -51,14 +51,16 @@ compatibility line is the `/v1` prefix above, not that number.
 ## Authentication
 
 Every operation except the probes (`GET /livez`, `GET /readyz` and
-`GET /healthz`), `GET /v1/openapi.json` and
-`POST /v1/sessions` needs a bearer token: `Authorization: Bearer <token>`.
+`GET /healthz`), `GET /v1/openapi.json`, and those that sign in
+(`GET /v1/sign-in`, `POST /v1/sessions` and everything under `/v1/oidc`)
+needs a bearer token: `Authorization: Bearer <token>`.
 There are two kinds.
 
 | Kind | Prefix | Issued by | Scopes | Lifetime |
 | --- | --- | --- | --- | --- |
 | Static token | `tdp_` | `torrentd new-token --name … --scopes …`; only its SHA-256 goes in `[[auth.token]]` | as configured: any of `read`, `write`, `metrics` | until removed from the config and the daemon restarted; a reload does not revoke it |
 | Session token | `tds_` | `POST /v1/sessions` with the operator password | `read`, `write` | `[auth] session_ttl_secs` (default 12 h), or until `DELETE /v1/sessions/current`; a restart ends every session |
+| Session token | `tds_` | `POST /v1/oidc/sessions`, after a sign-in with an OpenID Connect provider | what `[auth.oidc] roles` maps the person's roles to | `[auth.oidc] session_ttl_secs` (default 1 h), or until any of the above, or the provider logs the person out |
 
 Each operation declares its scope in its `security` requirement, and that same
 declaration is what the daemon checks:
@@ -80,6 +82,38 @@ Refusals:
 - `POST /v1/sessions` is throttled per client (per /64 for IPv6), and against a daemon-wide
   budget for its memory-hard password check. A throttled attempt is a `429`
   [`login-throttled`](problems.md#login-throttled) with `Retry-After`.
+
+**Signing in with an OpenID Connect provider.** `GET /v1/sign-in` says
+whether the password, a provider, or both are on. With a provider, a client
+picks one of two flows; the daemon holds the client secret, the PKCE verifier
+and the nonce, and the client never sees an ID token.
+
+- *With a browser:* listen on `http://127.0.0.1:PORT/callback`, send that as
+  `redirect_uri` to `POST /v1/oidc/authorizations`, open the
+  `authorization_url` it returns, and wait for the redirect. Ignore one whose
+  `state` is not the one returned. Then send
+  `{"kind": "code", "authorization_id": …, "code": …, "state": …}` to
+  `POST /v1/oidc/sessions`.
+- *Without one:* call `POST /v1/oidc/device-authorizations`, show the person
+  `verification_uri` and `user_code`, and send
+  `{"kind": "device", "device_authorization_id": …}` to
+  `POST /v1/oidc/sessions` every `interval_secs`. It answers
+  [`sign-in-pending`](problems.md#sign-in-pending) until they are done.
+
+Scopes come from the operator's role map, and denying is the default: a
+person none of whose roles is mapped gets
+[`no-mapped-role`](problems.md#no-mapped-role) and no session. If the
+provider is down, new sign-ins answer
+[`identity-provider-unavailable`](problems.md#identity-provider-unavailable)
+and every credential already issued keeps working; the ways back in, setup and
+the role map are in
+[running.md §6b](../running.md#6b-sign-in-with-an-openid-connect-provider).
+`GET /v1/sessions/current` names the person as `subject`, the provider's
+`sub`.
+
+`POST /v1/oidc/backchannel-logout` is for the provider, not a client. It
+takes a form, as OpenID Connect Back-Channel Logout 1.0 has it, and answers
+`200` with no body.
 
 There is no CORS: the API has no browser clients. A bearer token is not an
 ambient credential, since a page on another site cannot make a browser
@@ -133,8 +167,9 @@ keeps. `GET /v1/server` reports which case applies as `auth.mode`.
 ## Requests and responses
 
 - **JSON** (`application/json`) in both directions. The exceptions are the
-  Prometheus text on `GET /metrics` and the Server-Sent Events on
-  `GET /v1/events`.
+  Prometheus text on `GET /metrics`, the Server-Sent Events on
+  `GET /v1/events`, and the form a provider sends to
+  `POST /v1/oidc/backchannel-logout`.
 - **Naming.** Path segments are plural, kebab-case nouns. JSON members and
   query parameters are `snake_case`. `operationId` is the handler's
   `snake_case` name, stable for the life of `v1`, and what a generated client

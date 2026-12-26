@@ -566,6 +566,29 @@ fn the_shipped_sample_loads_and_validates() {
     );
 }
 
+/// The sample's commented-out `[auth.oidc]` is what an operator uncomments,
+/// so it has to be a section the daemon takes.
+#[test]
+fn the_samples_commented_oidc_section_is_accepted_uncommented() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/torrentd.sample.toml");
+    let sample = std::fs::read_to_string(path).unwrap();
+    let section: String = sample
+        .lines()
+        .skip_while(|l| *l != "# [auth.oidc]")
+        .take_while(|l| l.starts_with('#'))
+        .map(|l| l.trim_start_matches("# ").replace("auth.oidc", "oidc") + "\n")
+        .collect();
+    #[derive(serde::Deserialize)]
+    struct Auth {
+        oidc: crate::auth::oidc::OidcConfig,
+    }
+    let mut oidc = toml::from_str::<Auth>(&section).unwrap().oidc;
+    assert_eq!(oidc.roles.len(), 2);
+    // The one key naming a file the operator has yet to write.
+    assert!(oidc.client_secret_file.take().is_some());
+    oidc.validate().unwrap();
+}
+
 #[test]
 fn the_multi_account_sample_loads_and_validates() {
     // The case the other sample only describes in comments. A commented
@@ -2280,9 +2303,11 @@ fn an_edit_to_only_non_reloadable_keys_applies_no_settings() {
     // The documented operator edit: add `[auth]`, delete the opt-out.
     let mut with_auth = base.clone();
     with_auth.auth = Some(crate::auth::AuthConfig {
-        password_hash: crate::auth::hash_password("hunter2").unwrap(),
+        password_hash: Some(crate::auth::hash_password("hunter2").unwrap()),
+        password_sign_in: true,
         session_ttl_secs: 43_200,
         token: vec![],
+        oidc: None,
     });
     with_auth.allow_unauthenticated = false;
 

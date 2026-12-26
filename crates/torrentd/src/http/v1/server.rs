@@ -48,8 +48,9 @@ pub struct AuthInfo {
     /// `password` when `[auth]` is configured; `disabled` when the daemon runs
     /// with `allow_unauthenticated`, admitting every request.
     pub mode: AuthMode,
-    /// Lifetime of a session token from `POST /v1/sessions`, in seconds.
-    /// `null` when authentication is disabled.
+    /// Lifetime of a session token from `POST /v1/sessions`, in seconds. One
+    /// from `POST /v1/oidc/sessions` has its own, which `GET /v1/sign-in`
+    /// reports. `null` when authentication is disabled.
     pub session_ttl_secs: Option<u64>,
 }
 
@@ -57,8 +58,9 @@ pub struct AuthInfo {
 #[derive(Clone, Copy, Debug, Schema, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMode {
-    /// `[auth]` is configured: every `/v1` operation but `POST /v1/sessions`
-    /// needs a bearer token.
+    /// `[auth]` is configured: every `/v1` operation but those that sign in
+    /// needs a bearer token. `GET /v1/sign-in` says which ways to sign in
+    /// are on.
     Password,
     /// `allow_unauthenticated = true`: no credential is checked, and
     /// `POST /v1/sessions` answers `auth-not-configured`.

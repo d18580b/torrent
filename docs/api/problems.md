@@ -45,7 +45,7 @@ says everything there is to say:
 | `405` | The route exists, but not for this method. |
 | `408` | An operation that takes a body did not receive it and answer within its deadline (30 seconds, or 300 for `POST /v1/torrents`). Effects already started are not undone: an add may still complete, and a pool verification's rechecks may still start. Adopting (`POST /v1/pool/adoptions`), creating a plan (`POST /v1/pool/plans`) and applying one put no deadline on their work: their 30 seconds bound only the body's arrival, so their `408` means the body stalled and nothing was started. |
 | `413` | The request body is over the operation's limit (64 KiB, or 96 MiB for `POST /v1/torrents`). |
-| `415` | A body whose `Content-Type` is not `application/json`. |
+| `415` | A body whose `Content-Type` is not `application/json`, or, for `POST /v1/oidc/backchannel-logout`, not `application/x-www-form-urlencoded`. |
 | `422` | A JSON body of the wrong shape: a missing field, an unknown field, or a value of the wrong type. |
 
 A `400` or `422` for input that does not match its schema also carries an
@@ -70,8 +70,9 @@ Every operation names its scope in its `security` requirement:
 - **`write`** covers every operation that changes state, and implies `read`.
 - **`metrics`** covers `GET /metrics` and nothing else.
 
-A session token carries `read` and `write`. A static token carries whatever
-the config grants it.
+A session token from the operator password carries `read` and `write`, and one
+from an OpenID Connect sign-in what the person's roles map to. A static token
+carries whatever the config grants it.
 
 ## `auth-not-configured`
 
@@ -91,8 +92,78 @@ said.
 attempts from this client, or a spent daemon-wide budget for the memory-hard
 password hash. Either way, wait before trying again.
 
+Also from `POST /v1/oidc/authorizations` and
+`POST /v1/oidc/device-authorizations`, when this client, or everyone together,
+began too many sign-ins without finishing them. The two throttles are
+separate: neither counts against the other.
+
 The wait is sent twice: in `Retry-After`, and in the `retry_after_secs`
 extension member.
+
+## `password-sign-in-disabled`
+
+**403**, from `POST /v1/sessions`. The daemon runs with
+`[auth] password_sign_in = false`, so no password is accepted, the right one
+included. Sign in with the provider `GET /v1/sign-in` names.
+
+## `oidc-not-configured`
+
+**409**, from the operations under `/v1/oidc` that sign in. The daemon has no
+`[auth.oidc]`. `GET /v1/sign-in` says which ways to sign in are on.
+
+## `device-sign-in-unsupported`
+
+**409**, from `POST /v1/oidc/device-authorizations`. The provider's discovery
+document names no device authorization endpoint. Sign in with a browser, or
+use a static token.
+
+## `identity-provider-unavailable`
+
+**503**, from the operations under `/v1/oidc` that sign in. The daemon could
+not reach the provider, or the provider's answer was not usable: it refused
+the daemon's own client, for instance, or its discovery document names
+another issuer. The daemon's log has the cause. Sessions already issued and
+static tokens keep working. A device sign-in under way survives this, and may
+be asked for again; a browser one has to begin again.
+
+## `sign-in-pending`
+
+**409**, from `POST /v1/oidc/sessions` with `"kind": "device"`. The person has
+not finished at the provider's page. Ask again after `retry_after_secs`, an
+extension member. Asking sooner is answered the same without asking the
+provider.
+
+## `sign-in-not-found`
+
+**404**, from `POST /v1/oidc/sessions`. No such sign-in is under way: it was
+never begun, it was already finished or tried, it ran out of time, or the
+daemon restarted. Begin another.
+
+## `oidc-sign-in-refused`
+
+**403**, from `POST /v1/oidc/sessions`. The provider refused the sign-in, the
+person declined it, the redirect's `state` was not this sign-in's, or the ID
+token failed a check: its signature, algorithm, issuer, audience, lifetime or
+nonce. The daemon's log says which. Begin another.
+
+## `no-mapped-role`
+
+**403**, from `POST /v1/oidc/sessions`. The provider vouched for the person,
+but none of their roles is in `[auth.oidc] roles`, or the ID token's roles
+claim is missing or not an array of strings. The daemon's log says which, with
+the person's `sub`. The operator maps a role, or the provider assigns one.
+
+## `backchannel-logout-not-configured`
+
+**409**, from `POST /v1/oidc/backchannel-logout`. The daemon has no
+`[auth.oidc]`, or its `backchannel_logout` is not `true`.
+
+## `logout-token-refused`
+
+**400**, from `POST /v1/oidc/backchannel-logout`. The logout token is not a
+valid one from the configured provider, or the provider's keys could not be
+fetched to check it. No session was ended. `detail` and the daemon's log say
+why.
 
 ## `not-a-session`
 

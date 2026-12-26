@@ -64,7 +64,9 @@ behaviour it only points at.
   authentication once it *is* configured, or lets a request reach an
   operation without the scope it declares — session and token handling, the
   password exchange and its throttle, a static token reaching beyond its
-  scopes, a tracker passkey leaking through a response — is in scope.
+  scopes, an OpenID Connect sign-in or logout token accepted that should not
+  be, a role reaching beyond the scopes it maps to, a tracker passkey leaking
+  through a response — is in scope.
 
 - **The network kill switch** — described in
   [`README.md`](README.md), § *Security posture*, and in

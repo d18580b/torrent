@@ -512,9 +512,11 @@ mod tests {
     async fn an_unauthenticated_body_is_refused_without_being_read() {
         let mut state = crate::app_state::build_test_state(None);
         state.auth = Some(crate::auth::Auth::new(crate::auth::AuthConfig {
-            password_hash: crate::auth::hash_password("correct-horse-battery").unwrap(),
+            password_hash: Some(crate::auth::hash_password("correct-horse-battery").unwrap()),
+            password_sign_in: true,
             session_ttl_secs: 3600,
             token: Vec::new(),
+            oidc: None,
         }));
         let Running {
             _dir,

@@ -543,7 +543,14 @@ cross-site request forgery to defend against.
 Scopes are coarse on purpose. `read` covers every safe operation, and `write`
 covers everything that changes state and implies `read`. `metrics` covers
 `/metrics` **and nothing else**, so a scrape credential can never reach the
-control plane. A session token carries `read` and `write`, never `metrics`.
+control plane. A session bought with the password carries `read` and `write`,
+never `metrics`.
+
+People can also sign in with an **OpenID Connect provider** (`[auth.oidc]`),
+instead of the password or beside it; their session carries the scopes their
+roles map to, and a person with no mapped role gets none
+([docs/running.md §6b](docs/running.md#6b-sign-in-with-an-openid-connect-provider)).
+
 Each operation declares the scope it needs in the document, and that same
 declaration is what the daemon checks.
 
