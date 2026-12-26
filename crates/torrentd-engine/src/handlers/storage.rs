@@ -24,6 +24,7 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
             // that failed its check never reaches a distinct phase — so a
             // reader that waits for one waits forever. The verify queue keys
             // its retirement off this.
+            crate::downloads::note_checked(&ih, ctx);
             let mut rechecked = false;
             ctx.state.update(&ih, |st| {
                 rechecked = st.checked_at.is_some();

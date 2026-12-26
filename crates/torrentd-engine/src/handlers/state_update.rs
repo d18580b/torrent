@@ -7,6 +7,8 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::downloads;
+use crate::downloads::WriteStop;
 use crate::handlers::HandlerCtx;
 use crate::state::TorrentPhase;
 
@@ -30,6 +32,9 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
                     infohash = %ih,
                     "torrent finished",
                 );
+                if let Some(st) = ctx.state.get(&ih) {
+                    downloads::complete(st.handle, ctx);
+                }
                 ctx.metrics.inc_counter(
                     "torrents_finished_total",
                     &[("profile_id", ctx.profile_id.as_str())],
@@ -45,6 +50,11 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
 /// handler reads from the session when such an alert was dropped.
 pub(crate) fn apply(s: &TorrentStatusView, ctx: &HandlerCtx<'_>) {
     let now = ctx.clock.now();
+    let download = ctx.state.download(&ctx.profile_id, s.handle);
+    let disk_full = download
+        .as_ref()
+        .and_then(|d| d.stopped)
+        .is_some_and(WriteStop::is_disk_full);
     ctx.state.update(&s.handle.infohash, |st| {
         st.last_alert = now;
         st.upload_rate = s.upload_rate;
@@ -109,7 +119,12 @@ pub(crate) fn apply(s: &TorrentStatusView, ctx: &HandlerCtx<'_>) {
             match s.state {
                 0 | 1 | 7 => TorrentPhase::Checking,
                 2 if !sticky => TorrentPhase::AwaitingMetadata,
-                3 if !sticky => TorrentPhase::Incomplete,
+                // A download's own record says whether it is taking
+                // those pieces, or stopped because the disk is full. A
+                // full disk outlives a finished report too: what is
+                // finished has a piece that was not written.
+                3 if !sticky => downloads::phase(download.as_ref()),
+                4 | 5 if disk_full => TorrentPhase::DiskFull,
                 4 | 5 if st.phase == TorrentPhase::DiskError => st.phase,
                 4 | 5 => {
                     if s.is_seeding {
@@ -130,10 +145,13 @@ pub(crate) fn apply(s: &TorrentStatusView, ctx: &HandlerCtx<'_>) {
         }
         st.phase_since_check = true;
     });
-    reassert_no_download(s, ctx);
+    match download {
+        Some(d) => downloads::follow_status(s, d, ctx),
+        None => reassert_no_download(s, ctx),
+    }
 }
 
-/// Put a torrent whose status shows the no-download invariant lapsed —
+/// Put a torrent that is no download and whose status shows the no-download invariant lapsed —
 /// `UPLOAD_MODE` missing, or a [`crate::policy::forbidden`] flag in force —
 /// back under it, and count the re-assert.
 ///

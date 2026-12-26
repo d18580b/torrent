@@ -69,6 +69,7 @@ use tracing::debug;
 use tracing::warn;
 
 use crate::profile::ProfileId;
+use crate::resume_store::Payload;
 
 /// One durable-write step, as the tests see it. Every step that orders a
 /// write against a crash is recorded where it succeeds, so a test can assert
@@ -102,7 +103,7 @@ static STEPS: std::sync::Mutex<Vec<Step>> = std::sync::Mutex::new(Vec::new());
 /// Record a step for the tests. Outside them `step` is never called, so the
 /// seam costs nothing.
 #[inline]
-fn record(step: impl FnOnce() -> Step) {
+pub(crate) fn record(step: impl FnOnce() -> Step) {
     #[cfg(test)]
     STEPS.lock().unwrap().push(step());
     #[cfg(not(test))]
@@ -147,6 +148,8 @@ struct Queued {
     profile: ProfileId,
     ih: InfoHash,
     data: Arc<[u8]>,
+    /// Flushed before `data` is written, which makes claims about it.
+    payload: Option<Arc<Payload>>,
 }
 
 #[derive(Default)]
@@ -161,6 +164,12 @@ struct Shared {
     /// Held for the whole of a batch, so the thread's batches and
     /// [`BatchWriter::flush`] do not run at once.
     io: Mutex<()>,
+    /// The targets a payload flush failed for. The kernel reports a writeback
+    /// error once and then counts the lost pages clean, so a later flush of
+    /// the same payload succeeds without it being on disk. No write that
+    /// depends on that payload is performed again in this process: the file
+    /// already there makes only claims an earlier flush stood behind.
+    payload_lost: Mutex<HashSet<PathBuf>>,
     stop: AtomicBool,
     /// Set by the writer thread as it dies by a panic. See [`DeathWatch`].
     dead: AtomicBool,
@@ -189,6 +198,7 @@ impl BatchWriter {
             pending: Mutex::new(Pending::default()),
             wake: Condvar::new(),
             io: Mutex::new(()),
+            payload_lost: Mutex::new(HashSet::new()),
             stop: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             on_error,
@@ -212,6 +222,31 @@ impl BatchWriter {
     /// Queue `data` to replace `path`. A write already queued for `path` is
     /// superseded: only the newest reaches the disk.
     pub fn enqueue(&self, path: PathBuf, profile: &ProfileId, ih: &InfoHash, data: &[u8]) {
+        self.queue(path, profile, ih, data, None);
+    }
+
+    /// [`BatchWriter::enqueue`], with `payload` flushed, on the writer's
+    /// thread, before `data` is written. A flush that fails fails this write
+    /// and every later one for `path`, until it is deleted.
+    pub fn enqueue_after(
+        &self,
+        path: PathBuf,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        data: &[u8],
+        payload: Payload,
+    ) {
+        self.queue(path, profile, ih, data, Some(Arc::new(payload)));
+    }
+
+    fn queue(
+        &self,
+        path: PathBuf,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        data: &[u8],
+        payload: Option<Arc<Payload>>,
+    ) {
         let mut p = self.shared.pending.lock();
         p.next_generation += 1;
         let generation = p.next_generation;
@@ -222,6 +257,7 @@ impl BatchWriter {
                 profile: profile.clone(),
                 ih: *ih,
                 data: Arc::from(data),
+                payload,
             },
         );
         self.shared.wake.notify_one();
@@ -257,6 +293,7 @@ impl BatchWriter {
     pub fn delete_now(&self, path: &Path) -> io::Result<()> {
         let mut p = self.shared.pending.lock();
         p.by_path.remove(path);
+        self.shared.payload_lost.lock().remove(path);
         remove_if_present(path)
     }
 
@@ -488,6 +525,9 @@ fn run_batch(shared: &Shared) {
             if let Some(Err(kind)) = dir_fds.get(dir) {
                 return Err(io::Error::from(*kind));
             }
+            if let Some(payload) = &q.payload {
+                sync_payload(shared, path, payload)?;
+            }
             let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -590,6 +630,20 @@ fn run_batch(shared: &Shared) {
             p.by_path.remove(path);
         }
     }
+}
+
+/// Flush the payload the write to `path` makes claims about, or refuse where
+/// an earlier flush of it failed.
+fn sync_payload(shared: &Shared, path: &Path, payload: &Payload) -> io::Result<()> {
+    if shared.payload_lost.lock().contains(path) {
+        return Err(io::Error::other(
+            "an earlier flush of the payload it claims failed; restart the daemon to load the \
+             torrent from what was saved before",
+        ));
+    }
+    payload.sync().inspect_err(|_| {
+        shared.payload_lost.lock().insert(path.to_path_buf());
+    })
 }
 
 /// `syncfs(2)` on the filesystem holding `f`.
@@ -946,6 +1000,66 @@ mod tests {
         w.flush();
         assert_eq!(fs::read(&path).unwrap(), b"fresh");
         assert!(w.pending(&path).is_none());
+    }
+
+    /// The payload a write makes claims about is flushed, with the part
+    /// files beside it and the directories naming it, before the write's
+    /// rename exposes the claim.
+    #[test]
+    fn a_write_flushes_the_payload_it_claims_before_it_lands() {
+        let dir = tempdir().unwrap();
+        let save = dir.path().join("save");
+        fs::create_dir_all(save.join("t/sub")).unwrap();
+        let files = [save.join("t/sub/a"), save.join(".0123.parts")];
+        for f in &files {
+            fs::write(f, b"x").unwrap();
+        }
+        let path = dir.path().join("state/a.resume");
+        let w = BatchWriter::spawn("test-writer", None);
+        let payload = Payload::new(&save, ["t/sub/a", "t/missing"]);
+        w.enqueue_after(path.clone(), &ProfileId::new("p"), &ih(1), b"d", payload);
+        w.flush();
+        let steps = steps_under(dir.path());
+        let rename = at(&steps, &Step::Rename(path));
+        for f in &files {
+            assert!(at(&steps, &Step::SyncFile(f.clone())) < rename, "{f:?}");
+        }
+        for d in [save.join("t/sub"), save.join("t"), save.clone()] {
+            assert!(at(&steps, &Step::SyncFile(d.clone())) < rename, "{d:?}");
+        }
+    }
+
+    /// A payload flush that fails fails the write, and every later one for
+    /// the torrent: the kernel reports lost pages once, so a second flush
+    /// that succeeds proves nothing. Deleting the torrent's file ends it.
+    #[test]
+    fn a_failed_payload_flush_keeps_the_file_from_ever_claiming_it() {
+        let dir = tempdir().unwrap();
+        let save = dir.path().join("save");
+        let path = dir.path().join("a.resume");
+        let failed = Arc::new(Mutex::new(0));
+        let hook: WriteErrorHook = {
+            let failed = Arc::clone(&failed);
+            Arc::new(move |_, _, _| *failed.lock() += 1)
+        };
+        let w = BatchWriter::spawn("test-writer", Some(hook));
+        let p = ProfileId::new("p");
+        w.write_now(&path, b"before").unwrap();
+        let payload = Payload::new(&save, ["f"]);
+        w.enqueue_after(path.clone(), &p, &ih(1), b"lost", payload.clone());
+        w.flush();
+        assert_eq!(*failed.lock(), 1);
+        fs::create_dir(&save).unwrap();
+        w.enqueue_after(path.clone(), &p, &ih(1), b"lost", payload.clone());
+        w.flush();
+        assert_eq!(*failed.lock(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        assert!(w.pending(&path).is_none());
+
+        w.delete_now(&path).unwrap();
+        w.enqueue_after(path.clone(), &p, &ih(1), b"again", payload);
+        w.flush();
+        assert_eq!(fs::read(&path).unwrap(), b"again");
     }
 
     #[test]
