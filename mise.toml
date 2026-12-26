@@ -101,6 +101,8 @@ SANITIZER_TOOLCHAIN = "nightly"
 # surfacing as a red CI run. It replaces, rather than extends, a RUSTFLAGS the
 # shell exports: one value means one build cache shared by every task, and a
 # developer's own codegen flags belong in a cargo config, not in RUSTFLAGS.
+# The sanitizer builds (`test-rust-asan`, `fuzz`) drop it: their nightly
+# moves daily, and a lint it gains must not fail a push that did not touch it.
 RUSTFLAGS = "-D warnings"
 # The files whose decisive tests `cargo test` ignores, by the suite that has
 # them. mutants-suite mutates exactly these, each with that suite's ignored
@@ -315,6 +317,8 @@ out=$PWD/target/fuzz
 # Named, because cargo-fuzz otherwise builds for the target it was itself
 # built for: a prebuilt one is a musl build, where ASan cannot link.
 host=$(rustc "+$SANITIZER_TOOLCHAIN" -vV | sed -n 's/^host: //p')
+# Without [env]'s `-D warnings`, which says why.
+unset RUSTFLAGS
 if [ "$usage_target" = all ]; then
   targets=$(cargo "+$SANITIZER_TOOLCHAIN" fuzz list)
 else

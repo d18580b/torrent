@@ -79,8 +79,8 @@ export LIBTORRENT_SYS_PREFIX=$out/prefix
 export LIBTORRENT_SYS_CACHE_DIR=$out/cache
 export CC=$cc CXX=$cxx
 export CXXFLAGS="-fsanitize=address -fno-omit-frame-pointer"
-# Appended to mise.toml's `-D warnings`.
-export RUSTFLAGS="${RUSTFLAGS:-} -Zsanitizer=address"
+# In place of mise.toml's `-D warnings`, which says why.
+export RUSTFLAGS=-Zsanitizer=address
 
 # A report without a symbolizer is bare addresses; run.sh says where it is.
 if [ -z "${ASAN_SYMBOLIZER_PATH:-}" ]; then
