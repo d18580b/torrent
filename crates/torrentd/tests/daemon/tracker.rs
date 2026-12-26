@@ -1060,12 +1060,19 @@ fn a_boot_cut_short_leaves_no_torrent_paused() {
         });
         let announced: BTreeSet<String> = started.into_iter().map(|a| a.infohash).collect();
         assert_eq!(announced, hashes, "{boot}");
-        assert_eq!(
-            torrent_phase(&daemon.addr, &paused).as_deref(),
-            Some("paused"),
-            "{boot}: the operator's pause is kept"
+        // The end of its check reads as seeding until the next status update.
+        poll(
+            &format!("{boot}: the operator's pause to be reported"),
+            Duration::from_secs(20),
+            || (torrent_phase(&daemon.addr, &paused).as_deref() == Some("paused")).then_some(()),
         );
         daemon.wait_unrecorded("paced_holds.json", &hashes);
+        assert!(
+            !tracker.announces()[before..]
+                .iter()
+                .any(|a| a.infohash == paused),
+            "{boot}: the torrent the operator paused was started"
+        );
         daemon.crash();
     }
 }
