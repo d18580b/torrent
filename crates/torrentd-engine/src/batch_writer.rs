@@ -1086,6 +1086,12 @@ mod tests {
         let w = BatchWriter::spawn("test-writer", Some(hook));
         let p = ProfileId::new("p");
         let payload = Payload::new(&save, ["f"]);
+        let unmade = payload.clone().or_unmade();
+        w.enqueue_after(path.clone(), &p, &ih(1), b"nothing yet", unmade.clone());
+        w.flush();
+        assert_eq!(*failed.lock(), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"nothing yet");
+        fs::remove_file(&path).unwrap();
         w.enqueue_after(path.clone(), &p, &ih(1), b"early", payload.clone());
         w.flush();
         assert_eq!(*failed.lock(), 1);
@@ -1105,6 +1111,13 @@ mod tests {
         w.flush();
         assert_eq!(*failed.lock(), 2);
         assert_eq!(fs::read(&path).unwrap(), b"later");
+
+        // One said to have nothing is flushed where there is something.
+        w.enqueue_after(path.clone(), &p, &ih(1), b"flushed", unmade);
+        w.flush();
+        let steps = steps_under(&save);
+        let flushed = Step::SyncFile(save.join("f"));
+        assert_eq!(steps.iter().filter(|s| **s == flushed).count(), 2);
     }
 
     #[test]

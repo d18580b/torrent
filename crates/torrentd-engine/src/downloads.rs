@@ -540,8 +540,8 @@ pub(crate) fn on_queued_writes(queued: i64, ctx: &HandlerCtx<'_>) {
 
 /// What stands behind the resume data just produced for a torrent.
 pub(crate) enum PayloadBehind {
-    /// Not a download's, or of a torrent that has no files yet or nothing of
-    /// them: nothing to wait for. A new download's save path need not exist.
+    /// Not a download's, or of a torrent with no files yet: nothing to wait
+    /// for.
     Settled,
     /// Every block it claims was written, and may not have been flushed.
     Unflushed(Payload),
@@ -567,20 +567,24 @@ pub(crate) fn payload_behind(ih: &InfoHash, ctx: &HandlerCtx<'_>) -> PayloadBehi
         let Some(files) = ctx.engine.torrent_files(h)? else {
             return Ok(PayloadBehind::Settled);
         };
+        let mut has_nothing = false;
         if !matches!(d.stage, DownloadStage::Saving { .. }) {
             // Piece by piece, and pad files count on both sides: every file
             // is whole exactly where the torrent has every piece.
             if files.iter().all(|f| f.downloaded >= f.size) {
                 return Ok(PayloadBehind::Unwritten);
             }
-            if ctx.engine.download_counters(h)?.total_done == 0 {
-                return Ok(PayloadBehind::Settled);
-            }
+            // Nothing now, which is not to say the answer claims nothing: a
+            // check asked for since took every piece back. What is there is
+            // flushed all the same.
+            has_nothing = ctx.engine.download_counters(h)?.total_done == 0;
         }
-        Ok(PayloadBehind::Unflushed(Payload::new(
-            details.save_path,
-            files.into_iter().map(|f| f.path),
-        )))
+        let payload = Payload::new(details.save_path, files.into_iter().map(|f| f.path));
+        Ok(PayloadBehind::Unflushed(if has_nothing {
+            payload.or_unmade()
+        } else {
+            payload
+        }))
     };
     read().unwrap_or_else(|e| {
         warn!(

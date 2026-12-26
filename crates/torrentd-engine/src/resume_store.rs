@@ -117,6 +117,8 @@ impl From<PayloadSyncError> for std::io::Error {
 pub struct Payload {
     save_path: PathBuf,
     files: Vec<PathBuf>,
+    /// The save path may not have been made yet.
+    unmade: bool,
 }
 
 impl Payload {
@@ -128,7 +130,15 @@ impl Payload {
         Self {
             save_path: save_path.into(),
             files: files.into_iter().map(Into::into).collect(),
+            unmade: false,
         }
+    }
+
+    /// The payload of a torrent that has nothing: libtorrent makes the save
+    /// path at its first write, so one that is missing holds nothing to flush.
+    pub fn or_unmade(mut self) -> Self {
+        self.unmade = true;
+        self
     }
 
     /// Flush every file that exists, the part files in the save path, and the
@@ -138,11 +148,16 @@ impl Payload {
     ///
     /// A file that is not there holds no piece to flush: libtorrent looks for
     /// it when the resume data is loaded. A save path that is not there is an
-    /// error, since nothing can be said of what it held; it may be being
-    /// moved, or not made yet, so it is no [`PayloadSyncError::Lost`] one.
+    /// error, unless [`Payload::or_unmade`] allows for it, since nothing can be
+    /// said of what it held; it may be being moved, or not made yet, so it is
+    /// no [`PayloadSyncError::Lost`] one.
     pub fn sync(&self) -> Result<(), PayloadSyncError> {
         let mut paths: Vec<PathBuf> = self.files.iter().map(|f| self.save_path.join(f)).collect();
-        for entry in fs::read_dir(&self.save_path).map_err(PayloadSyncError::Unreached)? {
+        let entries = match fs::read_dir(&self.save_path) {
+            Err(e) if self.unmade && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            entries => entries.map_err(PayloadSyncError::Unreached)?,
+        };
+        for entry in entries {
             let name = entry.map_err(PayloadSyncError::Unreached)?.file_name();
             let bytes = name.as_encoded_bytes();
             if bytes.starts_with(b".") && bytes.ends_with(b".parts") {
