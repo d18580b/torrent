@@ -40,6 +40,7 @@ mod check_queue;
 mod cli;
 mod config;
 mod config_watch;
+mod download_dir;
 mod fence;
 mod http;
 mod instance_lock;

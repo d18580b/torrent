@@ -177,6 +177,20 @@ pub enum ProfileConfigError {
         value: u32,
         max: u32,
     },
+    #[error(
+        "profile {profile:?}: download_rate_limit = {value} is out of range (0..={max}, where 0 \
+         is unlimited). The value reaches libtorrent as a C int, so anything above {max} would \
+         be applied as a negative rate limit"
+    )]
+    DownloadRateLimitOutOfRange {
+        profile: String,
+        value: u32,
+        max: u32,
+    },
+    /// A relative `download_dir` would be read against whatever directory
+    /// the daemon happens to start in.
+    #[error("profile {profile:?}: download_dir {dir:?} is not an absolute path")]
+    RelativeDownloadDir { profile: String, dir: PathBuf },
 }
 
 impl ProfileConfig {
@@ -521,6 +535,25 @@ impl ProfileConfig {
                         profile: p.id.as_str().to_string(),
                         value: v,
                         max: Self::MAX_UPLOAD_RATE_LIMIT,
+                    });
+                }
+            }
+
+            // Shape only. Whether the directory is apart from every other
+            // directory the daemon manages needs the top-level `Config`, so
+            // it is `Config::validate`'s, as store uniqueness is.
+            if let Some(d) = &p.downloads {
+                if !d.dir.is_absolute() {
+                    return Err(ProfileConfigError::RelativeDownloadDir {
+                        profile: p.id.as_str().to_string(),
+                        dir: d.dir.clone(),
+                    });
+                }
+                if let Some(value) = d.rate_limit.filter(|v| *v > Self::MAX_DOWNLOAD_RATE_LIMIT) {
+                    return Err(ProfileConfigError::DownloadRateLimitOutOfRange {
+                        profile: p.id.as_str().to_string(),
+                        value,
+                        max: Self::MAX_DOWNLOAD_RATE_LIMIT,
                     });
                 }
             }

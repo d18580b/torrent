@@ -431,3 +431,99 @@ fn a_plain_delete_of_a_torrent_whose_resume_add_failed_keeps_its_resume_file() {
     sigterm(&child);
     assert_exits_zero(&mut child, Duration::from_secs(30));
 }
+
+/// Issue #827: a recorded download is not loaded while its profile's
+/// `download_dir` lacks the marker, as an unmounted disk's mount point does,
+/// and nothing is written there. With the marker the next boot loads it and
+/// lets it download, and the running daemon stops it once the marker goes.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_download_runs_only_while_its_download_dir_holds_the_marker() {
+    let addr = free_http();
+    let addr = addr.as_str();
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let cfg = write_config(p, free_port(), addr);
+    // Apart from the state directory, which the config is held to.
+    let disk = tempfile::tempdir().unwrap();
+    let downloads = disk.path();
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text = text.replace("log_level = \"warn\"", "log_level = \"info\"");
+    // No reserve: how much the host running this has free decides nothing.
+    text.push_str(&format!(
+        "download_dir = \"{}\"\ndownload_free_space_reserve = 0\n",
+        downloads.display()
+    ));
+    std::fs::write(&cfg, text).unwrap();
+
+    let torrents = p.join("torrents").join(PROFILE);
+    std::fs::create_dir_all(&torrents).unwrap();
+    let bytes = metainfo("download", "http://127.0.0.1:1/announce");
+    let ih = libtorrent_safe::info_hash_from_torrent(&bytes)
+        .unwrap()
+        .to_hex();
+    let save_path = downloads.display().to_string();
+    for (ext, bytes) in [
+        ("torrent", bytes.as_slice()),
+        ("save_path", save_path.as_bytes()),
+        ("download", b""),
+    ] {
+        std::fs::write(torrents.join(format!("{ih}.{ext}")), bytes).unwrap();
+    }
+    let up = || metric(addr, "torrentd_task_up{task=\"download_dir_monitor\"}");
+
+    let log = DaemonLog::new(p);
+    let daemon = Running(
+        Command::new(env!("CARGO_BIN_EXE_torrentd"))
+            .arg("--config")
+            .arg(&cfg)
+            .stdout(log.stdio())
+            .stderr(log.stdio())
+            .spawn()
+            .expect("spawn daemon"),
+    );
+    wait_healthy(addr);
+    assert_eq!(torrent_phase(addr, &ih), None, "not loaded");
+    assert_eq!(up(), 1.0);
+    let said = std::fs::read_to_string(&log.0).unwrap();
+    assert!(
+        said.contains("is not the directory marked for it")
+            && said.contains("download not loaded")
+            && said.contains(&ih),
+        "{said}"
+    );
+    daemon.stop();
+    let written = std::fs::read_dir(downloads).unwrap().count();
+    assert_eq!(written, 0, "neither payload nor a marker");
+    assert!(torrents.join(format!("{ih}.download")).exists());
+
+    let marker = downloads.join(".torrentd-download-dir");
+    std::fs::write(&marker, b"").unwrap();
+    let daemon = Running(
+        Command::new(env!("CARGO_BIN_EXE_torrentd"))
+            .arg("--config")
+            .arg(&cfg)
+            .stdout(log.stdio())
+            .stderr(log.stdio())
+            .spawn()
+            .expect("spawn daemon"),
+    );
+    wait_healthy(addr);
+    // `/v1` shows a download as `incomplete` whether or not it may run, so the
+    // log tells which.
+    assert!(torrent_phase(addr, &ih).is_some(), "loaded");
+    let told = |what: &str, times: usize| {
+        poll(what, Duration::from_secs(30), || {
+            let said = std::fs::read_to_string(&log.0).unwrap();
+            (said.matches(what).count() == times).then_some(())
+        });
+    };
+    told("its downloads may run", 1);
+    std::fs::remove_file(&marker).unwrap();
+    // Once by the first boot, and now.
+    told("is not the directory marked for it", 2);
+    std::fs::write(&marker, b"").unwrap();
+    told("its downloads may run", 2);
+    assert!(torrent_phase(addr, &ih).is_some(), "still loaded");
+    daemon.stop();
+}

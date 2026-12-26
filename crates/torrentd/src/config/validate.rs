@@ -12,6 +12,7 @@ use torrentd_engine::ProfileConfig;
 use torrentd_engine::ProfileConfigError;
 
 use super::mounts::check_roots_do_not_alias;
+use super::mounts::overlap;
 use super::Config;
 use super::HttpListen;
 
@@ -23,7 +24,7 @@ use super::HttpListen;
 /// A dangling symlink is followed because it stops dangling once something is
 /// created at its target: SQLite creates a database there, and a store made
 /// under a root's target makes the root's own link lead to it.
-fn resolve_creatable(path: &Path) -> PathBuf {
+pub(crate) fn resolve_creatable(path: &Path) -> PathBuf {
     let Ok(mut rest) = std::path::absolute(path) else {
         return path.to_path_buf();
     };
@@ -288,6 +289,9 @@ impl Config {
             }
         }
 
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok();
+        self.validate_download_dirs(mountinfo.as_deref())?;
+
         self.check_boot_rules()?;
         self.validate_kill_switch_carveouts()?;
 
@@ -526,6 +530,79 @@ impl Config {
                             _ => ProfileConfigError::DuplicateTorrentDir(a.clone()),
                         });
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a `download_dir` that overlaps anything else the daemon keeps
+    /// files in, in either direction and through symlinks and bind mounts.
+    ///
+    /// Peers choose what a download writes. A file landing in a managed root
+    /// is an orphan the pool may delete, one landing in a state directory is
+    /// read as the daemon's own at the next boot, and one landing in another
+    /// profile's `download_dir` puts one account's data in another's.
+    /// `default_save_path` counts as every other profile's, since any add
+    /// that names no path is placed there.
+    pub(super) fn validate_download_dirs(&self, mountinfo: Option<&str>) -> anyhow::Result<()> {
+        let dirs: Vec<(&str, PathBuf)> = self
+            .profile
+            .iter()
+            .filter_map(|p| {
+                let d = p.downloads.as_ref()?;
+                Some((p.id.as_str(), resolve_creatable(&d.dir)))
+            })
+            .collect();
+        if dirs.is_empty() {
+            return Ok(());
+        }
+
+        let mut others: Vec<(String, PathBuf)> = vec![
+            ("default_save_path".into(), self.default_save_path.clone()),
+            ("resume_dir".into(), self.resume_dir.clone()),
+            ("torrent_dir".into(), self.torrent_dir.clone()),
+            (
+                "the state directory, resume_dir's parent,".into(),
+                self.state_dir(),
+            ),
+            ("registry_path".into(), self.registry_path()),
+        ];
+        if let Some(pool) = &self.pool {
+            others.extend(
+                pool.roots
+                    .iter()
+                    .map(|r| ("the managed root".into(), r.clone())),
+            );
+            others.push(("[pool] library_dir".into(), pool.library_dir.clone()));
+            others.push(("[pool] db_path".into(), self.pool_db_path()));
+        }
+        for p in &self.profile {
+            let (resume, torrent) = self.effective_store_dirs(p);
+            let id = p.id.as_str();
+            others.push((format!("[[profile]] id = \"{id}\" resume_dir"), resume));
+            others.push((format!("[[profile]] id = \"{id}\" torrent_dir"), torrent));
+        }
+        for (_, path) in &mut others {
+            *path = resolve_creatable(path);
+        }
+
+        for (i, (id, dir)) in dirs.iter().enumerate() {
+            let later = dirs[i + 1..].iter().map(|(other, path)| {
+                (
+                    format!("[[profile]] id = \"{other}\" download_dir"),
+                    path.clone(),
+                )
+            });
+            for (name, path) in others.iter().cloned().chain(later) {
+                if let Some(how) = overlap(dir, &path, mountinfo) {
+                    anyhow::bail!(
+                        "[[profile]] id = \"{id}\" download_dir ({}) overlaps {name} ({}): {how}. \
+                         Downloads need a directory of their own, apart from every managed \
+                         root, state directory and other profile",
+                        dir.display(),
+                        path.display(),
+                    );
                 }
             }
         }

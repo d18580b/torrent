@@ -13,6 +13,9 @@ use tracing::warn;
 use super::builder::CheckSlots;
 use super::builder::ProfileFenced;
 use crate::clock::Clock;
+use crate::downloads;
+use crate::downloads::Gate;
+use crate::downloads::Hold;
 use crate::downloads::WriteStop;
 use crate::engine::TorrentEngine;
 use crate::metrics::MetricsSink;
@@ -53,6 +56,20 @@ pub(super) fn execute_due_retries(
                 profile_id = %st.profile_id,
                 infohash = %handle.infohash,
                 "retry skipped: profile is fenced",
+            );
+            defer_retry(state, clock, &handle.infohash);
+            continue;
+        }
+        // Nothing the retry does helps a download whose directory is not
+        // there: a check would find nothing and forget every piece.
+        if state.download_gate(&st.profile_id) == Gate::Held(Hold::DirMissing)
+            && state.download(&st.profile_id, handle).is_some()
+        {
+            debug!(
+                target: "torrentd_engine::alert_loop",
+                profile_id = %st.profile_id,
+                infohash = %handle.infohash,
+                "disk-error retry deferred: the download directory is missing",
             );
             defer_retry(state, clock, &handle.infohash);
             continue;
@@ -311,6 +328,16 @@ fn restart_download(
         defer_retry(state, clock, &handle.infohash);
         return;
     };
+    if state.download_gate(profile_id) != Gate::Open {
+        debug!(
+            target: "torrentd_engine::alert_loop",
+            profile_id = %profile_id,
+            infohash = %handle.infohash,
+            "download still stopped: its profile's downloads are held",
+        );
+        defer_retry(state, clock, &handle.infohash);
+        return;
+    }
     if stop == WriteStop::NoSpace && !has_room(engine.as_ref(), handle) {
         debug!(
             target: "torrentd_engine::alert_loop",
@@ -321,7 +348,7 @@ fn restart_download(
         defer_retry(state, clock, &handle.infohash);
         return;
     }
-    match engine.set_download(handle, true) {
+    match downloads::drive(engine.as_ref(), state, profile_id, handle, true) {
         Ok(()) => {
             state.update_download(profile_id, handle, |d| d.stopped = None);
             info!(

@@ -1,6 +1,7 @@
 //! What a SIGHUP reload may apply: [`Config::diff`] and the change types it
 //! reports.
 
+use torrentd_engine::DownloadConfig;
 use torrentd_engine::ProfileConfig;
 
 use super::Config;
@@ -302,6 +303,7 @@ fn diff_profiles(old: &[ProfileConfig], new: &[ProfileConfig]) -> Vec<ProfileCha
             allowed_tracker_domains,
             allowed_tracker_urls,
             upload_rate_limit,
+            downloads,
         } = a;
         let ProfileConfig {
             id: _,
@@ -312,6 +314,7 @@ fn diff_profiles(old: &[ProfileConfig], new: &[ProfileConfig]) -> Vec<ProfileCha
             allowed_tracker_domains: b_allowed_tracker_domains,
             allowed_tracker_urls: b_allowed_tracker_urls,
             upload_rate_limit: b_upload_rate_limit,
+            downloads: b_downloads,
         } = b;
         // Compared whole: which tunnel, which port, whether DHT runs.
         field("network", network != b_network, Identity);
@@ -337,6 +340,29 @@ fn diff_profiles(old: &[ProfileConfig], new: &[ProfileConfig]) -> Vec<ProfileCha
             allowed_tracker_urls != b_allowed_tracker_urls,
             NonIdentity,
         );
+        // Turning downloads on or off is `download_dir` alone: the other two
+        // keys take their defaults or go with it.
+        match (downloads, b_downloads) {
+            (Some(a), Some(b)) => {
+                let DownloadConfig {
+                    dir,
+                    rate_limit,
+                    free_space_reserve,
+                } = a;
+                field("download_dir", *dir != b.dir, NonIdentity);
+                field(
+                    "download_rate_limit",
+                    *rate_limit != b.rate_limit,
+                    NonIdentity,
+                );
+                field(
+                    "download_free_space_reserve",
+                    *free_space_reserve != b.free_space_reserve,
+                    NonIdentity,
+                );
+            }
+            (a, b) => field("download_dir", a.is_some() != b.is_some(), NonIdentity),
+        }
     }
     out
 }
@@ -531,6 +557,7 @@ mod tests {
                 allowed_tracker_domains: vec![],
                 allowed_tracker_urls: vec![],
                 upload_rate_limit: None,
+                downloads: None,
             }],
             auth: Some(crate::auth::AuthConfig {
                 password_hash: Some("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into()),

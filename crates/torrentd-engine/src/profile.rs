@@ -133,6 +133,7 @@ mod validate;
 
 pub use config::bind_endpoint;
 pub use config::ClientIdentity;
+pub use config::DownloadConfig;
 pub use config::ProfileConfig;
 pub use config::ProfileNetwork;
 pub use config::TrackerDns;
@@ -237,6 +238,7 @@ mod props {
             },
             allowed_tracker_urls: vec![],
             upload_rate_limit: matches!(flaw, Flaw::HugeRateLimit).then_some(u32::MAX),
+            downloads: None,
         }
     }
 

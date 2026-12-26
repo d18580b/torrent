@@ -201,6 +201,33 @@ pub struct ProfileConfig {
     /// Both shipped samples use exactly that line as the illustration of the
     /// override.
     pub upload_rate_limit: Option<u32>,
+    /// Whether this profile may download, and where to. `None` unless the
+    /// profile writes `download_dir`: without it the daemon only seeds.
+    pub downloads: Option<DownloadConfig>,
+}
+
+/// What a profile that may download states about it, all restart-only.
+///
+/// Three flat `[[profile]]` keys rather than a table of their own, beside
+/// `resume_dir` and `upload_rate_limit`. Only `download_dir` turns downloads
+/// on; the other two are refused without it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadConfig {
+    /// `download_dir`: the one directory this profile's downloads are
+    /// written in. The operator marks it, and the daemon writes nothing to it
+    /// while the mark is missing.
+    pub dir: PathBuf,
+    /// `download_rate_limit`, in bytes/sec. `0` and `None` are both
+    /// unlimited: there is no daemon-wide key for a profile to inherit.
+    pub rate_limit: Option<u32>,
+    /// `download_free_space_reserve`, in bytes: how much of the directory's
+    /// filesystem downloads leave free. `0` turns the check off.
+    pub free_space_reserve: u64,
+}
+
+impl DownloadConfig {
+    /// The reserve of a profile that states none: 5 GiB.
+    pub const DEFAULT_FREE_SPACE_RESERVE: u64 = 5 << 30;
 }
 
 /// Which posture a `[[profile]]` declares.
@@ -293,6 +320,13 @@ struct RawProfile {
     allowed_tracker_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upload_rate_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download_dir: Option<PathBuf>,
+    // download_dir
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download_rate_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download_free_space_reserve: Option<u64>,
 }
 
 impl RawProfile {
@@ -398,6 +432,7 @@ impl TryFrom<RawProfile> for ProfileConfig {
             }
         };
         let identity = Self::read_identity(&id, &r)?;
+        let downloads = Self::read_downloads(&id, &r)?;
         Ok(ProfileConfig {
             id,
             network,
@@ -407,11 +442,44 @@ impl TryFrom<RawProfile> for ProfileConfig {
             allowed_tracker_domains: r.allowed_tracker_domains,
             allowed_tracker_urls: r.allowed_tracker_urls,
             upload_rate_limit: r.upload_rate_limit,
+            downloads,
         })
     }
 }
 
 impl ProfileConfig {
+    /// `download_dir` and the two keys that qualify it, read together. The
+    /// two are refused without it rather than ignored: on their own they read
+    /// as a profile that downloads, and it would not.
+    fn read_downloads(id: &ProfileId, r: &RawProfile) -> Result<Option<DownloadConfig>, String> {
+        let Some(dir) = r.download_dir.clone() else {
+            for (key, set) in [
+                ("download_rate_limit", r.download_rate_limit.is_some()),
+                (
+                    "download_free_space_reserve",
+                    r.download_free_space_reserve.is_some(),
+                ),
+            ] {
+                if set {
+                    return Err(format!(
+                        "profile {:?} sets {key} without download_dir. A profile downloads only \
+                         where it names a download_dir, so {key} would change nothing: set \
+                         download_dir, or delete {key}",
+                        id.as_str(),
+                    ));
+                }
+            }
+            return Ok(None);
+        };
+        Ok(Some(DownloadConfig {
+            dir,
+            rate_limit: r.download_rate_limit,
+            free_space_reserve: r
+                .download_free_space_reserve
+                .unwrap_or(DownloadConfig::DEFAULT_FREE_SPACE_RESERVE),
+        }))
+    }
+
     /// `identity`, `peer_fingerprint` and `user_agent`, read together.
     ///
     /// A vpn profile must write `identity`: which client a tracker account
@@ -579,6 +647,9 @@ impl ProfileConfig {
             allowed_tracker_domains: c.allowed_tracker_domains.clone(),
             allowed_tracker_urls: c.allowed_tracker_urls.clone(),
             upload_rate_limit: c.upload_rate_limit,
+            download_dir: c.downloads.as_ref().map(|d| d.dir.clone()),
+            download_rate_limit: c.downloads.as_ref().and_then(|d| d.rate_limit),
+            download_free_space_reserve: c.downloads.as_ref().map(|d| d.free_space_reserve),
         };
         match &c.network {
             ProfileNetwork::Host {
@@ -646,6 +717,10 @@ impl ProfileConfig {
     /// libtorrent makes of a negative cap. Refused at validation, where the
     /// operator can still read what they typed.
     pub const MAX_UPLOAD_RATE_LIMIT: u32 = i32::MAX as u32;
+
+    /// The largest `download_rate_limit` a profile may state, in bytes/sec:
+    /// the bound of [`ProfileConfig::MAX_UPLOAD_RATE_LIMIT`], for its reason.
+    pub const MAX_DOWNLOAD_RATE_LIMIT: u32 = i32::MAX as u32;
 
     /// The only directory a WireGuard `vpn_config` may live in.
     ///

@@ -29,6 +29,7 @@ fn both_adoption_adds_forbid_downloading() {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let engine = MockEngine::new();
     engine

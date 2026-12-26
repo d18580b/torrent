@@ -633,6 +633,7 @@ fn an_upload_mode_torrent_never_takes_a_piece_from_a_willing_seeder() {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
 
     // One payload per path, so each of A's torrents has exactly one peer and
@@ -1030,6 +1031,7 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let p = &profile.id;
 
@@ -1132,6 +1134,7 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let state = Arc::new(StateMap::new());
+        downloads::set_gate(&*engine, &state, p, downloads::Gate::Open);
         let metrics = Arc::new(RecordingSink::new());
         let resume =
             Arc::new(FsResumeStore::new(state_dir.path().join("resume")).with_batched_writes(None));
@@ -1169,8 +1172,8 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
                     flags_set: resume_flags_set(&profile),
                     flags_clear: resume_flags_clear(),
                 };
-                downloads::add_at_boot(&*b.engine, &b.state, &*torrent_store, p, hashes[i], params)
-                    .unwrap()
+                let intent = downloads::read_intent(&*torrent_store, p, &hashes[i]);
+                downloads::add_at_boot(&*b.engine, &b.state, p, hashes[i], params, intent).unwrap()
             })
             .collect()
     };
@@ -1333,6 +1336,7 @@ fn a_magnet_on_a_dht_host_profile_carries_the_discovery_guards() {
         allowed_tracker_domains: vec!["tracker.example".into()],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let s = Session::new(&support::local_seed_settings()).unwrap();
@@ -1424,6 +1428,7 @@ fn public_magnet_metadata_lifts_the_discovery_guards_and_private_keeps_them() {
         allowed_tracker_domains: vec![],
         allowed_tracker_urls: vec![],
         upload_rate_limit: None,
+        downloads: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let engine: Arc<dyn TorrentEngine> =
@@ -1889,6 +1894,7 @@ fn a_download_on_a_full_disk_resumes_when_space_returns() {
     let p = te::ProfileId::new("p");
     let clock = Arc::new(SkippingClock::default());
     let state = Arc::new(te::StateMap::new());
+    te::downloads::set_gate(&*engine, &state, &p, te::downloads::Gate::Open);
     let torrents = Arc::new(te::MemoryTorrentStore::new());
     let alerts = te::AlertLoopBuilder::new(
         Arc::new(te::ProfileSource::new(vec![(
@@ -1966,6 +1972,156 @@ fn a_download_on_a_full_disk_resumes_when_space_returns() {
     assert!(alerts.signal_shutdown(te::ShutdownReason::Test));
     alerts.join().expect("the alert loop");
     assert_eq!(phase(), Some(te::TorrentPhase::Seeding));
+    engine.close();
+}
+
+/// A download with a seeder that will give it everything takes nothing while
+/// its profile's downloads are held, and nothing while the profile is fenced,
+/// whatever the gate says; let go of both, it completes.
+///
+/// The fence is what the daemon's is to a session: the profile's torrents
+/// paused, one by one.
+#[test]
+#[ignore = "real libtorrent + disk; run with --ignored"]
+fn a_held_or_fenced_download_takes_nothing_from_a_willing_seeder() {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use torrentd_engine as te;
+    use torrentd_engine::downloads::Gate;
+    use torrentd_engine::downloads::Hold;
+    use torrentd_engine::TorrentEngine;
+    use torrentd_engine::TorrentStore;
+
+    let data = support::payload(0x27, FILE_LEN);
+    let torrent = support::single_file_torrent("held-F", &data, PIECE_LEN);
+    let ih = libtorrent_safe::info_hash_from_torrent(&torrent).unwrap();
+    let mut settings = support::local_seed_settings();
+    settings.close_redundant_connections = Some(false);
+
+    let seed_dir = tempfile::tempdir().unwrap();
+    std::fs::write(seed_dir.path().join("held-F"), &data).unwrap();
+    let seeder = || {
+        let session = Session::new(&settings).unwrap();
+        let params = AddParams::File {
+            bytes: torrent.clone(),
+            save_path: seed_dir.path().to_str().unwrap().to_owned(),
+            flags: TorrentFlags::SEED_MODE,
+            trackers: Vec::new(),
+        };
+        let handle = session.add_torrent(params).unwrap();
+        (session, handle)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(te::RealEngine::new(&settings).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let addr = loop {
+        let listening = engine.pop_alerts().into_iter().find_map(|a| match a {
+            Alert::ListenSucceeded { endpoint, .. } => endpoint.parse::<SocketAddr>().ok(),
+            _ => None,
+        });
+        if let Some(addr) = listening.filter(|a| a.port() != 0) {
+            break addr;
+        }
+        assert!(Instant::now() < deadline, "the session listens");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let p = te::ProfileId::new("p");
+    let state = Arc::new(te::StateMap::new());
+    let gate = |gate| te::downloads::set_gate(&*engine, &state, &p, gate);
+    let torrents = Arc::new(te::MemoryTorrentStore::new());
+    let alerts = te::AlertLoopBuilder::new(
+        Arc::new(te::ProfileSource::new(vec![(
+            p.clone(),
+            Arc::clone(&engine) as Arc<dyn te::TorrentEngine>,
+        )])),
+        Arc::clone(&state),
+        Arc::new(te::MemoryResumeStore::new()),
+        Arc::clone(&torrents) as Arc<dyn TorrentStore>,
+        Arc::new(te::NoopSink),
+        Arc::new(te::SystemClock),
+    )
+    .spawn();
+    gate(Gate::Held(Hold::LowSpace));
+    let h = te::downloads::add(
+        &*engine,
+        &state,
+        &*torrents,
+        &p,
+        ih,
+        AddParams::File {
+            bytes: torrent.clone(),
+            save_path: dir.path().to_str().unwrap().to_owned(),
+            flags: TorrentFlags::UPLOAD_MODE,
+            trackers: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let connected = |(session, handle): &(Session, te::TorrentHandle)| {
+        session.drain_alerts();
+        let connected = session.torrent_statuses().unwrap()[0].num_peers > 0;
+        if !connected {
+            session.connect_peer(*handle, addr).unwrap();
+        }
+        connected
+    };
+    // Two seconds with a seeder on offer throughout; returns whether it was
+    // ever connected. One seeder each time: a refused one waits a minute
+    // before it dials again.
+    let took_nothing = |what: &str| {
+        let seeder = seeder();
+        let mut seen = false;
+        for _ in 0..20 {
+            seen |= connected(&seeder);
+            let c = engine.download_counters(h).unwrap();
+            assert_eq!(c.total_payload_download, 0, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!dir.path().join("held-F").exists(), "{what}");
+        seen
+    };
+    // A phase follows the statuses the alert loop asks for every few seconds.
+    let reads = |phase: te::TorrentPhase| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while state.get(&ih).map(|st| st.phase) != Some(phase) {
+            assert!(
+                Instant::now() < deadline,
+                "it reads {phase:?}; {:?}",
+                state.get(&ih)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    reads(te::TorrentPhase::DiskFull);
+    assert!(took_nothing("held for space"), "the seeder was there");
+    gate(Gate::Held(Hold::DirMissing));
+    assert!(took_nothing("its directory missing"), "the seeder was");
+    reads(te::TorrentPhase::Incomplete);
+
+    engine.pause_torrent(h).unwrap();
+    gate(Gate::Open);
+    reads(te::TorrentPhase::Paused);
+    took_nothing("fenced, with the gate open");
+
+    engine.resume_torrent(h).unwrap();
+    let seeder = seeder();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while torrents.is_download(&p, &ih).unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "it completes; {:?}",
+            state.get(&ih)
+        );
+        connected(&seeder);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(std::fs::read(dir.path().join("held-F")).unwrap(), data);
+    assert!(alerts.signal_shutdown(te::ShutdownReason::Test));
+    alerts.join().expect("the alert loop");
     engine.close();
 }
 
