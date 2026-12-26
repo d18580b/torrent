@@ -4158,6 +4158,7 @@ dependencies = [
 name = "torrentctl"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "clap",
@@ -4169,6 +4170,7 @@ dependencies = [
  "http",
  "http-body",
  "insta",
+ "jsonwebtoken",
  "libc",
  "proptest",
  "rand 0.10.4",

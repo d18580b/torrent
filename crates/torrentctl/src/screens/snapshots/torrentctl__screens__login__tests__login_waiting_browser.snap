@@ -1,0 +1,23 @@
+---
+source: crates/torrentctl/src/screens/login.rs
+expression: screen_of(&state)
+---
+
+
+
+
+
+           ╭ torrentd ──────────────────────────────────────────────╮
+           │                   http://127.0.0.1:9                   │
+           │                                                        │
+           │finish signing in in your browser, or open              │
+           │http://127.0.0.1:41234/0badcafe                         │
+           │                                                        │
+           │               ⠋ waiting for you to finish              │
+           │                                                        │
+           │                       Esc cancel                       │
+           │                                                        │
+           │                                                        │
+           │                                                        │
+           │                                                        │
+           ╰────────────────────────────────────────────────────────╯

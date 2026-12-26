@@ -69,6 +69,9 @@ tokio = { workspace = true, features = ["test-util"] }
 proptest = { workspace = true }
 # The tests decode the metainfo the generated client sends to check its bytes.
 base64 = { workspace = true }
+# The mock OpenID Connect provider the e2e test signs in with.
+jsonwebtoken = { workspace = true }
+aws-lc-rs = { workspace = true }
 
 [lints]
 workspace = true

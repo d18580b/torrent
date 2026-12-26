@@ -339,8 +339,9 @@ relative `token_file`, from the flag or the config file, is resolved against
 the current directory. `TORRENTCTL_TOKEN` and a token file are trimmed, and a
 token from any source that is not visible ASCII (a space, a control or a
 non-ASCII character) is refused at startup. With no token, it
-asks for the operator password and holds the session token it gets in memory,
-revoking it however the client exits: a quit, the terminal closing
+asks for the operator password, or signs you in with the daemon's OpenID
+Connect provider where it has one (`Ctrl-O` in a browser, `Ctrl-D` with a code
+on another device), and holds the session token it gets in memory, revoking it however the client exits: a quit, the terminal closing
 (`SIGHUP`), `SIGINT` or `SIGTERM`, an error reading the terminal or drawing
 to it, the end of its input, or a panic. A sign-in still in flight is waited
 for and its token revoked too. Outside a quit, the revocation is given five
