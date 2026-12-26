@@ -7,10 +7,11 @@
 //! on loopback only. Ownership is checked by what the tests can observe — a
 //! buffer readable for its whole length, released through the shim's own
 //! free — and not by a sanitizer, so a double free or a leak goes undetected
-//! here. Those are caught by `mise run test-shim-asan`, which runs the same
-//! ownership cases in a C++ binary built with AddressSanitizer against an
-//! instrumented libtorrent (tests/asan/; build.rs says why this suite cannot
-//! be instrumented itself).
+//! here. Two tasks catch those, both against an AddressSanitizer-instrumented
+//! libtorrent (tests/asan/): `mise run test-rust-asan` runs this suite itself,
+//! instrumented, on nightly, and `mise run test-shim-asan` runs the ownership
+//! cases in a C++ binary, since stable rustc cannot link an instrumented shim
+//! (build.rs says why).
 //!
 //! One test binary, one module per area of the shim. The fixtures and
 //! helpers more than one module uses are imported here, so each module's
