@@ -39,6 +39,7 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use lift::pace_boot;
 pub(crate) use lift::resume_paced;
 #[cfg(test)]
 pub(crate) use lift::spawn_lift;

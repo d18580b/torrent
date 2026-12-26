@@ -20,8 +20,11 @@ use torrentd_engine::InfoHash;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::ProfileConfig;
 use torrentd_engine::ProfileId;
+use torrentd_engine::ResumeStore;
 use torrentd_engine::Settings;
+use torrentd_engine::StateMap;
 use torrentd_engine::TorrentEngine;
+use torrentd_engine::TorrentFlags;
 use torrentd_engine::TorrentHandle;
 
 use crate::profile_state::DesiredStates;
@@ -154,9 +157,12 @@ pub struct ProfileEntry {
     /// The gate of every paced resume running in this profile, a lift's and
     /// each resume-all's. See [`ProfileEntry::open_gate`].
     gates: Mutex<Vec<Weak<ResumeGate>>>,
-    /// The torrents a paced set-online paused and has not resumed yet, shared
-    /// by every profile ([`ProfileRegistry::with_holds`]).
+    /// The torrents the boot or a paced set-online paused and has not resumed
+    /// yet, shared by every profile ([`ProfileRegistry::with_holds`]).
     holds: Arc<PacedHolds>,
+    /// How a resumed torrent's resume data is saved before its hold is
+    /// released ([`ProfileRegistry::with_saves`]).
+    saves: Option<ResumeSaves>,
     /// Taken across a paced set-online's hold-and-pause of this profile
     /// ([`ProfileRegistry::hold_running`]) and across a hand resume and the
     /// release of its hold ([`ProfileEntry::resume_by_hand`]), so neither
@@ -166,6 +172,14 @@ pub struct ProfileEntry {
     /// or not, until a state update reports it. See
     /// [`ProfileEntry::note_running`].
     noted: Mutex<HashMap<TorrentHandle, bool>>,
+}
+
+/// Where a torrent's resume data is asked for and kept, for a release that
+/// waits until it is on disk ([`ProfileEntry::release_saved`]).
+#[derive(Clone, Debug)]
+struct ResumeSaves {
+    state: Arc<StateMap>,
+    store: Arc<dyn ResumeStore>,
 }
 
 /// What the operator paused while one paced resume runs: a pause of the whole
@@ -286,6 +300,7 @@ impl ProfileEntry {
             resuming: Mutex::new(None),
             gates: Mutex::new(Vec::new()),
             holds: Arc::new(PacedHolds::in_memory()),
+            saves: None,
             holding: Mutex::new(()),
             noted: Mutex::new(HashMap::new()),
         }
@@ -434,15 +449,50 @@ impl ProfileEntry {
     }
 
     /// Take `handles`, which are running again or were left out of a paced
-    /// resume for the operator's pause, out of what a paced set-online holds.
-    /// A no-op, writing nothing, for any it does not hold.
+    /// resume for the operator's pause, out of what the boot or a paced
+    /// set-online holds. A no-op, writing nothing, for any it does not hold.
+    ///
+    /// Each stays in the record on disk until its resume data, asked for here,
+    /// is saved ([`ProfileEntry::release_saved`]): what is saved may be the
+    /// pause, and released before, a crash would leave the torrent paused.
     pub fn release_holds(&self, handles: &[TorrentHandle]) {
-        if let Err(err) = self
-            .holds
-            .release(self.id(), handles.iter().map(|h| h.infohash))
-        {
+        let ihs = handles.iter().map(|h| h.infohash);
+        let Some(saves) = &self.saves else {
+            if let Err(err) = self.holds.release(self.id(), ihs) {
+                self.holds_unwritten(&err);
+            }
+            return;
+        };
+        self.holds.mark_resumed(self.id(), ihs, |ih| {
+            saves.state.queue_resume_save_now(ih);
+        });
+    }
+
+    /// Take out of the record on disk every torrent
+    /// [`ProfileEntry::release_holds`] released whose resume data is saved.
+    /// `false` where saves are still on their way, and it should be asked
+    /// again.
+    ///
+    /// One whose file could not be written stays in the record, so the next
+    /// boot still loads it unpaused. Blocking: it flushes the resume store.
+    pub fn release_saved(&self) -> bool {
+        let Some(saves) = &self.saves else {
+            return true;
+        };
+        // Read before the count, so each one's save is in it.
+        let mut resumed = self.holds.resumed(self.id());
+        if resumed.is_empty() {
+            return true;
+        }
+        if saves.state.pending_resume_count() > 0 {
+            return false;
+        }
+        saves.store.flush();
+        resumed.retain(|(ih, _)| !saves.state.get(ih).is_some_and(|st| st.resume_write_failed));
+        if let Err(err) = self.holds.release_resumed(self.id(), &resumed) {
             self.holds_unwritten(&err);
         }
+        true
     }
 
     /// Resume `h` by the operator's hand through `resume`, then, where
@@ -571,8 +621,8 @@ impl ProfileEntry {
         tracing::error!(
             profile_id = %self.id(),
             error.cause = %err,
-            "could not write the record of what a paced set-online holds; a torrent paused \
-             since may come back running at the next boot",
+            "could not write the record of what the boot or a paced set-online holds; a torrent \
+             paused since may come back running at the next boot",
         );
     }
 
@@ -878,7 +928,20 @@ impl ProfileRegistry {
         self
     }
 
-    /// What each profile's paced set-online holds.
+    /// Release what is resumed from the record of holds only once its resume
+    /// data, asked for through `state`, is durable in `store`. Without this a
+    /// release is written at once.
+    pub fn with_saves(mut self, state: Arc<StateMap>, store: Arc<dyn ResumeStore>) -> Self {
+        for e in &mut self.entries {
+            e.saves = Some(ResumeSaves {
+                state: Arc::clone(&state),
+                store: Arc::clone(&store),
+            });
+        }
+        self
+    }
+
+    /// What the boot, and each profile's paced set-online, holds.
     pub fn holds(&self) -> &PacedHolds {
         &self.holds
     }
@@ -1061,6 +1124,95 @@ impl ProfileRegistry {
             }
         }
         Ok(paced)
+    }
+
+    /// Pause every session the operator does not hold offline, before the boot
+    /// scans add a torrent to it, so none announces as it is added:
+    /// `fence::pace_boot` resumes them once both scans have run.
+    ///
+    /// A session that refuses is left running: what the scans add to it
+    /// announces at once, and the rest is still paced.
+    pub fn pause_for_boot(&self) {
+        for e in self.entries.iter().filter(|e| !self.held_offline(e.id())) {
+            if let Err(err) = e.engine.pause_session() {
+                tracing::warn!(
+                    profile_id = %e.id(),
+                    error.cause = %err,
+                    "could not pause the profile's session for the boot scans; its torrents \
+                     announce as they are loaded rather than in paced batches",
+                );
+            }
+        }
+    }
+
+    /// Before the session [`ProfileRegistry::pause_for_boot`] paused resumes:
+    /// record, then pause, every torrent in `e` that the resume would start,
+    /// and return them for the caller to resume a batch at a time.
+    ///
+    /// As [`ProfileRegistry::hold_running`] does for a set-online, but from
+    /// the session's own word on what is paused: no state update has reached
+    /// the state map yet, so there every torrent reads as running, one the
+    /// operator paused included. A kill-switch lift still resuming what a
+    /// fence paused mid-scan is taken over, and what it was to resume is
+    /// returned with the rest.
+    ///
+    /// The record becomes these, and what it held before that `keep` still
+    /// wants: a torrent held by an earlier run that this boot could not load.
+    /// Where the session cannot be listed or the record cannot be written,
+    /// nothing is paused, and the torrents start with the session: a daemon
+    /// seeding in one burst rather than not at all.
+    pub fn hold_loaded(
+        &self,
+        e: &ProfileEntry,
+        keep: impl Fn(&InfoHash) -> bool,
+    ) -> Vec<TorrentHandle> {
+        let _holding = e.holding.lock();
+        // Before the listing: what the run resumes from here on, a batch
+        // already going out at most, is one of these.
+        let mut paced = e.take_resume().unwrap_or_default();
+        let running: Vec<TorrentHandle> = match e.engine.torrent_statuses() {
+            Ok(statuses) => statuses
+                .into_iter()
+                .filter(|s| {
+                    !TorrentFlags::from_bits_truncate(s.flags).contains(TorrentFlags::PAUSED)
+                })
+                .map(|s| s.handle)
+                .collect(),
+            Err(err) => {
+                tracing::warn!(
+                    profile_id = %e.id(),
+                    error.cause = %err,
+                    "could not list the profile's torrents to pace their first announces; they \
+                     all start at once",
+                );
+                return paced;
+            }
+        };
+        let mut seen: HashSet<TorrentHandle> = paced.iter().copied().collect();
+        paced.extend(running.iter().filter(|h| seen.insert(**h)));
+        let kept = self.holds.held(e.id()).into_iter().filter(keep);
+        let held = paced.iter().map(|h| h.infohash).chain(kept);
+        if let Err(err) = self.holds.replace(e.id(), held) {
+            tracing::warn!(
+                profile_id = %e.id(),
+                torrent_count = running.len(),
+                error.cause = %err,
+                "could not record the torrents the boot is to pace; they all start at once",
+            );
+            return paced;
+        }
+        for &h in &running {
+            if let Err(err) = e.engine.pause_torrent(h) {
+                tracing::warn!(
+                    profile_id = %e.id(),
+                    infohash = %h.infohash,
+                    error.cause = %err,
+                    "could not pause a torrent before the boot starts the profile; it starts \
+                     with the session rather than in its paced batch",
+                );
+            }
+        }
+        paced
     }
 
     /// Stop the paced resume still running in `e` as it goes offline, and

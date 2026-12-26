@@ -593,8 +593,8 @@ pub async fn boot(
         }
         states
     };
-    // The torrents a paced set-online paused and had not resumed when the
-    // daemon stopped: the resume scan loads them unpaused.
+    // The torrents a boot or a paced set-online paused and had not resumed
+    // when the daemon stopped: the resume scan loads them unpaused.
     let paced_holds = {
         let path = cfg
             .profile_state_path()
@@ -604,13 +604,13 @@ pub async fn boot(
             crate::profile_state::PacedHolds::load(path)
         })
         .await
-        .context("read the record of what paced set-onlines hold")?;
+        .context("read the record of what the boot and paced set-onlines hold")?;
         if let Some(why) = unreadable {
             error!(
                 path = %shown,
                 error.cause = %why,
-                "the record of the torrents a paced set-online paused could not be read; any it \
-                 named come back paused, and POST /v1/profiles/{{id}}/resume-all resumes them",
+                "the record of the torrents a boot or a paced set-online paused could not be read; \
+                 any it named come back paused, and POST /v1/profiles/{{id}}/resume-all resumes them",
             );
         }
         holds
@@ -670,7 +670,8 @@ pub async fn boot(
         ProfileRegistry::new(profile_entries)
             .with_failed(failed_profiles)
             .with_states(desired_states)
-            .with_holds(paced_holds),
+            .with_holds(paced_holds)
+            .with_saves(state.clone(), resume_store.clone()),
     );
     profile_registry.export_offline(&*metrics);
     // Kept as itself too: the scans below hold each session's alerts on it
@@ -906,6 +907,12 @@ pub async fn boot(
     .await?;
     boot_progress.advance();
 
+    // Paused through both scans, so no torrent announces as it is added: at
+    // tens of thousands a session that is a burst its trackers see as a
+    // flood, UDP ones above all, which libtorrent queues behind nothing.
+    // `pace_boot` below starts them a batch at a time.
+    profile_registry.pause_for_boot();
+
     // The two boot scans, resume files first: a torrent with resume data is
     // loaded from it, and the torrent-dir scan adds only what no resume file
     // covered: a `.torrent`, else a magnet's recorded URI.
@@ -1035,6 +1042,25 @@ pub async fn boot(
     // sessions are loaded and the verify queue restored.
     if let Some(pool) = pool.as_ref() {
         pool.reconcile_owners_at_boot(&state, &registry, &*metrics);
+    }
+
+    // What the scans loaded starts here, 100 torrents a second in each
+    // profile, from tasks that go on after the boot: the API and the alert
+    // loop do not wait for the last batch. A hold an earlier run left on a
+    // torrent these scans did not load stands while the registry still
+    // assigns it to the profile, unless it waits for a check slot, whose own
+    // record holds it.
+    {
+        let (profiles, metrics) = (profile_registry.clone(), metrics.clone());
+        let (registry, checks) = (registry.clone(), checks.clone());
+        crate::startup::tasks::spawn_blocking(move || {
+            crate::fence::pace_boot(&profiles, &metrics, |id, ih| {
+                registry.lookup(ih).as_ref() == Some(id) && !checks.holds().holds(id, ih)
+            });
+        })
+        .instrument(tracing::info_span!(parent: &startup, "startup.pace"))
+        .await
+        .context("start the torrents the boot scans loaded")?;
     }
 
     // Alert loop.

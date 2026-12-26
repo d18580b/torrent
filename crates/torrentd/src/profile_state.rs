@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
@@ -189,20 +190,20 @@ impl DesiredStates {
 /// The holds file's name in the state directory, beside [`PROFILE_STATE_FILE`].
 pub const PACED_HOLDS_FILE: &str = "paced_holds.json";
 
-/// The torrents each profile's paced set-online paused itself, and has not
-/// resumed yet.
+/// The torrents the boot, or a profile's paced set-online, paused itself, and
+/// has not resumed yet.
 ///
-/// Setting an offline profile online resumes its torrents a batch at a time
-/// (`fence::OnlinePace`): every torrent that was running is paused
-/// before the session resumes, then resumed in batches. Those pauses are
-/// saved in resume data like any other, and the boot does not clear a saved
-/// pause, since it cannot tell an operator's from this one. This record is
-/// how it tells: it is written before the pauses, and the boot loads every
-/// torrent it names unpaused (`startup`), as it was before the profile went
-/// offline.
+/// Both resume a profile's torrents a batch at a time (`fence::pace_boot`,
+/// `fence::OnlinePace`): every torrent that was running is paused before the
+/// session resumes, then resumed in batches. Those pauses are saved in resume
+/// data like any other, and the boot does not clear a saved pause, since it
+/// cannot tell an operator's from this one. This record is how it tells: it is
+/// written before the pauses, and the boot loads every torrent it names
+/// unpaused (`startup`), as it was before.
 ///
-/// An entry leaves the record once its torrent is running again or once the
-/// operator pauses it ([`crate::profile_registry::ProfileEntry::exclude_from_resumes`]
+/// An entry leaves the record once its torrent is running again and its resume
+/// data says so ([`PacedHolds::mark_resumed`]), or once the operator pauses it
+/// ([`crate::profile_registry::ProfileEntry::exclude_from_resumes`]
 /// and `halt_resumes`), so the boot never restarts what the operator paused.
 /// The file is `<state_dir>/paced_holds.json`, rewritten whole through
 /// [`write_atomic`] on each change, and only when the record changes.
@@ -210,8 +211,38 @@ pub const PACED_HOLDS_FILE: &str = "paced_holds.json";
 pub struct PacedHolds {
     /// `None` in tests that do not persist.
     path: Option<PathBuf>,
-    /// Profile id to the info-hashes held, as lowercase hex.
-    held: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    held: Mutex<Held>,
+}
+
+/// What each profile holds: its id to info-hashes, as lowercase hex.
+type HeldByProfile = BTreeMap<String, BTreeSet<String>>;
+
+/// [`PacedHolds`]' record, under its lock.
+#[derive(Debug, Default)]
+struct Held {
+    /// What the file says.
+    record: HeldByProfile,
+    /// The entries whose torrent runs again and whose resume data may still
+    /// say paused, each with the number of the mark that said so. In memory
+    /// only: a boot loads them unpaused like the rest of the record.
+    resumed: HashMap<(ProfileId, InfoHash), u64>,
+    /// How many times anything was marked, the last mark's number.
+    marks: u64,
+}
+
+impl Held {
+    fn new(record: HeldByProfile) -> Self {
+        Self {
+            record,
+            ..Self::default()
+        }
+    }
+
+    fn holds(&self, id: &ProfileId, ih: &InfoHash) -> bool {
+        self.record
+            .get(id.as_str())
+            .is_some_and(|set| set.contains(&ih.to_hex()))
+    }
 }
 
 impl PacedHolds {
@@ -231,7 +262,7 @@ impl PacedHolds {
         (
             Self {
                 path: Some(path),
-                held: Mutex::new(held),
+                held: Mutex::new(Held::new(held)),
             },
             unreadable,
         )
@@ -241,14 +272,15 @@ impl PacedHolds {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            held: Mutex::new(BTreeMap::new()),
+            held: Mutex::default(),
         }
     }
 
-    /// What `id` holds.
+    /// What `id` holds, those marked resumed included.
     pub fn held(&self, id: &ProfileId) -> HashSet<InfoHash> {
         self.held
             .lock()
+            .record
             .get(id.as_str())
             .into_iter()
             .flatten()
@@ -256,24 +288,99 @@ impl PacedHolds {
             .collect()
     }
 
-    /// Whether `id` holds `ih`.
+    /// Whether `id` holds `ih` paused still: held, and not marked resumed.
     pub fn holds(&self, id: &ProfileId, ih: &InfoHash) -> bool {
-        self.held
-            .lock()
-            .get(id.as_str())
-            .is_some_and(|set| set.contains(&ih.to_hex()))
+        let held = self.held.lock();
+        held.holds(id, ih) && !held.resumed.contains_key(&(id.clone(), *ih))
     }
 
     /// Add `ihs` to what `id` holds, durably, before the caller pauses them.
     pub fn hold(&self, id: &ProfileId, ihs: impl IntoIterator<Item = InfoHash>) -> io::Result<()> {
-        self.edit(|held| {
-            let set = held.entry(id.as_str().to_owned()).or_default();
+        let ihs: Vec<InfoHash> = ihs.into_iter().collect();
+        let mut held = self.held.lock();
+        self.edit(&mut held, |record| {
+            let set = record.entry(id.as_str().to_owned()).or_default();
             let mut changed = false;
-            for ih in ihs {
+            for ih in &ihs {
                 changed |= set.insert(ih.to_hex());
             }
             changed
-        })
+        })?;
+        // About to be paused again, so a save its last resume waits on no
+        // longer releases it.
+        for ih in ihs {
+            held.resumed.remove(&(id.clone(), ih));
+        }
+        Ok(())
+    }
+
+    /// Make `ihs` all that `id` holds, durably, before the caller pauses them.
+    pub fn replace(
+        &self,
+        id: &ProfileId,
+        ihs: impl IntoIterator<Item = InfoHash>,
+    ) -> io::Result<()> {
+        let next: BTreeSet<String> = ihs.into_iter().map(|ih| ih.to_hex()).collect();
+        let mut held = self.held.lock();
+        self.edit(&mut held, |record| {
+            let before = if next.is_empty() {
+                record.remove(id.as_str())
+            } else {
+                record.insert(id.as_str().to_owned(), next.clone())
+            };
+            before.unwrap_or_default() != next
+        })?;
+        held.resumed.retain(|(p, _), _| p != id);
+        Ok(())
+    }
+
+    /// Mark those of `ihs` that `id` holds as running again, returning them.
+    ///
+    /// They stay in the record, since their resume data may still say paused:
+    /// `save` asks for each to be saved, and [`PacedHolds::release_resumed`]
+    /// releases them once that is on disk. Released before, a crash in between
+    /// would leave them paused for good. `save` runs under the record's lock,
+    /// so no reader of [`PacedHolds::resumed`] sees a mark whose save is not
+    /// asked for yet.
+    pub fn mark_resumed(
+        &self,
+        id: &ProfileId,
+        ihs: impl IntoIterator<Item = InfoHash>,
+        mut save: impl FnMut(InfoHash),
+    ) -> Vec<InfoHash> {
+        let mut held = self.held.lock();
+        let marked: Vec<InfoHash> = ihs.into_iter().filter(|ih| held.holds(id, ih)).collect();
+        held.marks += 1;
+        let mark = held.marks;
+        for ih in &marked {
+            held.resumed.insert((id.clone(), *ih), mark);
+            save(*ih);
+        }
+        marked
+    }
+
+    /// What `id` holds that is marked resumed, each with its mark.
+    pub fn resumed(&self, id: &ProfileId) -> Vec<(InfoHash, u64)> {
+        self.held
+            .lock()
+            .resumed
+            .iter()
+            .filter(|((p, _), _)| p == id)
+            .map(|((_, ih), mark)| (*ih, *mark))
+            .collect()
+    }
+
+    /// Take out of the record, durably, each of `saved` that still carries the
+    /// mark it is given with: one held again, or resumed again, since then is
+    /// left to the save that follows.
+    pub fn release_resumed(&self, id: &ProfileId, saved: &[(InfoHash, u64)]) -> io::Result<()> {
+        let mut held = self.held.lock();
+        let current: Vec<InfoHash> = saved
+            .iter()
+            .filter(|(ih, mark)| held.resumed.get(&(id.clone(), *ih)) == Some(mark))
+            .map(|(ih, _)| *ih)
+            .collect();
+        self.release_locked(&mut held, id, &current)
     }
 
     /// Take `ihs` out of what `id` holds, durably.
@@ -282,8 +389,13 @@ impl PacedHolds {
         id: &ProfileId,
         ihs: impl IntoIterator<Item = InfoHash>,
     ) -> io::Result<()> {
-        self.edit(|held| {
-            let Some(set) = held.get_mut(id.as_str()) else {
+        let ihs: Vec<InfoHash> = ihs.into_iter().collect();
+        self.release_locked(&mut self.held.lock(), id, &ihs)
+    }
+
+    fn release_locked(&self, held: &mut Held, id: &ProfileId, ihs: &[InfoHash]) -> io::Result<()> {
+        self.edit(held, |record| {
+            let Some(set) = record.get_mut(id.as_str()) else {
                 return false;
             };
             let mut changed = false;
@@ -291,25 +403,33 @@ impl PacedHolds {
                 changed |= set.remove(&ih.to_hex());
             }
             if set.is_empty() {
-                held.remove(id.as_str());
+                record.remove(id.as_str());
             }
             changed
-        })
+        })?;
+        for ih in ihs {
+            held.resumed.remove(&(id.clone(), *ih));
+        }
+        Ok(())
     }
 
     /// Take everything `id` holds out of the record, durably.
     pub fn release_all(&self, id: &ProfileId) -> io::Result<()> {
-        self.edit(|held| held.remove(id.as_str()).is_some())
+        let mut held = self.held.lock();
+        self.edit(&mut held, |record| record.remove(id.as_str()).is_some())?;
+        held.resumed.retain(|(p, _), _| p != id);
+        Ok(())
     }
 
-    /// Apply `edit`, which says whether it changed anything, and write the
-    /// record when it did. On a write error the record is left as it was.
+    /// Apply `edit`, which says whether it changed anything, to `held`'s
+    /// record, and write it when it did. On a write error the record is left
+    /// as it was.
     fn edit(
         &self,
-        edit: impl FnOnce(&mut BTreeMap<String, BTreeSet<String>>) -> bool,
+        held: &mut Held,
+        edit: impl FnOnce(&mut HeldByProfile) -> bool,
     ) -> io::Result<()> {
-        let mut held = self.held.lock();
-        let mut next = held.clone();
+        let mut next = held.record.clone();
         if !edit(&mut next) {
             return Ok(());
         }
@@ -317,7 +437,7 @@ impl PacedHolds {
             let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
             write_atomic(path, &bytes)?;
         }
-        *held = next;
+        held.record = next;
         Ok(())
     }
 }
@@ -453,5 +573,58 @@ mod tests {
         assert!(holds.held(&id("a")).is_empty());
         // Nothing to change writes nothing, so it cannot fail.
         holds.release(&id("a"), [InfoHash([1; 20])]).unwrap();
+    }
+
+    /// An entry marked resumed no longer holds its torrent, but stays in the
+    /// file until the save its resume asked for is on disk; one held or
+    /// resumed again meanwhile is not released by the earlier save.
+    #[test]
+    fn a_resumed_hold_stays_recorded_until_its_own_save_releases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PACED_HOLDS_FILE);
+        let (holds, _) = PacedHolds::load(path.clone());
+        let on_disk = || PacedHolds::load(path.clone()).0.held(&id("a"));
+        let ih = |b: u8| InfoHash([b; 20]);
+        holds.hold(&id("a"), [ih(1), ih(2), ih(3)]).unwrap();
+        assert_eq!(
+            holds.mark_resumed(&id("a"), [ih(1), ih(2), ih(3), ih(4)], |_| ()),
+            [ih(1), ih(2), ih(3)],
+            "only what is held is marked"
+        );
+        assert!(!holds.holds(&id("a"), &ih(1)));
+        assert_eq!(on_disk(), HashSet::from([ih(1), ih(2), ih(3)]));
+
+        let saved = holds.resumed(&id("a"));
+        assert_eq!(saved.len(), 3);
+        holds.hold(&id("a"), [ih(2)]).unwrap();
+        assert!(holds.holds(&id("a"), &ih(2)), "held again");
+        holds.mark_resumed(&id("a"), [ih(3)], |_| ());
+        holds.release_resumed(&id("a"), &saved).unwrap();
+        assert_eq!(on_disk(), HashSet::from([ih(2), ih(3)]));
+
+        let saved = holds.resumed(&id("a"));
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        holds.release_resumed(&id("a"), &saved).unwrap();
+        assert_eq!(on_disk(), HashSet::from([ih(2)]));
+    }
+
+    /// Replacing what a profile holds drops what is no longer named, marks
+    /// included, and leaves the other profiles' alone.
+    #[test]
+    fn replacing_a_profiles_holds_drops_the_rest_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PACED_HOLDS_FILE);
+        let (holds, _) = PacedHolds::load(path.clone());
+        let ih = |b: u8| InfoHash([b; 20]);
+        holds.hold(&id("a"), [ih(1), ih(2)]).unwrap();
+        holds.hold(&id("b"), [ih(9)]).unwrap();
+        holds.mark_resumed(&id("a"), [ih(2)], |_| ());
+        holds.replace(&id("a"), [ih(2), ih(3)]).unwrap();
+        assert!(holds.holds(&id("a"), &ih(2)), "the mark went with it");
+        let reloaded = PacedHolds::load(path.clone()).0;
+        assert_eq!(reloaded.held(&id("a")), HashSet::from([ih(2), ih(3)]));
+        assert_eq!(reloaded.held(&id("b")), HashSet::from([ih(9)]));
+        holds.replace(&id("a"), []).unwrap();
+        assert!(PacedHolds::load(path).0.held(&id("a")).is_empty());
     }
 }

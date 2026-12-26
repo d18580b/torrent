@@ -2,8 +2,9 @@
 //!
 //! The reannounce after a port forward rebinds a session
 //! (`port_forward_monitor`), and every bulk resume (`vpn_monitor`'s fence
-//! lift, the profile online endpoint), hand their torrents to the session a
-//! batch at a time through one [`Pacer`] each.
+//! lift, the profile online endpoint, the boot's start of what its scans
+//! loaded), hand their torrents to the session a batch at a time through one
+//! [`Pacer`] each.
 
 use std::time::Duration;
 
@@ -12,13 +13,14 @@ use torrentd_engine::TorrentHandle;
 
 /// How many torrents a bulk operation that makes them announce hands to the
 /// session at once: the reannounce after a port change, and every bulk
-/// resume (see [`Pacer`]).
+/// resume, the boot's included (see [`Pacer`]).
 ///
 /// A rebind used to reannounce every torrent in the profile in one burst. At
 /// the scale this daemon runs — tens of thousands of torrents per session —
 /// that is tens of thousands of announces handed to the session in the same
 /// instant, which the trackers see as a flood from one address and which
-/// queues behind `max_concurrent_http_announces` anyway. Each of those
+/// queues behind `max_concurrent_http_announces` anyway, or, over UDP, behind
+/// nothing: libtorrent sends every UDP announce at once. Each of those
 /// announces also raises a tracker alert, and a burst of them overflows the
 /// session's alert queue. Paced at `REANNOUNCE_BATCH` per
 /// [`REANNOUNCE_PACE`], 10 000 torrents are all reannounced within 100

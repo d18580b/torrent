@@ -5,6 +5,7 @@
 //! The trackers are scripted and on loopback. Each records every announce it
 //! was sent, and a test can change what it answers while the daemon runs.
 
+use std::collections::BTreeSet;
 use std::net::TcpListener;
 use std::net::UdpSocket;
 use std::sync::atomic::AtomicBool;
@@ -905,4 +906,166 @@ fn a_boot_s_http_announces_are_held_to_the_concurrency_bound() {
     assert_eq!(announced, hashes);
     assert_eq!(tracker.peak(), BOUND, "announces in flight at once");
     daemon.stop();
+}
+
+/// How many torrents a boot has go out in one batch, and how long apart two
+/// batches are (`torrentd::pacing`'s `REANNOUNCE_BATCH` and
+/// `REANNOUNCE_PACE`), as `docs/running.md` states them.
+const BOOT_BATCH: usize = 100;
+const BOOT_PACE: Duration = Duration::from_secs(1);
+
+impl Daemon {
+    /// Seed `n` torrents named from `prefix` on `announce`, each announced and
+    /// past its first check, so the next boot loads every one running.
+    ///
+    /// Until the record of held adds lets a torrent go, a restart loads it
+    /// paused and queues its check again, so it would announce at the check
+    /// queue's pace rather than the boot's. Each is resumed by hand, which
+    /// starts its check at once rather than four a second.
+    fn seed_settled(&self, prefix: &str, n: usize, announce: &str) -> BTreeSet<String> {
+        let hashes: BTreeSet<String> = (0..n)
+            .map(|i| self.seed(&format!("{prefix}{i}"), announce))
+            .collect();
+        for ih in &hashes {
+            let path = format!("/v1/torrents/{ih}/resume");
+            // 404 until the add's alert is handled.
+            poll(&path, Duration::from_secs(20), || {
+                let (code, body) = http(&self.addr, "POST", &path, None);
+                assert!(matches!(code, 204 | 404), "{code} {body}");
+                (code == 204).then_some(())
+            });
+        }
+        self.wait_unrecorded("check_holds.json", &hashes);
+        poll("every first announce", Duration::from_secs(60), || {
+            (self.tracker_alerts("reply") >= n as f64).then_some(())
+        });
+        hashes
+    }
+
+    /// Wait until the state directory's `record` names none of `hashes`.
+    fn wait_unrecorded(&self, record: &str, hashes: &BTreeSet<String>) {
+        let path = self.dir.path().join(record);
+        poll(
+            &format!("{record} to clear"),
+            Duration::from_secs(120),
+            || {
+                let record = std::fs::read_to_string(&path).unwrap_or_default();
+                (!hashes.iter().any(|ih| record.contains(ih.as_str()))).then_some(())
+            },
+        );
+    }
+
+    /// Kill the daemon where it stands, as a crash would.
+    fn crash(&mut self) {
+        drop(self.running.take().expect("running"));
+    }
+}
+
+/// The first `started` announce of each torrent in `announces`, in order.
+fn first_started(announces: &[Announce]) -> Vec<Announce> {
+    let mut seen = BTreeSet::new();
+    announces
+        .iter()
+        .filter(|a| a.event == "started" && seen.insert(a.infohash.clone()))
+        .cloned()
+        .collect()
+}
+
+/// The bound on a boot's announces, over UDP, which libtorrent queues behind
+/// nothing: a batch of [`BOOT_BATCH`] torrents each [`BOOT_PACE`], and every
+/// torrent announced.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_boot_s_udp_announces_are_paced() {
+    const TORRENTS: usize = 250;
+    let tracker = UdpTracker::new(None);
+    let mut daemon = Daemon::spawn("");
+    let hashes = daemon.seed_settled("udp-boot", TORRENTS, &tracker.url());
+    daemon.stop();
+
+    let before = tracker.announces().len();
+    daemon.start();
+    let started = poll(
+        "every announce of the boot",
+        Duration::from_secs(60),
+        || {
+            let started = first_started(&tracker.announces()[before..]);
+            (started.len() == TORRENTS).then_some(started)
+        },
+    );
+    let announced: BTreeSet<String> = started.iter().map(|a| a.infohash.clone()).collect();
+    assert_eq!(announced, hashes);
+    // Half a pace, so a batch that goes out late still leaves the one after it
+    // outside the window.
+    let burst = started
+        .iter()
+        .map(|from| {
+            started
+                .iter()
+                .filter(|a| a.at >= from.at && a.at - from.at < BOOT_PACE / 2)
+                .count()
+        })
+        .max()
+        .unwrap();
+    let took = started[TORRENTS - 1].at - started[0].at;
+    println!("{TORRENTS} announces in {took:?}, at most {burst} within half a pace");
+    assert!(
+        burst <= BOOT_BATCH,
+        "{burst} announces within half a pace, of {TORRENTS} in {took:?}"
+    );
+    daemon.stop();
+}
+
+/// The boot pauses each torrent until its batch, and a daemon stopped before
+/// that saves the pause. However it stops part-way, and once the boot is done
+/// with a torrent too, the next boot starts every torrent that was running,
+/// and leaves paused the one the operator had paused.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_boot_cut_short_leaves_no_torrent_paused() {
+    const TORRENTS: usize = 250;
+    let tracker = UdpTracker::new(None);
+    let mut daemon = Daemon::spawn("");
+    let mut hashes = daemon.seed_settled("cut", TORRENTS, &tracker.url());
+    let paused = hashes.pop_first().unwrap();
+    let path = format!("/v1/torrents/{paused}/pause");
+    let (code, body) = http(&daemon.addr, "POST", &path, None);
+    assert_eq!(code, 204, "{body}");
+    daemon.stop();
+
+    // Boot until the first batch is out and others are not, `cut` it there,
+    // and return what it had announced.
+    let part_way = |daemon: &mut Daemon, cut: fn(&mut Daemon)| {
+        let before = tracker.announces().len();
+        daemon.start();
+        poll("the first batch", Duration::from_secs(60), || {
+            (tracker.announces().len() > before).then_some(())
+        });
+        let started = first_started(&tracker.announces()[before..]);
+        assert!(started.len() < hashes.len(), "cut short: {}", started.len());
+        cut(daemon);
+    };
+    // A clean stop saves each pause; the crash after it leaves them as saved.
+    part_way(&mut daemon, Daemon::stop);
+    part_way(&mut daemon, Daemon::crash);
+
+    // Every torrent runs again, and once the record lets go of them their
+    // resume data says so: a crash then leaves none paused either.
+    for boot in ["after the crash", "after the record cleared"] {
+        let before = tracker.announces().len();
+        daemon.start();
+        let started = poll(boot, Duration::from_secs(60), || {
+            let started = first_started(&tracker.announces()[before..]);
+            (started.len() >= hashes.len()).then_some(started)
+        });
+        let announced: BTreeSet<String> = started.into_iter().map(|a| a.infohash).collect();
+        assert_eq!(announced, hashes, "{boot}");
+        assert_eq!(
+            torrent_phase(&daemon.addr, &paused).as_deref(),
+            Some("paused"),
+            "{boot}: the operator's pause is kept"
+        );
+        daemon.wait_unrecorded("paced_holds.json", &hashes);
+        daemon.crash();
+    }
 }

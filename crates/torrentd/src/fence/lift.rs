@@ -1,5 +1,5 @@
-//! Lifting a pause a batch at a time: every bulk resume, a fence's lift or a
-//! profile set online, goes through [`resume_paced`].
+//! Lifting a pause a batch at a time: every bulk resume, a fence's lift, a
+//! profile set online or a boot, goes through [`resume_paced`].
 
 use std::sync::atomic;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use torrentd_engine::MetricsSink;
 use torrentd_engine::ProfileId;
 use torrentd_engine::StateMap;
 use torrentd_engine::TorrentHandle;
+use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
@@ -34,6 +35,8 @@ pub(crate) enum Lift {
     /// The operator's offline, by setting the profile online or by
     /// online-all ([`OnlinePace`]).
     Offline,
+    /// The boot's own, over what its scans loaded ([`pace_boot`]).
+    Boot,
 }
 
 impl Lift {
@@ -42,6 +45,7 @@ impl Lift {
             Self::KillSwitch => "kill_switch",
             Self::SetOnline => "set_online",
             Self::Offline => "offline",
+            Self::Boot => "boot",
         }
     }
 }
@@ -76,6 +80,59 @@ impl crate::profile_registry::OnlinePacing for OnlinePace<'_> {
     }
 }
 
+/// Start every profile the boot scans filled, its torrents a batch at a time
+/// through [`spawn_lift`], so a boot's announces, UDP ones included, go out
+/// [`REANNOUNCE_BATCH`](crate::pacing::REANNOUNCE_BATCH) a second in each
+/// profile rather than all at once.
+///
+/// The sessions were paused before the scans
+/// ([`ProfileRegistry::pause_for_boot`]), so nothing has announced yet. Each
+/// torrent that is to run is recorded and paused
+/// ([`ProfileRegistry::hold_loaded`]) before its session resumes, so the boot
+/// returns at once and a daemon that stops before the last batch loads the
+/// rest unpaused. `keep` says whether an earlier run's hold on a torrent this
+/// boot did not load still stands. A profile held offline is left paused, and
+/// what is held in it with it: setting it online paces it.
+///
+/// A profile fenced by now has its session resumed too, since the fence's
+/// pause is on each torrent: its run stops at once, and the fence's lift
+/// resumes them.
+///
+/// Must be called inside the runtime, on its blocking pool.
+pub(crate) fn pace_boot(
+    profiles: &Arc<ProfileRegistry>,
+    metrics: &Arc<PromSink>,
+    keep: impl Fn(&ProfileId, &torrentd_engine::InfoHash) -> bool,
+) {
+    for entry in profiles.iter() {
+        let id = entry.id();
+        if profiles.held_offline(id) {
+            continue;
+        }
+        let paced = profiles.hold_loaded(entry, |ih| keep(id, ih));
+        if let Err(err) = entry.engine.resume_session() {
+            error!(
+                target: "torrentd::vpn_monitor",
+                profile_id = %id,
+                error.cause = %err,
+                "could not start the profile's session after the boot scans; it stays off the \
+                 network until it is set offline and online again, or the daemon restarts",
+            );
+            continue;
+        }
+        if paced.is_empty() {
+            continue;
+        }
+        info!(
+            target: "torrentd::vpn_monitor",
+            profile_id = %id,
+            torrent_count = paced.len(),
+            "boot scans done; starting the profile's torrents a batch at a time",
+        );
+        spawn_lift(profiles, metrics, entry, paced, Lift::Boot);
+    }
+}
+
 /// Resume `handles`, the torrents a fence or a profile's offline paused in
 /// `entry`, from a task on the runtime through [`resume_paced`]: a batch per
 /// [`REANNOUNCE_PACE`], since each one resumed sends its trackers a `started`
@@ -91,7 +148,9 @@ impl crate::profile_registry::OnlinePacing for OnlinePace<'_> {
 /// [`ProfileEntry::exclude_from_resumes`]). What it resumed, or left out for
 /// the operator's pause, is then released from what a paced set-online holds,
 /// if the run is still the profile's ([`ProfileEntry::end_resume`]); what it
-/// did not reach, or refused, stays held. Must
+/// did not reach, or refused, stays held. The task then waits for the resume
+/// data of what it released to be saved, and only then takes them out of the
+/// record on disk ([`ProfileEntry::release_saved`]). Must
 /// be called inside the runtime: every caller runs on its blocking pool.
 pub(crate) fn spawn_lift(
     profiles: &Arc<ProfileRegistry>,
@@ -138,6 +197,21 @@ pub(crate) fn spawn_run(
                 run.gate().clone(),
                 metrics,
                 |h, err| {
+                    // Removed before its batch came: nothing is left paused,
+                    // so nothing is left held.
+                    if let torrentd_engine::EngineError::Safe(
+                        libtorrent_safe::Error::TorrentNotFound(_),
+                    ) = err
+                    {
+                        debug!(
+                            target: "torrentd::vpn_monitor",
+                            profile_id = %id,
+                            lift = lift.as_str(),
+                            infohash = %h.infohash,
+                            "a torrent was removed before its paced resume reached it",
+                        );
+                        return;
+                    }
                     failed.insert(h);
                     error!(
                         target: "torrentd::vpn_monitor",
@@ -187,6 +261,22 @@ pub(crate) fn spawn_run(
                 "finished resuming the torrents of a lifted fence; any not reached were stopped \
                  by a fence, a newer lift or a pause of the profile that landed first",
             );
+            loop {
+                let (profiles, id) = (profiles.clone(), id.clone());
+                let released = crate::startup::tasks::spawn_blocking(move || {
+                    profiles
+                        .resolve(&id)
+                        .active()
+                        .is_none_or(ProfileEntry::release_saved)
+                });
+                match released.await {
+                    Ok(true) => break,
+                    Ok(false) => tokio::time::sleep(REANNOUNCE_PACE).await,
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    // Only a runtime shutting down cancels a blocking task.
+                    Err(_) => break,
+                }
+            }
             resumed
         },
     )
@@ -425,4 +515,273 @@ pub(super) fn resume_batch(
          and stopped",
     );
     Batch::Fenced
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use libtorrent_safe::alert::TorrentStatusView;
+    use torrentd_engine::InfoHash;
+    use torrentd_engine::MemoryResumeStore;
+    use torrentd_engine::MockEngine;
+    use torrentd_engine::RecordedCall;
+    use torrentd_engine::TorrentEngine;
+    use torrentd_engine::TorrentFlags;
+
+    use super::*;
+    use crate::pacing::REANNOUNCE_BATCH;
+    use crate::profile_registry::test_host_entry;
+    use crate::profile_state::DesiredState;
+    use crate::profile_state::DesiredStates;
+    use crate::profile_state::PacedHolds;
+    use crate::profile_state::PACED_HOLDS_FILE;
+    use crate::profile_state::PROFILE_STATE_FILE;
+
+    fn ih(n: usize) -> InfoHash {
+        let mut bytes = [0; 20];
+        bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        InfoHash(bytes)
+    }
+
+    /// What the boot scans leave: a profile `p` whose paused session holds
+    /// `n` torrents, the first of them paused by the operator, with the record
+    /// of holds and the resume saves the daemon wires up.
+    struct Booted {
+        dir: tempfile::TempDir,
+        profiles: Arc<ProfileRegistry>,
+        engine: Arc<MockEngine>,
+        state: Arc<StateMap>,
+        metrics: Arc<PromSink>,
+        handles: Vec<TorrentHandle>,
+    }
+
+    impl Booted {
+        /// `held` is what the record says an earlier run held.
+        fn new(n: usize, offline: bool, held: &[InfoHash]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let id = ProfileId::new("p");
+            let engine = Arc::new(MockEngine::new());
+            let mut entry = test_host_entry("p");
+            entry.engine = engine.clone();
+            let (states, _) = DesiredStates::load(dir.path().join(PROFILE_STATE_FILE));
+            if offline {
+                states
+                    .change(|r| r.set(&id, DesiredState::Offline), |_| ())
+                    .unwrap();
+            }
+            let (holds, _) = PacedHolds::load(dir.path().join(PACED_HOLDS_FILE));
+            holds.hold(&id, held.iter().copied()).unwrap();
+            let state = Arc::new(StateMap::new());
+            let profiles = Arc::new(
+                ProfileRegistry::new(vec![entry])
+                    .with_states(states)
+                    .with_holds(holds)
+                    .with_saves(state.clone(), Arc::new(MemoryResumeStore::new())),
+            );
+            profiles.pause_for_boot();
+            let handles: Vec<TorrentHandle> = (0..n)
+                .map(|i| {
+                    let h = engine.register_handle(ih(i));
+                    let paused = i == 0;
+                    engine.set_torrent_status(TorrentStatusView {
+                        handle: h,
+                        state: 5,
+                        flags: if paused {
+                            TorrentFlags::PAUSED.bits()
+                        } else {
+                            0
+                        },
+                        total_uploaded: 0,
+                        total_payload_uploaded: 0,
+                        upload_rate: 0,
+                        download_rate: 0,
+                        num_peers: 0,
+                        num_seeds: 0,
+                        num_connections: 0,
+                        progress: 1.0,
+                        has_metadata: true,
+                        needs_save_resume: false,
+                        is_finished: true,
+                        is_seeding: true,
+                        has_error: false,
+                    });
+                    // As the scans leave it: running, whatever its flag says.
+                    state.track_added(h, &id, true, std::time::Instant::now());
+                    h
+                })
+                .collect();
+            Self {
+                dir,
+                profiles,
+                engine,
+                state,
+                metrics: Arc::new(PromSink::new()),
+                handles,
+            }
+        }
+
+        fn pace(&self, keep: impl Fn(&InfoHash) -> bool) {
+            pace_boot(&self.profiles, &self.metrics, |_, ih| keep(ih));
+        }
+
+        fn of(&self, call: fn(&RecordedCall) -> Option<TorrentHandle>) -> HashSet<TorrentHandle> {
+            self.engine.calls().iter().filter_map(call).collect()
+        }
+
+        fn resumed(&self) -> HashSet<TorrentHandle> {
+            self.of(|c| match c {
+                RecordedCall::ResumeTorrent(h) => Some(*h),
+                _ => None,
+            })
+        }
+
+        /// What a boot after a crash now would load unpaused.
+        fn recorded(&self) -> HashSet<InfoHash> {
+            PacedHolds::load(self.dir.path().join(PACED_HOLDS_FILE))
+                .0
+                .held(&ProfileId::new("p"))
+        }
+
+        /// Answer every save the daemon has asked for, as the alert loop does.
+        fn save(&self) {
+            for (ih, _) in self.state.dispatch_resume_saves(usize::MAX) {
+                self.state.note_resume_settled(&ih);
+            }
+        }
+    }
+
+    /// A boot starts a batch of what it loaded per pace, in a session that
+    /// ran nothing before, leaves the operator's pause alone, and lets a
+    /// torrent out of the record only once its resume data is saved.
+    #[tokio::test(start_paused = true)]
+    async fn a_boot_starts_a_batch_per_pace_and_records_what_it_holds() {
+        let n = 2 * REANNOUNCE_BATCH + 1;
+        let b = Booted::new(n, false, &[]);
+        assert!(b.engine.session_paused().unwrap(), "paused for the scans");
+        b.pace(|_| false);
+        assert!(!b.engine.session_paused().unwrap());
+        let running: HashSet<TorrentHandle> = b.handles[1..].iter().copied().collect();
+        let names: HashSet<InfoHash> = running.iter().map(|h| h.infohash).collect();
+        assert_eq!(
+            b.of(|c| match c {
+                RecordedCall::PauseTorrent(h) => Some(*h),
+                _ => None,
+            }),
+            running,
+        );
+        assert_eq!(b.recorded(), names, "each pause is recorded");
+        let calls = b.engine.calls();
+        let last_pause = calls
+            .iter()
+            .rposition(|c| matches!(c, RecordedCall::PauseTorrent(_)));
+        let session = calls
+            .iter()
+            .position(|c| matches!(c, RecordedCall::ResumeSession));
+        assert!(last_pause < session, "paused before the session runs");
+
+        tokio::time::sleep(REANNOUNCE_PACE / 2).await;
+        assert_eq!(b.resumed().len(), REANNOUNCE_BATCH, "the first batch");
+        tokio::time::sleep(REANNOUNCE_PACE).await;
+        assert_eq!(b.resumed(), running, "the rest, a pace later");
+
+        // Running, but its saved resume data may be the pause: a crash now
+        // still needs the record.
+        tokio::time::sleep(3 * REANNOUNCE_PACE).await;
+        assert_eq!(b.recorded(), names);
+        let id = ProfileId::new("p");
+        assert!(
+            !b.profiles.holds().holds(&id, &ih(1)),
+            "though it holds none back from a re-hash"
+        );
+        b.save();
+        tokio::time::sleep(2 * REANNOUNCE_PACE).await;
+        assert!(b.recorded().is_empty(), "{:?}", b.recorded());
+    }
+
+    /// A torrent whose resume file could not be written stays in the record,
+    /// so the next boot still loads it unpaused.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_whose_save_failed_is_kept() {
+        let b = Booted::new(3, false, &[]);
+        b.pace(|_| false);
+        tokio::time::sleep(REANNOUNCE_PACE / 2).await;
+        b.save();
+        b.state.note_resume_write_failed(&ih(1));
+        tokio::time::sleep(2 * REANNOUNCE_PACE).await;
+        assert_eq!(b.recorded(), HashSet::from([ih(1)]));
+    }
+
+    /// The operator's pause of a torrent, before its batch, takes it out of
+    /// both the run and the record.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_during_the_boots_pace_is_kept() {
+        let b = Booted::new(REANNOUNCE_BATCH + 3, false, &[]);
+        b.pace(|_| false);
+        tokio::time::sleep(REANNOUNCE_PACE / 2).await;
+        let waiting = *b.handles[1..]
+            .iter()
+            .find(|h| !b.resumed().contains(h))
+            .unwrap();
+        let entry = b.profiles.iter().next().unwrap();
+        entry.prepare_pause(waiting);
+        assert!(!b.recorded().contains(&waiting.infohash));
+        tokio::time::sleep(2 * REANNOUNCE_PACE).await;
+        assert!(!b.resumed().contains(&waiting));
+        assert_eq!(b.resumed().len(), REANNOUNCE_BATCH + 1);
+    }
+
+    /// A hold an earlier run left on a torrent this boot did not load stands
+    /// only where the caller says it does; a profile held offline is not
+    /// started, and what it holds stays held.
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_runs_holds_are_kept_as_asked_and_offline_is_left_alone() {
+        let b = Booted::new(2, false, &[ih(1), ih(8), ih(9)]);
+        b.pace(|h| *h == ih(8));
+        assert_eq!(b.recorded(), HashSet::from([ih(1), ih(8)]));
+
+        let b = Booted::new(2, true, &[ih(1)]);
+        b.pace(|_| false);
+        tokio::time::sleep(2 * REANNOUNCE_PACE).await;
+        assert!(b.engine.calls().is_empty(), "{:?}", b.engine.calls());
+        assert_eq!(b.recorded(), HashSet::from([ih(1)]));
+    }
+
+    /// Where the session cannot be listed or the record not written, the
+    /// boot pauses nothing it could not later tell from the operator's, and
+    /// the profile starts all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_boot_that_cannot_record_its_pauses_makes_none() {
+        for unlisted in [true, false] {
+            let b = Booted::new(3, false, &[]);
+            if unlisted {
+                b.engine
+                    .inject_error("torrent_statuses", torrentd_engine::EngineError::Shutdown);
+            } else {
+                // A directory where the record goes: no write replaces it.
+                std::fs::create_dir(b.dir.path().join(PACED_HOLDS_FILE)).unwrap();
+            }
+            b.pace(|_| false);
+            assert!(!b.engine.session_paused().unwrap());
+            assert!(!b
+                .engine
+                .calls()
+                .iter()
+                .any(|c| matches!(c, RecordedCall::PauseTorrent(_))));
+        }
+    }
+
+    /// A run a kill-switch lift began during the scans is taken over: what it
+    /// had not reached reads as paused, and is started with the rest.
+    #[tokio::test(start_paused = true)]
+    async fn a_lift_still_running_as_the_boot_starts_is_taken_over() {
+        let b = Booted::new(2, false, &[]);
+        let entry = b.profiles.iter().next().unwrap();
+        let lift = entry.begin_resume(vec![b.handles[0]]);
+        b.pace(|_| false);
+        assert!(lift.cancelled());
+        assert_eq!(b.recorded(), HashSet::from([ih(0), ih(1)]));
+        tokio::time::sleep(REANNOUNCE_PACE / 2).await;
+        assert_eq!(b.resumed(), b.handles.iter().copied().collect());
+    }
 }
