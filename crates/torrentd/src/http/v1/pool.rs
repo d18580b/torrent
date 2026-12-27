@@ -20,6 +20,7 @@ use torrentd_engine::MetricsSink;
 use torrentd_engine::ProfileId;
 use tracing::error;
 use tracing::info;
+use tracing::warn;
 
 use crate::app_state::AppState;
 use crate::bulk_adopt::in_parallel;
@@ -468,10 +469,15 @@ pub struct DriftReport {
     /// under one is not counted as vanished.
     pub unmounted_dirs: Vec<String>,
     /// Torrents this check could not vouch for and found no change in: over
-    /// an unreadable root, under an unmounted directory, or with a file that
-    /// could not be stated. Their state is left alone, so they are neither
-    /// `drifted` nor known unchanged.
+    /// an unreadable root, under an unmounted directory, with a file that
+    /// could not be stated, or with one a download in progress is, or may be,
+    /// writing. Their state is left alone, so they are neither `drifted` nor
+    /// known unchanged.
     pub unchecked: Vec<InfoHashHex>,
+    /// Why the files the downloads in progress write could not all be told;
+    /// `null` when they could. Any changed file may then be one of them, so
+    /// it is not counted, and its torrents are in `unchecked`.
+    pub downloads_unknown: Option<String>,
 }
 
 /// Check adopted and matched payload for drift.
@@ -504,6 +510,7 @@ pub async fn check_pool_drift(
         unreadable_roots: lossy(report.unreadable_roots),
         unmounted_dirs: lossy(report.unmounted_dirs),
         unchecked: hexes(report.unchecked)?,
+        downloads_unknown: report.downloads_unknown,
     }))
 }
 
@@ -1077,6 +1084,20 @@ fn adopt_each(
     profile: &ProfileId,
 ) -> Result<AdoptionResult, AdoptError> {
     let fail = |e: torrentd_pool::PoolError| Internal::new("reading the pool index", e);
+    // One view for the whole request, so a download that begins during it is not
+    // seen by the fast-path adds still to come: reading it again for each lists
+    // every profile's torrent directory once per torrent adopted. The claim in
+    // the registry still refuses a torrent that itself began downloading, and
+    // a queued adoption is held to a new view when it is admitted.
+    let downloads = pool.in_progress();
+    if let Some(why) = downloads.unknown() {
+        warn!(
+            target: "torrentd::http::pool",
+            op = "adopt",
+            error.cause = %why,
+            "refusing every adoption: the files of a download in progress could not all be read",
+        );
+    }
     let targets: Vec<String> = match &req.selector {
         AdoptSelector::Infohashes { infohashes } => {
             infohashes.iter().map(InfoHashHex::to_string).collect()
@@ -1085,7 +1106,9 @@ fn adopt_each(
             if pool.root_path_of(*root_id).is_none() {
                 return Err(AdoptError::RootNotFound);
             }
-            let pv = pool.adopt_preview(*root_id, path).map_err(fail)?;
+            let pv = pool
+                .adopt_preview(*root_id, path, &downloads)
+                .map_err(fail)?;
             pv.fast_path
                 .into_iter()
                 .chain(pv.verify)
@@ -1111,7 +1134,7 @@ fn adopt_each(
     // is acted on, so a failure here is a whole-request error, not a refusal.
     let selected: Vec<String> = targets.iter().map(|(ih, _)| ih.clone()).collect();
     let drift = pool
-        .check_drift_before_adopt(&selected)
+        .check_drift_before_adopt(&selected, &downloads)
         .map_err(|e| Internal::new("the drift check before adopting", e))?;
     // What the pass could not see — an unreadable or unmounted root or disk,
     // or a file it could not stat — it leaves `matched`, which the planner
@@ -1132,9 +1155,14 @@ fn adopt_each(
         |(ih, _)| ih.as_str(),
         |(ih, infohash)| {
             if unchecked.contains(ih.as_str()) {
-                return Outcome::Refused(UNCHECKED_PAYLOAD.to_owned());
+                // A file a download is writing is left unchecked too, and the
+                // plan says so.
+                return Outcome::Refused(match pool.adopt_plan(ih, &downloads) {
+                    Ok(torrentd_pool::AdoptPlan::Refuse { reason }) => reason.to_owned(),
+                    _ => UNCHECKED_PAYLOAD.to_owned(),
+                });
             }
-            adopt_one(s, pool, req, profile, ih, *infohash)
+            adopt_one(s, pool, req, profile, &downloads, ih, *infohash)
         },
     );
     // In the order the targets were named, whichever finished first.
@@ -1180,6 +1208,7 @@ fn adopt_one(
     pool: &PoolService,
     req: &AdoptRequest,
     profile: &ProfileId,
+    downloads: &torrentd_pool::InProgress,
     ih: &str,
     infohash: InfoHashHex,
 ) -> Outcome {
@@ -1187,7 +1216,7 @@ fn adopt_one(
     // loaded, and a failure here must leave the response saying exactly
     // which. The cause is logged; the reason says only that the index could
     // not be read for this torrent.
-    let plan = match pool.adopt_plan(ih) {
+    let plan = match pool.adopt_plan(ih, downloads) {
         Ok(plan) => plan,
         Err(e) => {
             let attempt = "reading the pool index for this torrent";
@@ -1231,7 +1260,7 @@ fn adopt_one(
     if req.dry_run {
         // Everything up to the add, the account-isolation guard included,
         // so a dry run refuses what the adoption would.
-        return match pool.adopt(&s.source, &s.profiles, ih, profile.clone(), true) {
+        return match pool.adopt(&s.source, &s.profiles, ih, profile.clone(), downloads, true) {
             Ok(adopted) => accept(adopted),
             Err(r) => Outcome::Refused(r.reason),
         };
@@ -1250,7 +1279,14 @@ fn adopt_one(
     if let Err(reason) = claim_in_registry(s, infohash, profile) {
         return Outcome::Refused(reason);
     }
-    match pool.adopt(&s.source, &s.profiles, ih, profile.clone(), false) {
+    match pool.adopt(
+        &s.source,
+        &s.profiles,
+        ih,
+        profile.clone(),
+        downloads,
+        false,
+    ) {
         Ok(adopted) => accept(adopted),
         Err(r) => {
             release_claim(s, infohash);
@@ -1390,11 +1426,11 @@ pub enum VerifyError {
 /// `verify_queue_depth` while they wait and `verify_in_flight` while they
 /// hash. Each torrent reports `checking` from when its check starts until it
 /// finishes. A torrent not loaded in any session, paused (libtorrent does not
-/// hash a paused torrent), or without metadata yet is skipped with the
-/// reason. The queue is held in memory: a restart drops the re-hashes that
-/// had not started. Only a torrent in the pool index has its outcome
-/// recorded: a pass marks it `adopted`, a failure marks it `drifted` and
-/// pauses it.
+/// hash a paused torrent), still downloading, or without metadata yet is
+/// skipped with the reason. The queue is held in memory: a restart drops the
+/// re-hashes that had not started. Only a torrent in the pool index has its
+/// outcome recorded: a pass marks it `adopted`, a failure marks it `drifted`
+/// and pauses it.
 #[kynos::post("/pool/verifications", tag = Pool)]
 pub async fn verify_pool_torrents(
     _caller: Scoped<Bearer, Write>,
@@ -1433,6 +1469,13 @@ pub async fn verify_pool_torrents(
                     skip(&mut resp, "engine missing".to_owned());
                     continue;
                 }
+            }
+            // A check of a payload that is not all there fails, and a failure
+            // is recorded and pauses the torrent. A download is checked before
+            // it completes wherever a write may have been lost.
+            if s.state.download(&st.profile_id, st.handle).is_some() {
+                skip(&mut resp, "still downloading".to_owned());
+                continue;
             }
             // libtorrent does not hash a paused torrent: the check waits for a
             // resume that nothing here issues, so reporting it started would

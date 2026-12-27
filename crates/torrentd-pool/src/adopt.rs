@@ -23,7 +23,9 @@
 //!   which makes libtorrent hash the payload against the piece hashes (v1
 //!   SHA-1, v2 SHA-256 merkle) before it will seed. torrentd never reimplements
 //!   that check.
-//! * **Refuse** — `partial`, `missing` and `overlap` are not adoptable.
+//! * **Refuse** — a download still in progress, any torrent one of whose
+//!   files one is writing ([`crate::downloads`]), and `partial`, `missing` and
+//!   `overlap` torrents are not adoptable.
 //!   Seeding a partial torrent advertises pieces the daemon cannot serve; an
 //!   overlap means two torrents disagree about the same bytes. `shared`
 //!   payload — the same files under another info-hash — adopts like a match,
@@ -39,6 +41,7 @@ use std::path::PathBuf;
 use libtorrent_safe::TorrentMeta;
 use tracing::warn;
 
+use crate::downloads::InProgress;
 use crate::model::AdoptionState;
 use crate::model::PoolError;
 use crate::model::PoolTorrent;
@@ -76,6 +79,15 @@ pub enum AdoptPlan {
 /// one refusal from another without restating its text.
 pub mod refusal {
     pub const NOT_IN_LIBRARY: &str = "torrent is not in the library";
+    pub const DOWNLOADING: &str =
+        "still downloading; it can be adopted once it has completed, left its session and been \
+         matched by a scan";
+    pub const FILES_DOWNLOADING: &str =
+        "a download in progress is writing one of its files (the same file on disk: a hard \
+         link, or a bind mount); wait for the download to complete, then rescan";
+    pub const DOWNLOADS_UNKNOWN: &str =
+        "the files of a download in progress could not all be read, so whether one of them is \
+         this torrent's is unknown (the log says why); try again";
     pub const ALREADY_ADOPTED: &str = "already adopted";
     pub const PARTIAL: &str = "payload is incomplete; seeding it would advertise pieces \
                                the daemon cannot serve";
@@ -116,10 +128,22 @@ impl AdoptPlan {
 ///
 /// `root_path_of` resolves a root id to its absolute path; the caller owns that
 /// mapping because roots come from config, not the index.
-#[tracing::instrument(name = "pool.adopt_plan", level = "debug", skip_all, fields(infohash = infohash), err(level = "debug"))]
 pub fn plan(
     store: &PoolStore,
     infohash: &str,
+    root_path_of: impl Fn(i64) -> Option<PathBuf>,
+) -> Result<AdoptPlan, PoolError> {
+    plan_beside(store, infohash, &InProgress::none(), root_path_of)
+}
+
+/// [`plan`], beside `downloads`: one of them is refused, and so is a torrent
+/// one of whose files, as they are on disk now, one of them is writing. The
+/// index cannot say so: a download can have begun since the scan.
+#[tracing::instrument(name = "pool.adopt_plan", level = "debug", skip_all, fields(infohash = infohash), err(level = "debug"))]
+pub fn plan_beside(
+    store: &PoolStore,
+    infohash: &str,
+    downloads: &InProgress,
     root_path_of: impl Fn(i64) -> Option<PathBuf>,
 ) -> Result<AdoptPlan, PoolError> {
     let Some(torrent) = store.torrent(infohash)? else {
@@ -127,6 +151,10 @@ pub fn plan(
             reason: refusal::NOT_IN_LIBRARY,
         });
     };
+    let base = save_path_of(store, infohash, &root_path_of)?;
+    if let Some(reason) = download_refusal(store, infohash, base.as_deref(), downloads)? {
+        return Ok(AdoptPlan::Refuse { reason });
+    }
     let state = store.adoption_state(infohash)?;
     // Whether the previous client's completion claim may stand in for a
     // verification at all. Drifted payload is exactly what it may not.
@@ -268,6 +296,47 @@ pub fn plan(
             resume_path: torrent.fastresume_path.clone(),
         },
     })
+}
+
+/// Why `downloads` keep `infohash`, whose payload is under `dir`, from being
+/// adopted, if they do.
+pub fn download_refusal(
+    store: &PoolStore,
+    infohash: &str,
+    dir: Option<&Path>,
+    downloads: &InProgress,
+) -> Result<Option<&'static str>, PoolError> {
+    if downloads.contains(infohash) {
+        return Ok(Some(refusal::DOWNLOADING));
+    }
+    if downloads.unknown().is_some() {
+        return Ok(Some(refusal::DOWNLOADS_UNKNOWN));
+    }
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    Ok(file_being_written(store, infohash, dir, downloads)?.map(|_| refusal::FILES_DOWNLOADING))
+}
+
+/// The first of `infohash`'s files under `dir` that one of `downloads` is
+/// writing, torrent-relative, and the download's info-hash.
+pub(crate) fn file_being_written(
+    store: &PoolStore,
+    infohash: &str,
+    dir: &Path,
+    downloads: &InProgress,
+) -> Result<Option<(String, String)>, PoolError> {
+    if downloads.is_empty() {
+        return Ok(None);
+    }
+    Ok(store
+        .torrent_files(infohash)?
+        .into_iter()
+        .filter(|f| f.is_on_disk())
+        .find_map(|f| {
+            let writer = downloads.writer_at(&dir.join(&f.rel_path))?.to_owned();
+            Some((f.rel_path, writer))
+        }))
 }
 
 /// The metadata of the `.torrent` at `path`, or `None` where it cannot be read
@@ -424,6 +493,17 @@ pub fn preview(
     prefix: &str,
     root_path_of: impl Fn(i64) -> Option<PathBuf> + Copy,
 ) -> Result<AdoptPreview, PoolError> {
+    preview_beside(store, root_id, prefix, &InProgress::none(), root_path_of)
+}
+
+/// [`preview`], planning each torrent as [`plan_beside`] does.
+pub fn preview_beside(
+    store: &PoolStore,
+    root_id: i64,
+    prefix: &str,
+    downloads: &InProgress,
+    root_path_of: impl Fn(i64) -> Option<PathBuf> + Copy,
+) -> Result<AdoptPreview, PoolError> {
     let mut out = AdoptPreview::default();
     let prefix = prefix.trim_matches('/');
 
@@ -434,7 +514,7 @@ pub fn preview(
         if tid != root_id || !under_prefix(&base, prefix) {
             continue;
         }
-        match plan(store, &t.infohash, root_path_of)? {
+        match plan_beside(store, &t.infohash, downloads, root_path_of)? {
             AdoptPlan::FastPath { .. } => out.fast_path.push(t.infohash.clone()),
             AdoptPlan::Verify { .. } => {
                 out.verify_bytes += t.total_size;

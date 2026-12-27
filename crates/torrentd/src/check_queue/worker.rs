@@ -228,6 +228,7 @@ pub(super) fn admit(
     let mut held_logged = std::collections::HashSet::new();
     // The same for held adoptions, whose line is their own.
     let mut adoptions_held_logged = std::collections::HashSet::new();
+    let mut downloads = None;
     while open.iter().any(|o| *o) && q.in_flight() < q.limit {
         let kind = (next..next + 3).map(|k| k % 3).find(|k| open[*k]);
         let Some(kind) = kind else { break };
@@ -245,6 +246,7 @@ pub(super) fn admit(
                 profiles,
                 registry,
                 &mut adoptions_held_logged,
+                &mut downloads,
             ),
             (RECHECKS, _) => admit_recheck(
                 q,
@@ -605,6 +607,11 @@ pub(super) fn admit_held_add(
 /// profiles still on the network, are admitted this tick rather than wait
 /// for the fence to lift. The hold is logged once per profile per tick:
 /// `held_logged` names the profiles already logged.
+///
+/// So is every adoption while the files of a download in progress cannot all
+/// be told. One sharing a file with a download is dropped. `downloads` is this
+/// tick's view of them, read by the first adoption that needs it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn admit_adoption(
     pool: &PoolService,
     store: &PoolStore,
@@ -613,6 +620,7 @@ pub(super) fn admit_adoption(
     profiles: &Arc<crate::profile_registry::ProfileRegistry>,
     registry: &Arc<AssignmentRegistry>,
     held_logged: &mut std::collections::HashSet<ProfileId>,
+    downloads: &mut Option<torrentd_pool::InProgress>,
 ) -> Admission {
     let q = pool.verify_queue();
     let Some(item) = q.pending.lock().pop_front() else {
@@ -671,6 +679,24 @@ pub(super) fn admit_adoption(
         release_dropped_claim(pool, Writer::Held(store), registry, &item);
         return Admission::Skipped;
     };
+    // The adopt refused a torrent sharing a file with a download in progress,
+    // but one can have begun while the item waited. Held while that cannot be
+    // told, and dropped below where it is so.
+    let downloads = downloads.get_or_insert_with(|| pool.in_progress());
+    if let Some(why) = downloads.unknown() {
+        if held_logged.insert(item.profile.clone()) {
+            warn!(
+                target: "torrentd::pool",
+                profile_id = %item.profile,
+                infohash = %item.infohash,
+                reason = "downloads_unknown",
+                error.cause = %why,
+                "verify held: the files of a download in progress could not all be read",
+            );
+        }
+        q.pending.lock().push_back(item);
+        return Admission::Skipped;
+    }
     let bytes = match torrentd_pool::scan::read_capped(&item.torrent_path) {
         Ok(b) => b,
         Err(e) => {
@@ -696,6 +722,33 @@ pub(super) fn admit_adoption(
             torrent_infohash = key.map(|k| k.to_hex()).as_deref().unwrap_or("unreadable"),
             path = %item.torrent_path.display(),
             "library .torrent no longer names the queued torrent; dropping verify",
+        );
+        q.failed.fetch_add(1, Ordering::Relaxed);
+        release_dropped_claim(pool, Writer::Held(store), registry, &item);
+        return Admission::Skipped;
+    }
+    let refusal = torrentd_pool::adopt::download_refusal(
+        store,
+        &item.infohash,
+        Some(&item.save_path),
+        downloads,
+    );
+    let refusal = refusal.unwrap_or_else(|e| {
+        warn!(
+            target: "torrentd::pool",
+            infohash = %item.infohash,
+            error.cause = %e,
+            "could not read a queued torrent's files to compare them with the downloads in \
+             progress",
+        );
+        Some("its files could not be read from the pool index")
+    });
+    if let Some(reason) = refusal {
+        warn!(
+            target: "torrentd::pool",
+            infohash = %item.infohash,
+            reason,
+            "a download began while this adoption waited; dropping verify",
         );
         q.failed.fetch_add(1, Ordering::Relaxed);
         release_dropped_claim(pool, Writer::Held(store), registry, &item);
@@ -822,6 +875,14 @@ pub(super) fn retire_in_flight(
                 return false;
             }
             (false, false) => {}
+        }
+        // As in `retire_rechecks`: no longer the adoption's torrent.
+        if entry
+            .as_ref()
+            .is_some_and(|st| state.download(&st.profile_id, st.handle).is_some())
+        {
+            retired.push(Retired::Forget(f.infohash.clone()));
+            return false;
         }
         let mut outcome = verify_outcome(entry.as_ref(), VERIFY_SETTLE);
         if outcome == VerifyOutcome::Waiting {
@@ -960,6 +1021,11 @@ pub(super) fn retire_rechecks(
             // Removed while checking: nothing left to record.
             return false;
         };
+        // Added again since as a download, whose payload is not all there: its
+        // check is no verdict on it, and pausing it would only stop it.
+        if state.download(&st.profile_id, st.handle).is_some() {
+            return false;
+        }
         match recheck_step(
             recheck_outcome(st, *started, VERIFY_SETTLE),
             started.elapsed(),

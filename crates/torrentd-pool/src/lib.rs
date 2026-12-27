@@ -38,6 +38,7 @@
 //! the authoritative statement of that split; the README links here.
 
 pub mod adopt;
+pub mod downloads;
 pub mod drift;
 pub mod fastresume;
 pub mod matcher;
@@ -48,7 +49,9 @@ pub mod store;
 
 pub use adopt::AdoptPlan;
 pub use adopt::AdoptPreview;
+pub use downloads::InProgress;
 pub use matcher::match_all;
+pub use matcher::match_all_beside;
 pub use matcher::match_all_serving;
 pub use matcher::MatchStats;
 pub use model::AdoptionState;

@@ -2182,7 +2182,14 @@ mod tests {
             adopting.clone() as Arc<dyn TorrentEngine>,
         )]));
         let adopted = pool
-            .adopt(&adopting_source, &profiles, &ih.to_hex(), p.clone(), false)
+            .adopt(
+                &adopting_source,
+                &profiles,
+                &ih.to_hex(),
+                p.clone(),
+                &Default::default(),
+                false,
+            )
             .unwrap_or_else(|e| panic!("{}", e.reason));
         assert_eq!(adopted, crate::pool_service::Adopted::FastPath);
         let want = vec![vec![url.to_owned()]];

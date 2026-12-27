@@ -604,6 +604,73 @@ fn an_adoption_whose_checked_alert_was_lost_frees_its_slot_as_failed() {
     assert_eq!(got, Some(AdoptionState::Drifted));
 }
 
+/// Issue #828: a check of a download, whose payload is not all there, is no
+/// verdict: neither a re-hash nor an adoption tracked under its info-hash
+/// records a failure or pauses it. A seed in the same state is failed.
+#[test]
+fn a_downloads_check_records_no_failure_and_pauses_nothing() {
+    use torrentd_engine::downloads;
+    use torrentd_engine::MockEngine;
+    use torrentd_engine::RecordedCall;
+    use torrentd_engine::StateMap;
+    use torrentd_pool::AdoptionState;
+
+    use crate::profile_registry::ProfileRegistry;
+
+    for downloading in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = InfoHash([0x11; 20]);
+        let ih = hash.to_hex();
+        let pool = pool_with(dir.path(), hash, None);
+        let before = pool.with_store(|s| s.adoption_state(&ih)).unwrap();
+        let p = ProfileId::new("p");
+        let engine = Arc::new(MockEngine::new());
+        let source = torrentd_engine::ProfileSource::new(vec![(
+            p.clone(),
+            engine.clone() as Arc<dyn torrentd_engine::TorrentEngine>,
+        )]);
+        let state = StateMap::new();
+        let mut failed = st(TorrentPhase::Incomplete, Some(SETTLE));
+        failed.phase_since_check = true;
+        if downloading {
+            downloads::set_gate(&*engine, &state, &p, downloads::Gate::Open);
+            let at = dir.path().join("downloads");
+            crate::pool_service::download_tests::download(&engine, &state, &p, hash, &at);
+            failed.handle = state.get(&hash).unwrap().handle;
+        }
+        state.insert(hash, failed);
+        let q = pool.verify_queue();
+        let profiles = ProfileRegistry::new(vec![]);
+        let wait = super::worker::Writer::Wait;
+        let paused = || {
+            let calls = engine.calls();
+            calls
+                .iter()
+                .any(|c| matches!(c, RecordedCall::PauseTorrent(_)))
+        };
+
+        q.rechecks
+            .lock()
+            .push((ih.clone(), Instant::now() - 2 * SETTLE));
+        super::worker::retire_rechecks(&pool, wait, &source, &state, &profiles);
+        assert!(!q.tracks_recheck(&ih));
+        assert_eq!(paused(), !downloading, "a re-hash");
+
+        q.track_in_flight(ih.clone());
+        let wait = super::worker::Writer::Wait;
+        super::worker::retire_in_flight(&pool, wait, &source, &state, &profiles);
+        assert_eq!(q.in_flight(), 0);
+        assert_eq!(q.failed(), if downloading { 0 } else { 2 });
+        assert_eq!(paused(), !downloading, "an adoption");
+        let after = pool.with_store(|s| s.adoption_state(&ih)).unwrap();
+        if downloading {
+            assert_eq!(after, before);
+        } else {
+            assert_eq!(after, Some(AdoptionState::Drifted));
+        }
+    }
+}
+
 /// Issue 650: a disk read error during an adoption's check leaves the
 /// torrent paused with an error. That check is over with no verdict, yet
 /// read as held paused it reset the expiry every tick and kept its verify

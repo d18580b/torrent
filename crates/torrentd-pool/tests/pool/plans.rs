@@ -567,7 +567,13 @@ fn a_delete_plan_refuses_every_copy_of_a_torrent_complete_more_than_once() {
     let root = dir.path();
     let (mut store, root_id) = adopted_at_the_second_copy(root);
     let loaded = std::collections::HashMap::from([("aa".to_owned(), None)]);
-    torrentd_pool::match_all_serving(&mut store, &loaded, &Default::default()).unwrap();
+    torrentd_pool::match_all_serving(
+        &mut store,
+        &loaded,
+        &Default::default(),
+        &InProgress::none(),
+    )
+    .unwrap();
 
     // `T` holds the unclaimed copy, `seed` the claimed one; neither is
     // provably the one nobody reads.
@@ -608,7 +614,13 @@ fn a_delete_plan_refuses_every_copy_of_a_torrent_complete_more_than_once() {
 
     // A matched torrent nothing serves is guarded the same way: which copy
     // it will be adopted from is the operator's call, not the planner's.
-    torrentd_pool::match_all_serving(&mut store, &Default::default(), &Default::default()).unwrap();
+    torrentd_pool::match_all_serving(
+        &mut store,
+        &Default::default(),
+        &Default::default(),
+        &InProgress::none(),
+    )
+    .unwrap();
     assert_eq!(state_of(&store, "aa"), AdoptionState::Matched);
     let guard = torrentd_pool::plan::DeleteGuard::load(&store, root_id, root).unwrap();
     assert!(guard.refusal("T/a.bin", 64).is_some());
@@ -618,7 +630,13 @@ fn a_delete_plan_refuses_every_copy_of_a_torrent_complete_more_than_once() {
     // is refused for this reason.
     std::fs::remove_file(root.join("seed/T/a.bin")).unwrap();
     torrentd_pool::scan_root(&mut store, root).unwrap();
-    torrentd_pool::match_all_serving(&mut store, &Default::default(), &Default::default()).unwrap();
+    torrentd_pool::match_all_serving(
+        &mut store,
+        &Default::default(),
+        &Default::default(),
+        &InProgress::none(),
+    )
+    .unwrap();
     let guard = torrentd_pool::plan::DeleteGuard::load(&store, root_id, root).unwrap();
     assert_eq!(guard.refusal("seed/other.bin", 3), None);
 }
