@@ -1178,12 +1178,8 @@ impl PoolService {
         match self.recorded.list() {
             Ok(records) => {
                 for (profile, ih) in records {
-                    let held = match self.registry.get().map(|r| r.lookup(&ih)) {
-                        Some(Some(owner)) => owner == profile,
-                        Some(None) => self.recorded.store.exists(&profile, &ih),
-                        None => true,
-                    };
-                    if !held {
+                    let registry = self.registry.get();
+                    if registry.is_some_and(|r| !self.recorded.counts(r, &profile, &ih)) {
                         continue;
                     }
                     let handle = state.and_then(|s| s.get(&ih)).map(|st| st.handle);
@@ -1478,20 +1474,42 @@ impl RecordedDownloads {
         }
     }
 
-    /// Every download on record and the files each wrote, where no daemon runs
-    /// to say more (`torrentd pool …`).
-    pub(crate) fn in_progress(&self) -> InProgress {
-        let mut out = InProgress::none();
-        match self.list() {
-            Ok(records) => {
-                for (profile, ih) in records {
-                    out.add(&ih.to_hex());
-                    self.add_files(&mut out, &profile, &ih);
-                }
-            }
-            Err(e) => out.set_unknown(format!("the records of downloads cannot be listed: {e}")),
+    /// Whether the record of `ih` under `profile` is a download's, by
+    /// `registry`: not one a removal left behind, which is of a torrent
+    /// assigned to another profile, or to none and with no `.torrent` to load.
+    fn counts(&self, registry: &AssignmentRegistry, profile: &ProfileId, ih: &InfoHash) -> bool {
+        match registry.lookup(ih) {
+            Some(owner) => owner == *profile,
+            None => self.store.exists(profile, ih),
         }
-        out
+    }
+
+    /// Every download on record and the files each wrote, where no daemon runs
+    /// to say more (`torrentd pool …`). `registry` opens the assignment
+    /// registry, and is called only where there is a record to judge by it.
+    pub(crate) fn in_progress(
+        &self,
+        registry: impl FnOnce() -> anyhow::Result<AssignmentRegistry>,
+    ) -> anyhow::Result<InProgress> {
+        let mut out = InProgress::none();
+        let records = match self.list() {
+            Ok(records) => records,
+            Err(e) => {
+                out.set_unknown(format!("the records of downloads cannot be listed: {e}"));
+                return Ok(out);
+            }
+        };
+        if records.is_empty() {
+            return Ok(out);
+        }
+        let registry = registry()?;
+        for (profile, ih) in records {
+            if self.counts(&registry, &profile, &ih) {
+                out.add(&ih.to_hex());
+                self.add_files(&mut out, &profile, &ih);
+            }
+        }
+        Ok(out)
     }
 }
 

@@ -392,16 +392,115 @@ fn applying_a_plan_refuses_a_file_a_download_began_writing_since() {
     assert!(source_file.exists() && !f.root().join("new").exists());
 }
 
+/// A download whose files stop being tellable between a plan's draft and its
+/// apply: nothing can then be shown not to be one of them, so nothing is
+/// trashed or moved, through a plan or a delete of the payload.
+#[test]
+fn nothing_is_deleted_or_moved_while_a_download_s_files_cannot_be_told() {
+    let lose_the_disk = |f: &Fixture| {
+        f.record();
+        let downloads = f.dir.path().join("downloads");
+        std::fs::rename(&downloads, f.dir.path().join("away")).unwrap();
+        assert!(f.pool.in_progress().unknown().is_some());
+    };
+    let refused = |f: &Fixture, plan: i64| {
+        let (source, state) = engine_and_state();
+        let out = apply(&f.pool, &source, &state, plan, &|| false).unwrap();
+        assert_eq!((out.done, out.failed), (0, 1), "{out:?}");
+        let steps = f.pool.with_store(|s| s.plan_steps(plan)).unwrap();
+        let why = steps[0].error.clone().unwrap();
+        assert!(why.contains("could not all be read"), "{why}");
+    };
+
+    let f = Fixture::new();
+    let orphan = write(&f.root(), "junk/old.bin", 64);
+    f.pool.scan().unwrap();
+    let delete = PlanSpec::DeleteOrphans {
+        root_id: f.pool.roots()[0].0,
+        prefix: String::new(),
+    };
+    let delete = f.pool.create_plan(&delete).unwrap().unwrap();
+    lose_the_disk(&f);
+    refused(&f, delete);
+    assert!(orphan.exists());
+
+    let f = Fixture::new();
+    let kept = write(&f.root(), "old/X/film", 64);
+    f.pool.scan().unwrap();
+    let old = f.root().join("old");
+    add_and_rematch(&f.pool, CROSS_SEED, "X", Some(&old), &[("X/film", 64)]);
+    let relocate = PlanSpec::Relocate {
+        infohash: CROSS_SEED.into(),
+        dest_root_id: f.pool.roots()[0].0,
+        dest_rel: "new".into(),
+    };
+    let relocate = f.pool.create_plan(&relocate).unwrap().unwrap();
+    let files = ["X/film".to_owned()];
+    let payload = || crate::pool_trash::torrent_payload(&f.pool, CROSS_SEED, &old, &files);
+    assert!(payload().is_ok());
+    lose_the_disk(&f);
+    f.assign(&[]);
+    refused(&f, relocate);
+    let why = payload().unwrap_err().to_string();
+    assert!(why.contains("could not all be read"), "{why}");
+    assert!(kept.exists() && !f.root().join("new").exists());
+}
+
+/// A download has no handle to read its files by until its add returns.
+#[test]
+fn a_download_being_added_makes_the_view_unknown() {
+    let f = Fixture::new();
+    let state = Arc::new(StateMap::new());
+    f.pool.set_state(Arc::clone(&state));
+    let engine = MockEngine::new();
+    downloads::set_gate(&engine, &state, &f.p, Gate::Open);
+    let held = engine.hold_next("add_torrent_download");
+    let at = f.dir.path().join("downloads");
+    std::thread::scope(|s| {
+        s.spawn(|| download(&engine, &state, &f.p, InfoHash([0xdd; 20]), &at));
+        held.wait_entered();
+        let found = f.pool.in_progress();
+        held.release();
+        assert_eq!(found.unknown(), Some("a download is being added"));
+    });
+    assert_eq!(f.pool.in_progress().unknown(), None);
+}
+
 /// `torrentd pool scan` has no session to ask: the records say what the next
-/// boot goes on downloading.
+/// boot goes on downloading, judged by the registry as the daemon judges them.
+/// With no record, the registry is not opened.
 #[test]
 fn the_offline_view_reads_the_records() {
     let f = Fixture::new();
-    let ih = f.record();
-    let link = f.link("X/film");
     let mut cfg = Config::minimal_for_tests(f.dir.path(), true);
     cfg.profile = vec![test_entry("p", ProfileStatus::Active).config];
-    let found = super::RecordedDownloads::new(&cfg).in_progress();
+    let found = super::RecordedDownloads::new(&cfg)
+        .in_progress(|| panic!("no record to judge"))
+        .unwrap();
+    assert_eq!(found, InProgress::none());
+
+    let ih = f.record();
+    let link = f.link("X/film");
+    let registry = || {
+        Ok(AssignmentRegistry::new_empty(
+            f.dir.path().join("registry.db"),
+        ))
+    };
+    let offline = || {
+        super::RecordedDownloads::new(&cfg)
+            .in_progress(registry)
+            .unwrap()
+    };
+    let found = offline();
     assert!(found.contains(&ih.to_hex()));
     assert_eq!(found.writer_at(&link), Some(ih.to_hex().as_str()));
+
+    registry().unwrap().assign(ih, f.p.clone()).unwrap();
+    assert!(offline().contains(&ih.to_hex()));
+    registry().unwrap().remove(&ih).unwrap();
+    registry().unwrap().assign(ih, ProfileId::new("q")).unwrap();
+    assert_eq!(offline(), InProgress::none());
+    registry().unwrap().remove(&ih).unwrap();
+    std::fs::remove_file(f.store.path_for(&f.p, &ih)).unwrap();
+    assert_eq!(offline(), InProgress::none());
 }
