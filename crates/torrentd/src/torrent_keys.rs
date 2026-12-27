@@ -155,13 +155,24 @@ mod tests {
 
         let refusal = super::refuse_if_rekeyed(&v2, &path).unwrap_err();
         assert!(refusal.reason.contains(&v1), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("does not key it by"),
+            "{}",
+            refusal.reason
+        );
         assert!(!refusal.isolation);
         assert!(super::refuse_if_rekeyed(&v1, &path).is_ok());
         // Issue #612: a `.torrent` that names another torrent altogether, the
-        // library file replaced since the scan, is refused too.
+        // library file replaced since the scan, is refused too, and said to
+        // be another torrent rather than this one under another key.
         let other = libtorrent_safe::InfoHash([0x05; 20]).to_hex();
         let refusal = super::refuse_if_rekeyed(&other, &path).unwrap_err();
         assert!(refusal.reason.contains(&v1), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("names another torrent"),
+            "{}",
+            refusal.reason
+        );
         assert!(!refusal.isolation);
         let dir = tempfile::tempdir().unwrap();
         assert!(super::refuse_if_rekeyed(&v2, &dir.path().join("missing.torrent")).is_ok());

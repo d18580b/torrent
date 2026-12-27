@@ -133,6 +133,39 @@ fn an_import_whose_rename_never_happened_is_not_doubled_on_the_next_open() {
     );
 }
 
+/// Each copy an earlier import left takes the next free number. Run on a
+/// thread of its own, so a search that never reaches a free name fails here
+/// rather than hanging the suite.
+#[test]
+fn a_file_is_moved_aside_to_the_first_free_name() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("profile_assignments.json");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let file = file.clone();
+        move || {
+            for i in 0..4 {
+                fs::write(&file, i.to_string()).unwrap();
+                tx.send(move_aside(&file).unwrap()).unwrap();
+            }
+        }
+    });
+    for (i, suffix) in ["imported", "imported.1", "imported.2", "imported.3"]
+        .into_iter()
+        .enumerate()
+    {
+        let to = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the file was moved aside");
+        assert_eq!(
+            to,
+            dir.path()
+                .join(format!("profile_assignments.json.{suffix}"))
+        );
+        assert_eq!(fs::read_to_string(&to).unwrap(), i.to_string());
+    }
+}
+
 #[test]
 fn an_import_that_contradicts_the_database_is_refused_whole() {
     let dir = tempdir().unwrap();
