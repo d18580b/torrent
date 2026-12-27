@@ -4,6 +4,7 @@
 mod cross_site;
 mod oidc;
 mod pool;
+mod pool_downloads;
 mod profiles;
 mod server;
 mod sessions;

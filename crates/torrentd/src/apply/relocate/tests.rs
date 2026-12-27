@@ -2261,6 +2261,29 @@ fn a_landed_move_that_cannot_be_made_durable_is_parked() {
     );
 }
 
+/// A landed move of a torrent added again since as a download is for a human:
+/// settling it would record the download's payload as the library's.
+#[test]
+fn a_landed_move_of_a_torrent_now_downloading_is_parked() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = interrupted(dir.path(), "new", land);
+    let now = Arc::new(StateMap::new());
+    boot.pool.set_state(Arc::clone(&now));
+    let engine = torrentd_engine::MockEngine::new();
+    let p = torrentd_engine::ProfileId::new("p");
+    let open = torrentd_engine::downloads::Gate::Open;
+    torrentd_engine::downloads::set_gate(&engine, &now, &p, open);
+    crate::pool_service::download_tests::download(
+        &engine,
+        &now,
+        &p,
+        libtorrent_safe::InfoHash::from_hex(&"ab".repeat(20)).unwrap(),
+        &dir.path().join("downloads"),
+    );
+    boot.redrive(&|| false);
+    boot.assert_unsettled("failed");
+}
+
 /// A session holding the torrent in neither place is not moved from there.
 #[test]
 fn a_landed_move_whose_session_is_elsewhere_is_parked() {

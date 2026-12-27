@@ -1064,6 +1064,182 @@ fn restart_mid_verification(stop: Stop, at: Interrupt) {
     }
 }
 
+/// Issue #828: a download with every file at its full size and half its bytes
+/// not there is in no pool operation, before a SIGKILL and after the boot that
+/// goes on with it, whether the pool holds a hard link of its file or a
+/// cross-seed over one. Once it completes it goes into the library by the
+/// route `docs/operations.md` gives, and an adopted torrent whose payload then
+/// fails its hash is paused and never becomes a download again.
+#[test]
+#[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
+fn a_download_stays_out_of_the_pool_across_a_sigkill_and_enters_it_complete() {
+    use sha1::Digest;
+
+    const PIECE: usize = 16384;
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    // Apart from the state directory, which the config is held to.
+    let disk = tempfile::tempdir_in(p.parent().unwrap()).unwrap();
+    let downloads = disk.path();
+    let (root, library) = (p.join("pool"), p.join("library"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&library).unwrap();
+    let whole = [vec![1u8; PIECE], vec![2u8; PIECE]].concat();
+    let half = [vec![1u8; PIECE], vec![0u8; PIECE]].concat();
+    // `source` alone sets the two torrents' info-hashes apart.
+    let torrent = |source: &str| {
+        let mut t = format!(
+            "d4:infod6:lengthi{}e4:name4:film12:piece lengthi{PIECE}e6:pieces40:",
+            whole.len()
+        )
+        .into_bytes();
+        for piece in whole.chunks(PIECE) {
+            t.extend_from_slice(&sha1::Sha1::digest(piece));
+        }
+        t.extend_from_slice(format!("6:source{}:{source}ee", source.len()).as_bytes());
+        let ih = libtorrent_safe::info_hash_from_torrent(&t).unwrap();
+        (t, ih.to_hex())
+    };
+    let (own, ih) = torrent("a");
+    let (cross, cross_ih) = torrent("bb");
+    std::fs::write(library.join("own.torrent"), &own).unwrap();
+    std::fs::write(library.join("cross.torrent"), &cross).unwrap();
+    let film = downloads.join("film");
+    std::fs::write(&film, &half).unwrap();
+    std::fs::write(downloads.join(".torrentd-download-dir"), b"").unwrap();
+    std::fs::hard_link(&film, root.join("film")).unwrap();
+
+    let addr = &free_http();
+    let cfg = write_config(p, free_port(), addr);
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!(
+        "download_dir = \"{}\"\ndownload_free_space_reserve = 0\n\
+         \n[pool]\nroots = [\"{}\"]\nlibrary_dir = \"{}\"\nallow_mutations = true\n",
+        downloads.display(),
+        root.display(),
+        library.display()
+    ));
+    std::fs::write(&cfg, text).unwrap();
+    let torrents = p.join("torrents").join(PROFILE);
+    std::fs::create_dir_all(&torrents).unwrap();
+    let record = torrents.join(format!("{ih}.download"));
+    let save_path = downloads.display().to_string();
+    std::fs::write(torrents.join(format!("{ih}.torrent")), &own).unwrap();
+    std::fs::write(torrents.join(format!("{ih}.save_path")), save_path).unwrap();
+    std::fs::write(&record, b"").unwrap();
+
+    let log = DaemonLog::new(p);
+    let spawn = || {
+        let daemon = Running(
+            Command::new(env!("CARGO_BIN_EXE_torrentd"))
+                .arg("--config")
+                .arg(&cfg)
+                .stdout(log.stdio())
+                .stderr(log.stdio())
+                .spawn()
+                .expect("spawn daemon"),
+        );
+        wait_healthy(addr);
+        daemon
+    };
+    let post = |path: &str, body: serde_json::Value| -> (u16, serde_json::Value) {
+        let body = (!body.is_null()).then(|| body.to_string());
+        let (code, body) = http(addr, "POST", path, body.as_deref());
+        (code, serde_json::from_str(&body).unwrap_or_default())
+    };
+    let scan = || assert_eq!(post("/v1/pool/scan", serde_json::Value::Null).0, 200);
+    let adopt = |ihs: &[&str]| {
+        let selector = serde_json::json!({"kind": "infohashes", "infohashes": ihs});
+        let (code, r) = post(
+            "/v1/pool/adoptions",
+            serde_json::json!({"profile_id": PROFILE, "selector": selector}),
+        );
+        assert_eq!(code, 200, "{r}");
+        r
+    };
+    let left_alone = || {
+        // Its first check over: half of it is there.
+        poll("the download's check", Duration::from_secs(30), || {
+            let phase = torrent_phase(addr, &ih)?;
+            (phase != "checking" && phase != "idle").then_some(())
+        });
+        scan();
+        for ih in [&ih, &cross_ih] {
+            assert_eq!(pool_state(addr, ih).as_deref(), Some("missing"), "{ih}");
+        }
+        let r = adopt(&[&ih, &cross_ih]);
+        assert_eq!(r["refused"].as_array().unwrap().len(), 2, "{r}");
+        let orphans = serde_json::json!({"kind": "delete_orphans", "root_id": 1, "prefix": ""});
+        let (code, r) = post("/v1/pool/plans", orphans);
+        assert_eq!(code, 409, "{r}");
+        let (_, r) = post(
+            "/v1/pool/verifications",
+            serde_json::json!({"infohashes": [ih]}),
+        );
+        assert_eq!(r["skipped"][0]["reason"], "still downloading", "{r}");
+        let (code, r) = post("/v1/pool/drift-check", serde_json::Value::Null);
+        assert_eq!(code, 200, "{r}");
+        assert!(!r.to_string().contains(&cross_ih), "{r}");
+        let phase = torrent_phase(addr, &ih);
+        assert!(!matches!(phase.as_deref(), Some("paused" | "seeding")));
+        assert!(record.exists(), "still a download");
+        assert_eq!(std::fs::read(root.join("film")).unwrap(), half);
+    };
+
+    let mut daemon = spawn();
+    left_alone();
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    let daemon = spawn();
+    left_alone();
+
+    // The rest arrives, written in place as libtorrent writes it.
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::File::options().write(true).open(&film).unwrap();
+        f.write_all_at(&whole[PIECE..], PIECE as u64).unwrap();
+    }
+    let recheck = format!("/v1/torrents/{ih}/recheck");
+    assert!(post(&recheck, serde_json::Value::Null).0 < 300);
+    poll("the download to complete", Duration::from_secs(60), || {
+        (!record.exists() && torrent_phase(addr, &ih)? == "seeding").then_some(())
+    });
+
+    // Into the library: out of its session, then scanned and adopted.
+    let (code, body) = http(addr, "DELETE", &format!("/v1/torrents/{ih}"), None);
+    assert!(code < 300, "{code}: {body}");
+    poll("the torrent to leave", Duration::from_secs(30), || {
+        torrent_phase(addr, &ih).is_none().then_some(())
+    });
+    assert!(film.exists(), "the payload stays");
+    scan();
+    assert_eq!(pool_state(addr, &ih).as_deref(), Some("shared"));
+    let r = adopt(&[&ih]);
+    assert_eq!(r["queued_for_verification"].as_array().unwrap().len(), 1);
+    poll("the adoption to seed", Duration::from_secs(60), || {
+        (torrent_phase(addr, &ih)? == "seeding").then_some(())
+    });
+    std::fs::remove_file(&film).unwrap();
+
+    // Bytes lost since: the re-hash fails. The adopted torrent is paused, and
+    // resumed it stays short of them, with no record to download it by.
+    std::fs::write(root.join("film"), &half).unwrap();
+    let body = serde_json::json!({"infohashes": [ih]});
+    assert_eq!(post("/v1/pool/verifications", body).0, 202);
+    poll("the failed re-hash", Duration::from_secs(60), || {
+        let paused = torrent_phase(addr, &ih)? == "paused";
+        (paused && pool_state(addr, &ih)? == "drifted").then_some(())
+    });
+    let resume = format!("/v1/torrents/{ih}/resume");
+    assert!(post(&resume, serde_json::Value::Null).0 < 300);
+    poll("the resume", Duration::from_secs(30), || {
+        (torrent_phase(addr, &ih)? == "incomplete").then_some(())
+    });
+    assert!(!record.exists());
+    daemon.stop();
+    assert_eq!(std::fs::read(root.join("film")).unwrap(), half);
+}
+
 /// Issue #192's acceptance: `delete_files` refuses a payload another loaded
 /// torrent has files at, however that torrent was added.
 ///

@@ -589,6 +589,9 @@ fn settle(
     let Ok(PlanSpec::Relocate { infohash, .. }) = serde_json::from_str(spec) else {
         return Err("the plan's stored request names no torrent to relocate".into());
     };
+    if pool.in_progress().contains(&infohash) {
+        return Err(format!("torrent {infohash} was added again since, and is downloading").into());
+    }
     let files: Vec<_> = pool
         .with_store(|s| s.torrent_files(&infohash))
         .map_err(|e| format!("could not read torrent {infohash}'s file list: {e}"))?
@@ -1328,7 +1331,19 @@ fn torrent_at(pool: &PoolService, dir: &Path) -> Result<String, String> {
 
 /// Re-run the planner's relocate refusals against the index as it is now.
 fn recheck_relocatable(pool: &PoolService, infohash: &str, src: &Path) -> Result<(), String> {
+    let downloads = pool.in_progress();
+    if let Some(why) = downloads.unknown() {
+        return Err(format!(
+            "the files of a download in progress could not all be read, so whether it is writing \
+             this torrent's is unknown: {why}"
+        ));
+    }
     pool.with_store(|store| {
+        let writing = torrentd_pool::plan::move_refusal(store, infohash, Some(src), &downloads)
+            .map_err(|e| e.to_string())?;
+        if let Some(why) = writing {
+            return Err(why);
+        }
         match store.adoption_state(infohash).map_err(|e| e.to_string())? {
             Some(AdoptionState::Adopted) | Some(AdoptionState::Matched) => {}
             Some(AdoptionState::Overlap) | Some(AdoptionState::Shared) => {

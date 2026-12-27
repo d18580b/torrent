@@ -190,6 +190,9 @@ impl std::fmt::Display for PayloadRefusal {
 ///    drift check does not compare them: a reboot or a remount renumbers
 ///    them without touching a byte.
 ///
+/// Nothing of a download in progress is trashed, nor any file one is writing
+/// ([`PoolService::in_progress`](crate::pool_service::PoolService)).
+///
 /// A listed file that is on neither the disk nor the index was never
 /// written, and is skipped. Refused as [`PayloadRefusal::Shared`] when other
 /// torrents claim any of this one's files, before any file is stat'd.
@@ -213,6 +216,18 @@ pub fn torrent_payload(
             path.display(),
         ))
     };
+    let downloads = pool.in_progress();
+    if downloads.contains(infohash) {
+        return Err(PayloadRefusal::Unproven(
+            "the torrent is still downloading".to_owned(),
+        ));
+    }
+    if let Some(why) = downloads.unknown() {
+        return Err(PayloadRefusal::Unproven(format!(
+            "the files of a download in progress could not all be read, so whether it is writing \
+             this torrent's is unknown: {why}"
+        )));
+    }
     let mut located = Vec::with_capacity(files.len());
     for file in files {
         let path = save_path.join(file);
@@ -281,6 +296,13 @@ pub fn torrent_payload(
         }
         if !md.is_file() {
             return unproven(format!("{} is not a regular file", path.display()));
+        }
+        if let Some(writer) = downloads.writer_at(&path) {
+            return unproven(format!(
+                "{} is the same file on disk as one download {writer}, still in progress, is \
+                 writing",
+                path.display(),
+            ));
         }
         let stamp = (row.size, row.mtime_ns);
         if torrentd_pool::scan::content_stamp(&md) != stamp {

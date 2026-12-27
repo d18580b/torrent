@@ -22,6 +22,7 @@
 use tracing::info;
 use tracing::warn;
 
+use crate::downloads::InProgress;
 use crate::model::AdoptionState;
 use crate::model::PoolError;
 use crate::now_secs;
@@ -52,11 +53,17 @@ pub struct DriftReport {
     pub unmounted_dirs: Vec<std::path::PathBuf>,
     /// Torrents this pass could not vouch for and found no change in: over a
     /// root unreadable before or during the pass, with a file under one of
-    /// [`Self::unmounted_dirs`], or with a file that could not be stated.
+    /// [`Self::unmounted_dirs`], with a file that could not be stated, with
+    /// one a download in progress is writing, or with a changed one that may
+    /// be, where [`Self::downloads_unknown`].
     /// Their state is left alone, so they are neither `drifted` nor known
     /// unchanged; an adopt refuses them rather than trust payload it could
     /// not see.
     pub unchecked: Vec<String>,
+    /// Why some file a download in progress is writing may not be known
+    /// ([`InProgress::unknown`]), if any may. A changed file then may be one,
+    /// and is not evidence of drift.
+    pub downloads_unknown: Option<String>,
 }
 
 /// Whether `root` can vouch for a not-found: present, listable, and not
@@ -170,9 +177,21 @@ fn probe(root_id: i64, root: &std::path::Path, report: &mut DriftReport) -> bool
 ///
 /// Only claimed files are stated: unclaimed bytes have no torrent to
 /// invalidate, and on a large pool they are the overwhelming majority.
-#[tracing::instrument(name = "pool.drift", level = "info", skip_all, err(level = "info"))]
 pub fn detect(
     store: &mut PoolStore,
+    root_path_of: impl Fn(i64) -> Option<std::path::PathBuf>,
+) -> Result<DriftReport, PoolError> {
+    detect_beside(store, &InProgress::none(), root_path_of)
+}
+
+/// [`detect`], beside `downloads`. One of them is not stated: its files change
+/// because it is writing them. A torrent one of whose files is being written is
+/// not drifted for it either, but left [unchecked](DriftReport::unchecked), as
+/// is one with a changed file where what is being written is not all known.
+#[tracing::instrument(name = "pool.drift", level = "info", skip_all, err(level = "info"))]
+pub fn detect_beside(
+    store: &mut PoolStore,
+    downloads: &InProgress,
     root_path_of: impl Fn(i64) -> Option<std::path::PathBuf>,
 ) -> Result<DriftReport, PoolError> {
     let infohashes: Vec<String> = store.torrents()?.into_iter().map(|t| t.infohash).collect();
@@ -185,11 +204,12 @@ pub fn detect(
                 AdoptionState::Matched | AdoptionState::Adopted | AdoptionState::Shared
             )
         },
+        downloads,
         root_path_of,
     )
 }
 
-/// [`detect`], over only the torrents an adopt is about to plan.
+/// [`detect_beside`], over only the torrents an adopt is about to plan.
 ///
 /// The adopt's fast path trusts the previous client's completion claim, which
 /// is only as fresh as the last drift pass, and the last scan may be weeks
@@ -204,12 +224,14 @@ pub fn detect(
 pub fn detect_before_adopt(
     store: &mut PoolStore,
     infohashes: &[String],
+    downloads: &InProgress,
     root_path_of: impl Fn(i64) -> Option<std::path::PathBuf>,
 ) -> Result<DriftReport, PoolError> {
     detect_among(
         store,
         infohashes,
         |state| matches!(state, AdoptionState::Matched | AdoptionState::Shared),
+        downloads,
         root_path_of,
     )
 }
@@ -230,9 +252,21 @@ fn detect_among(
     store: &mut PoolStore,
     infohashes: &[String],
     checks: impl Fn(AdoptionState) -> bool,
+    downloads: &InProgress,
     root_path_of: impl Fn(i64) -> Option<std::path::PathBuf>,
 ) -> Result<DriftReport, PoolError> {
-    let mut report = DriftReport::default();
+    let mut report = DriftReport {
+        downloads_unknown: downloads.unknown().map(str::to_owned),
+        ..DriftReport::default()
+    };
+    if let Some(why) = &report.downloads_unknown {
+        warn!(
+            target: "torrentd_pool::drift",
+            torrent_count = infohashes.len(),
+            error.cause = %why,
+            "the files of a download in progress could not all be read; no changed file is counted as drift",
+        );
+    }
     let mut probes = RootProbes::default();
     let mut devs = DevMap::default();
     // Each torrent with evidence, or with a file it could not check:
@@ -247,7 +281,7 @@ fn detect_among(
         let Some(state) = store.adoption_state(infohash)? else {
             continue;
         };
-        if !checks(state) {
+        if !checks(state) || downloads.contains(infohash) {
             continue;
         }
         let Some((root_id, base_rel)) = store.adoption_base(infohash)? else {
@@ -278,9 +312,14 @@ fn detect_among(
             let path = root_path.join(&rel);
             match std::fs::metadata(&path) {
                 Ok(m) => {
-                    if same_file(&indexed, &m) {
-                        use std::os::unix::fs::MetadataExt;
+                    use std::os::unix::fs::MetadataExt;
+                    if downloads.writer_of((m.dev(), m.ino())).is_some() {
+                        unsure = true;
+                    } else if same_file(&indexed, &m) {
                         devs.learn(indexed.dev, m.dev());
+                    } else if downloads.unknown().is_some() {
+                        // It may be one a download is writing.
+                        unsure = true;
                     } else {
                         changed += 1;
                     }
@@ -558,7 +597,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let r = root.clone();
         let selected = ["aa".to_string(), "bb".to_string()];
-        let report = detect_before_adopt(&mut store, &selected, |_| {
+        let report = detect_before_adopt(&mut store, &selected, &InProgress::none(), |_| {
             calls.set(calls.get() + 1);
             if calls.get() == 2 {
                 // Unmounted between `aa`'s stats and `bb`'s.
@@ -697,7 +736,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let r = root.clone();
         let selected = ["aa".to_string(), "bb".to_string()];
-        let report = detect_before_adopt(&mut store, &selected, |_| {
+        let report = detect_before_adopt(&mut store, &selected, &InProgress::none(), |_| {
             calls.set(calls.get() + 1);
             if calls.get() == 2 {
                 // Emptied after `aa`'s stats; `bb` is no longer configured.
@@ -866,7 +905,10 @@ mod tests {
         rewrite_in_place(&root, "bb");
         let r = root.clone();
         let report =
-            detect_before_adopt(&mut store, &["aa".to_string()], |_| Some(r.clone())).unwrap();
+            detect_before_adopt(&mut store, &["aa".to_string()], &InProgress::none(), |_| {
+                Some(r.clone())
+            })
+            .unwrap();
 
         assert_eq!(report.drifted, vec!["aa".to_string()]);
         assert_eq!(state_of(&store, "aa"), AdoptionState::Drifted);
@@ -900,7 +942,10 @@ mod tests {
         rewrite_in_place(&root, "cc");
         let r = root.clone();
         let selected = ["cc".to_string()];
-        let report = detect_before_adopt(&mut store, &selected, |_| Some(r.clone())).unwrap();
+        let report = detect_before_adopt(&mut store, &selected, &InProgress::none(), |_| {
+            Some(r.clone())
+        })
+        .unwrap();
         assert!(report.drifted.is_empty());
         assert_eq!(state_of(&store, "cc"), AdoptionState::Adopted);
 

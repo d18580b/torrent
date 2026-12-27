@@ -18,7 +18,7 @@ mod tests;
 /// Delete a file, re-proving at the last moment that nothing is using it.
 ///
 /// "Unclaimed" is a statement about the index, and the index is a snapshot.
-/// Five things have to hold, because an irreversible operation should not
+/// Six things have to hold, because an irreversible operation should not
 /// rest on any one of them:
 ///
 /// 1. No torrent claims the file *now*, not when the plan was drafted.
@@ -57,6 +57,10 @@ mod tests;
 ///    an alias of a claimed file whose own row was carried from before a
 ///    renumbering, which no lookup through the index can find; check 3
 ///    missed it too when it still compared device and inode.
+/// 6. No download in progress is writing the file: its live
+///    `(device, inode)` is none of theirs
+///    ([`PoolService::in_progress`](crate::pool_service::PoolService)), read
+///    again whenever a torrent is loaded, removed or assigned.
 ///
 /// The path is walked from the root one directory at a time with
 /// `O_NOFOLLOW`, so a directory swapped for a symlink after planning stops the
@@ -74,7 +78,10 @@ pub(super) fn delete_file(
     guards: &mut DeleteGuards,
 ) -> Result<(), StepFailure> {
     let (root, rel, stamp, indexed) = sanctioned_delete(pool, path, guards)?;
-    let mut claimed_twin = |live| guards.claimed_twin(pool, indexed, live);
+    let mut claimed_twin = |live| {
+        guards.refuse_download(pool, live)?;
+        guards.claimed_twin(pool, indexed, live)
+    };
     move_into_trash(&root, path, &rel, stamp, Some(&mut claimed_twin), bucket).map_err(
         |e| match e {
             StepFailure::Unknown(e) => StepFailure::Unknown(format!(
@@ -104,7 +111,7 @@ type Identity = (u64, u64);
 /// Checks 1 and 4 of [`delete_file`] for `path`, whose root, path relative
 /// to it, indexed `(size, mtime)` and indexed identity it returns, or why
 /// the delete is refused. Checks 3 and 5 need the file's live metadata and
-/// are made by [`move_into_trash`].
+/// are made by [`move_into_trash`], and check 6 beside check 5.
 fn sanctioned_delete(
     pool: &PoolService,
     path: &Path,
@@ -277,6 +284,9 @@ pub(super) struct DeleteGuards {
     generation: Option<i64>,
     by_root: std::collections::HashMap<i64, torrentd_pool::plan::DeleteGuard>,
     claimed: Option<std::collections::HashSet<(u64, u64)>>,
+    /// The downloads in progress, and what [`PoolService::owned_generation`]
+    /// read before they were.
+    downloads: Option<((u64, u64), torrentd_pool::InProgress)>,
 }
 
 impl DeleteGuards {
@@ -291,6 +301,34 @@ impl DeleteGuards {
             self.generation = Some(generation);
         }
         Ok(())
+    }
+
+    /// Refuse a file that a download in progress is writing, stat'd now as
+    /// `live`: check 6 of [`delete_file`].
+    fn refuse_download(&mut self, pool: &PoolService, live: Identity) -> Result<(), String> {
+        let now = pool.owned_generation();
+        // An unknown is not kept: the next file may find it told.
+        let current =
+            |(at, d): &((u64, u64), torrentd_pool::InProgress)| *at == now && d.unknown().is_none();
+        if !self.downloads.as_ref().is_some_and(current) {
+            self.downloads = Some((now, pool.in_progress()));
+        }
+        let Some((_, downloads)) = &self.downloads else {
+            return Ok(());
+        };
+        if let Some(why) = downloads.unknown() {
+            return Err(format!(
+                "the files of a download in progress could not all be read, so whether this is \
+                 one is unknown: {why}"
+            ));
+        }
+        match downloads.writer_of(live) {
+            Some(writer) => Err(format!(
+                "it is the same file on disk as one download {writer}, still in progress, is \
+                 writing"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The claimed file, under any root, that a file indexed as `indexed`

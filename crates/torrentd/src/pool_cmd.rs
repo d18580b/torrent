@@ -85,7 +85,15 @@ fn scan_inner(
         import_legacy(store, &open_registry(cfg)?)?;
     }
 
-    let m = torrentd_pool::match_all(store)?;
+    // No session runs to say what is downloading, but the next boot goes on with
+    // every download on record.
+    let downloads = recorded_downloads(cfg)?;
+    if let Some(why) = downloads.unknown() {
+        println!(
+            "  a torrent sharing a file with a download in progress may read as matched: {why}"
+        );
+    }
+    let m = torrentd_pool::match_all_beside(store, &downloads)?;
     println!(
         "\n{} files ({}) across {} torrents",
         files,
@@ -147,7 +155,9 @@ fn check_to(cfg: &Config, out: &mut dyn Write) -> anyhow::Result<()> {
     }
     let mut store = PoolStore::open(&db)?;
     let roots: HashMap<i64, std::path::PathBuf> = store.roots()?.into_iter().collect();
-    let report = torrentd_pool::drift::detect(&mut store, |id| roots.get(&id).cloned())?;
+    let downloads = recorded_downloads(cfg)?;
+    let report =
+        torrentd_pool::drift::detect_beside(&mut store, &downloads, |id| roots.get(&id).cloned())?;
 
     for line in unseen_lines(&report) {
         writeln!(out, "{line}")?;
@@ -203,6 +213,11 @@ fn unseen_lines(report: &torrentd_pool::drift::DriftReport) -> Vec<String> {
         lines.push(format!(
             "{} claimed file(s) could not be stated (permission or I/O error)",
             report.files_unreadable
+        ));
+    }
+    if let Some(why) = &report.downloads_unknown {
+        lines.push(format!(
+            "a changed file is not counted, since a download in progress may be writing it: {why}"
         ));
     }
     if !report.unchecked.is_empty() {
@@ -280,6 +295,12 @@ fn open_registry(cfg: &Config) -> anyhow::Result<AssignmentRegistry> {
     let db = cfg.registry_path();
     AssignmentRegistry::open(&db, cfg.registry_import())
         .with_context(|| format!("open the assignment registry at {}", db.display()))
+}
+
+/// The downloads the next boot goes on with, by the records and the registry
+/// it reads.
+fn recorded_downloads(cfg: &Config) -> anyhow::Result<torrentd_pool::InProgress> {
+    crate::pool_service::RecordedDownloads::new(cfg).in_progress(|| open_registry(cfg))
 }
 
 /// Fold the registry's assignments into the index.
@@ -517,6 +538,77 @@ listen_interfaces = "0.0.0.0:6881"
         );
     }
 
+    /// [`scanned_pool`], whose torrent profile `p` has on record as a download
+    /// of the file `pool/a`, and the registry gives to `owner`.
+    fn downloading_pool(dir: &Path, owner: &str) -> (Config, String) {
+        use torrentd_engine::FsTorrentStore;
+        use torrentd_engine::InfoHash;
+        use torrentd_engine::ProfileId;
+        use torrentd_engine::TorrentStore;
+
+        use crate::profile_registry::test_entry;
+        use crate::profile_registry::ProfileStatus;
+
+        let (mut cfg, ih) = scanned_pool(dir);
+        cfg.profile = vec![test_entry("p", ProfileStatus::Active).config];
+        let (p, hash) = (ProfileId::new("p"), InfoHash::from_hex(&ih).unwrap());
+        let store = FsTorrentStore::new(cfg.torrent_dir.clone());
+        let torrent = std::fs::read(dir.join("library/t.torrent")).unwrap();
+        store.write(&p, &hash, &torrent).unwrap();
+        let at = dir.join("pool");
+        store
+            .write_save_path(&p, &hash, at.to_str().unwrap())
+            .unwrap();
+        store.record_download(&p, &hash).unwrap();
+        let registry = open_registry(&cfg).unwrap();
+        registry.assign(hash, ProfileId::new(owner)).unwrap();
+        (cfg, ih)
+    }
+
+    fn state_of(cfg: &Config, ih: &str) -> Option<AdoptionState> {
+        let store = PoolStore::open(&cfg.pool_db_path()).unwrap();
+        store.adoption_state(ih).unwrap()
+    }
+
+    /// `pool scan` places no download on record, and `pool check` takes no
+    /// change to one for drift.
+    #[test]
+    fn a_scan_and_a_check_leave_a_recorded_download_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, ih) = downloading_pool(dir.path(), "p");
+        assert_eq!(state_of(&cfg, &ih), Some(AdoptionState::Matched));
+        std::fs::write(dir.path().join("pool/a"), b"yy").unwrap();
+        assert_eq!(
+            output(|out| check_to(&cfg, out)),
+            "no drift: every claimed file matches the indexed snapshot\n"
+        );
+        assert_eq!(state_of(&cfg, &ih), Some(AdoptionState::Matched));
+
+        std::fs::write(dir.path().join("pool/a"), b"x").unwrap();
+        scan(&cfg).unwrap();
+        assert_eq!(state_of(&cfg, &ih), Some(AdoptionState::Missing));
+    }
+
+    /// A record a removal left behind, of a torrent another profile has since
+    /// adopted, is no download's: the scan keeps the torrent `adopted`, with
+    /// its files, as the daemon's does.
+    #[test]
+    fn a_scan_keeps_an_adopted_torrent_with_a_leftover_download_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, ih) = downloading_pool(dir.path(), "q");
+        let store = PoolStore::open(&cfg.pool_db_path()).unwrap();
+        let (root_id, _) = store.roots().unwrap()[0].clone();
+        let adopted = AdoptionState::Adopted;
+        store
+            .set_adoption(&ih, adopted, Some(root_id), Some(""), Some(1), None, None)
+            .unwrap();
+        drop(store);
+        scan(&cfg).unwrap();
+        assert_eq!(state_of(&cfg, &ih), Some(adopted));
+        let store = PoolStore::open(&cfg.pool_db_path()).unwrap();
+        assert_eq!(store.claims_of(&ih).unwrap().len(), 1);
+    }
+
     /// `pool status` reads the index as the scan left it: the counts, the
     /// states, and each root's rollup.
     #[test]
@@ -675,14 +767,16 @@ listen_interfaces = "0.0.0.0:6881"
             unreadable_roots: vec!["/mnt/a".into()],
             unmounted_dirs: vec!["/mnt/b/disk".into()],
             unchecked: vec!["x".into(), "y".into(), "z".into()],
+            downloads_unknown: Some("its disk is missing".into()),
             ..DriftReport::default()
         };
         let lines = unseen_lines(&report);
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 5, "{lines:?}");
         assert!(lines[0].starts_with("root unreadable") && lines[0].ends_with("/mnt/a"));
         assert!(lines[1].ends_with("/mnt/b/disk"));
         assert!(lines[2].starts_with("2 claimed file(s)"));
-        assert!(lines[3].starts_with("3 torrent(s) left unchecked"));
+        assert!(lines[3].ends_with("its disk is missing"));
+        assert!(lines[4].starts_with("3 torrent(s) left unchecked"));
     }
 
     #[test]

@@ -774,8 +774,16 @@ fn an_adopt_that_verifies_carries_the_paired_fastresumes_trackers() {
         )]));
     let profiles = ProfileRegistry::new(vec![test_entry("p", ProfileStatus::Active)]);
     let adopt = || {
-        super::execute_adopt(&pool, &source, &profiles, &ih, ProfileId::new("p"), false)
-            .unwrap_or_else(|e| panic!("{}", e.reason))
+        super::execute_adopt(
+            &pool,
+            &source,
+            &profiles,
+            &ih,
+            ProfileId::new("p"),
+            &Default::default(),
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.reason))
     };
 
     // Incomplete: planned as a verify.
@@ -839,8 +847,16 @@ fn a_fast_path_adopt_persists_its_torrent_and_the_library_backs_it() {
             std::sync::Arc::clone(&engine) as std::sync::Arc<dyn TorrentEngine>,
         )]));
     let profiles = ProfileRegistry::new(vec![test_entry("p", ProfileStatus::Active)]);
-    let adopted = super::execute_adopt(&pool, &source, &profiles, &ih, ProfileId::new("p"), false)
-        .unwrap_or_else(|e| panic!("{}", e.reason));
+    let adopted = super::execute_adopt(
+        &pool,
+        &source,
+        &profiles,
+        &ih,
+        ProfileId::new("p"),
+        &Default::default(),
+        false,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.reason));
     assert_eq!(adopted, super::Adopted::FastPath);
     assert_eq!(
         store.read(&ProfileId::new("p"), &hash).unwrap().as_deref(),
@@ -946,8 +962,16 @@ fn an_adopt_does_not_read_a_torrent_past_the_cap() {
     .unwrap();
     let profiles = ProfileRegistry::new(vec![test_entry("p", ProfileStatus::Active)]);
 
-    let adopted = super::execute_adopt(&pool, &source, &profiles, &ih, ProfileId::new("p"), false)
-        .unwrap_or_else(|e| panic!("{}", e.reason));
+    let adopted = super::execute_adopt(
+        &pool,
+        &source,
+        &profiles,
+        &ih,
+        ProfileId::new("p"),
+        &Default::default(),
+        false,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.reason));
     assert_eq!(adopted, super::Adopted::QueuedForVerification);
     assert!(engine.calls().is_empty(), "{:?}", engine.calls());
     assert_eq!(
@@ -1065,14 +1089,22 @@ fn the_drift_pass_before_an_adopt_takes_rewritten_payload_off_the_fast_path() {
         )]));
     let profiles = ProfileRegistry::new(vec![test_entry("p", ProfileStatus::Active)]);
     let dry_run = || {
-        super::execute_adopt(&pool, &source, &profiles, &ih, ProfileId::new("p"), true)
-            .unwrap_or_else(|e| panic!("{}", e.reason))
+        super::execute_adopt(
+            &pool,
+            &source,
+            &profiles,
+            &ih,
+            ProfileId::new("p"),
+            &Default::default(),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.reason))
     };
 
     // Untouched since the scan: the pass finds nothing and the fast path
     // stands.
     let report = pool
-        .check_drift_before_adopt(std::slice::from_ref(&ih))
+        .check_drift_before_adopt(std::slice::from_ref(&ih), &Default::default())
         .unwrap();
     assert!(report.drifted.is_empty(), "{report:?}");
     assert_eq!(dry_run(), super::Adopted::FastPath);
@@ -1082,7 +1114,7 @@ fn the_drift_pass_before_an_adopt_takes_rewritten_payload_off_the_fast_path() {
     std::fs::write(dir.path().join("pool/a"), b"y").unwrap();
     assert_eq!(dry_run(), super::Adopted::FastPath);
     let report = pool
-        .check_drift_before_adopt(std::slice::from_ref(&ih))
+        .check_drift_before_adopt(std::slice::from_ref(&ih), &Default::default())
         .unwrap();
     assert_eq!(report.drifted, vec![ih.clone()]);
     assert_eq!(dry_run(), super::Adopted::QueuedForVerification);

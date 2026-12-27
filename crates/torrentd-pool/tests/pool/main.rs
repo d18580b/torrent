@@ -6,10 +6,12 @@
 //!
 //! One test binary, a module per part of the pool: `matching` (placement,
 //! and what a rescan keeps), `drift`, `tree` (rollups and listings),
-//! `registry`, `adopt`, `plans`, `scan`, `migrate` and `transactions`. The
-//! helpers below are shared by all of them.
+//! `registry`, `adopt`, `downloads` (what one in progress keeps its hands
+//! on), `plans`, `scan`, `migrate` and `transactions`. The helpers below are
+//! shared by all of them.
 
 mod adopt;
+mod downloads;
 mod drift;
 mod matching;
 mod migrate;
@@ -32,6 +34,7 @@ use torrentd_pool::model::PoolTorrent;
 use torrentd_pool::model::TorrentFileRow;
 use torrentd_pool::plan::PlanSpec;
 use torrentd_pool::store::PlanDelete;
+use torrentd_pool::InProgress;
 use torrentd_pool::PoolStore;
 
 // ---------------------------------------------------------------------------

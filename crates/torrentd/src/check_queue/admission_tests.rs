@@ -989,6 +989,7 @@ fn adoptions_held_for_a_fenced_profile_log_once_per_tick() {
                 &w.profiles,
                 &w.registry,
                 &mut logged,
+                &mut None,
             ),
             super::worker::Admission::Skipped,
         );
@@ -1094,6 +1095,78 @@ fn an_adoption_whose_library_torrent_was_replaced_is_dropped() {
         .iter()
         .any(|c| matches!(c, torrentd_engine::RecordedCall::AddTorrent(_))));
     assert_eq!((q.failed(), q.depth(), q.in_flight()), (1, 0, 0));
+    assert_eq!(w.registry.lookup(&queued), None, "the claim is released");
+}
+
+/// Issue #828: a download that began writing a queued adoption's file drops
+/// the adoption with its claim; while what a download writes cannot be told,
+/// the adoption waits.
+#[test]
+fn a_queued_adoption_is_dropped_once_a_download_writes_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, queued) = library_torrent(dir.path(), "film");
+    let mut pool = pool_with(dir.path(), queued, None);
+    pool.verify = Arc::new(super::VerifyQueue::new(4));
+    pool.with_store_mut(|s| {
+        s.replace_torrent_files(
+            &queued.to_hex(),
+            &[torrentd_pool::model::TorrentFileRow {
+                infohash: queued.to_hex(),
+                idx: 0,
+                rel_path: "film".into(),
+                size: 1,
+                pieces_root: None,
+                pad_file: false,
+            }],
+        )
+    })
+    .unwrap();
+    let w = Worker::new(dir.path());
+    let state = Arc::new(torrentd_engine::StateMap::new());
+    pool.set_state(Arc::clone(&state));
+    pool.set_source(Arc::clone(&w.source));
+    w.registry.assign(queued, ProfileId::new("p")).unwrap();
+    let q = pool.verify_queue();
+    q.enqueue(super::PendingVerify {
+        torrent_path: path,
+        save_path: dir.path().join("pool"),
+        ..pending(queued, "p")
+    });
+    let downloads = dir.path().join("downloads");
+    std::fs::create_dir(&downloads).unwrap();
+    std::fs::write(downloads.join("film"), b"x").unwrap();
+    std::fs::hard_link(downloads.join("film"), dir.path().join("pool/film")).unwrap();
+    let p = ProfileId::new("p");
+    torrentd_engine::downloads::set_gate(
+        &*w.engine,
+        &state,
+        &p,
+        torrentd_engine::downloads::Gate::Open,
+    );
+    crate::pool_service::download_tests::download(
+        &w.engine,
+        &state,
+        &p,
+        InfoHash([0xdd; 20]),
+        &downloads,
+    );
+    let added = || {
+        let calls = w.engine.calls();
+        calls
+            .iter()
+            .any(|c| matches!(c, torrentd_engine::RecordedCall::AddTorrent(_)))
+    };
+
+    w.engine
+        .inject_error("torrent_files", torrentd_engine::EngineError::Shutdown);
+    w.tick(&pool);
+    assert!(!added());
+    assert_eq!((q.failed(), q.depth(), q.in_flight()), (0, 1, 0), "waits");
+    assert_eq!(w.registry.lookup(&queued), Some(p));
+
+    w.tick(&pool);
+    assert!(!added());
+    assert_eq!((q.failed(), q.depth(), q.in_flight()), (1, 0, 0), "dropped");
     assert_eq!(w.registry.lookup(&queued), None, "the claim is released");
 }
 

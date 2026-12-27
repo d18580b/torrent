@@ -19,6 +19,9 @@
 //! actually right is libtorrent's job at adopt time — see the tiering note in
 //! the crate docs. That means a `Matched` verdict is a strong hint, not proof,
 //! and nothing destructive may rely on it alone.
+//!
+//! A download still in progress is not placed at all, and a file one is writing
+//! reads as not there, whatever its size: see [`crate::downloads`].
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -27,6 +30,7 @@ use std::path::PathBuf;
 
 use tracing::info;
 
+use crate::downloads::InProgress;
 use crate::model::AdoptionState;
 use crate::model::PoolError;
 use crate::model::TorrentFileRow;
@@ -52,6 +56,14 @@ const DRIFT_NOTE: &str = "on-disk stats changed since the last scan; needs verif
 /// as. It stays `adopted`: a session still holds it.
 const HELD_MISSING_NOTE: &str =
     "no payload found under any managed root; still adopted while a session holds it";
+
+/// What a download in progress reads as: `missing`, whatever is on disk.
+const DOWNLOADING_NOTE: &str =
+    "still downloading; it is matched by the first scan after it completes";
+
+/// What a torrent none of whose files is there but those a download is writing
+/// reads as.
+const WITHHELD_NOTE: &str = "a download in progress is writing its files";
 
 /// One torrent's placement: which root and base directory its files resolve
 /// against, and how completely.
@@ -85,10 +97,19 @@ pub fn match_all(store: &mut PoolStore) -> Result<MatchStats, PoolError> {
     // enumerates every file in every root as an orphan.
     //
     // No session's view is available, so every `adopted` verdict stands.
-    store.in_transaction(|store| match_all_inner(store, None, None))
+    match_all_beside(store, &InProgress::none())
 }
 
-/// [`match_all`], where the caller knows what the sessions serve.
+/// [`match_all`], beside `downloads`: none of them is matched, and no torrent
+/// is matched over a file one is writing.
+pub fn match_all_beside(
+    store: &mut PoolStore,
+    downloads: &InProgress,
+) -> Result<MatchStats, PoolError> {
+    store.in_transaction(|store| match_all_inner(store, None, None, downloads))
+}
+
+/// [`match_all_beside`], where the caller knows what the sessions serve.
 ///
 /// `loaded` maps the hex info-hash of every torrent a session holds to the
 /// `save_path` that session holds it at, or `None` where it could not be
@@ -113,8 +134,9 @@ pub fn match_all_serving(
     store: &mut PoolStore,
     loaded: &HashMap<String, Option<PathBuf>>,
     owned: &HashSet<String>,
+    downloads: &InProgress,
 ) -> Result<MatchStats, PoolError> {
-    store.in_transaction(|store| match_all_inner(store, Some(loaded), Some(owned)))
+    store.in_transaction(|store| match_all_inner(store, Some(loaded), Some(owned), downloads))
 }
 
 /// `(root_id, base)` of `save_path` under the managed root holding it, or
@@ -131,6 +153,7 @@ fn match_all_inner(
     store: &mut PoolStore,
     loaded: Option<&HashMap<String, Option<PathBuf>>>,
     owned: Option<&HashSet<String>>,
+    downloads: &InProgress,
 ) -> Result<MatchStats, PoolError> {
     let roots = store.roots()?;
     let torrents = store.torrents()?;
@@ -163,6 +186,23 @@ fn match_all_inner(
         // change — so the marker is carried through every verdict here.
         let prior = store.adoption_state(&t.infohash)?;
         let drift_at = store.drift_at(&t.infohash)?;
+
+        // Whatever complete copy a root holds, this torrent has none a session
+        // may seed yet. Unplaced, its files' sizes keep a delete plan off that
+        // copy, as they do for any torrent the library has not found.
+        if downloads.contains(&t.infohash) {
+            store.set_adoption(
+                &t.infohash,
+                AdoptionState::Missing,
+                None,
+                None,
+                None,
+                drift_at,
+                Some(DOWNLOADING_NOTE),
+            )?;
+            stats.missing += 1;
+            continue;
+        }
 
         // A torrent a session serves is served from its recorded base — the
         // one adoption placed it at, and the one a relocate moves it to — so
@@ -208,6 +248,7 @@ fn match_all_inner(
             t.declared_save_path.as_deref(),
             &t.name,
             &files,
+            downloads,
         )?;
         let copies = search.complete.len();
         let best = search.best;
@@ -261,7 +302,10 @@ fn match_all_inner(
                 // is served from; the note says what the payload reads as,
                 // and the stats count it as partial, which is what it is.
                 store.replace_claims(&t.infohash, &p.claims)?;
-                let note = format!("{} of {} files present", p.resolved, p.total);
+                let mut note = format!("{} of {} files present", p.resolved, p.total);
+                if search.withheld.is_some() {
+                    note.push_str("; a download in progress is writing others");
+                }
                 let (state, (root_id, base_rel)) = if keep_adopted {
                     (
                         AdoptionState::Adopted,
@@ -288,7 +332,11 @@ fn match_all_inner(
                 let (state, base, note) = if keep_adopted {
                     (AdoptionState::Adopted, held_at, Some(HELD_MISSING_NOTE))
                 } else {
-                    (AdoptionState::Missing, None, None)
+                    // The base is kept so an adoption can say why it refuses,
+                    // and a delete plan keeps off the directory.
+                    let withheld = search.withheld.as_ref();
+                    let note = withheld.map(|_| WITHHELD_NOTE);
+                    (AdoptionState::Missing, withheld, note)
                 };
                 store.set_adoption(
                     &t.infohash,
@@ -475,6 +523,9 @@ struct Search {
     /// `(root_id, base)` of every complete placement found, `best` among them
     /// when it is complete.
     complete: Vec<(i64, String)>,
+    /// The first candidate base with one of the torrent's files, at its size,
+    /// that a download in progress is writing.
+    withheld: Option<(i64, String)>,
 }
 
 /// Try every candidate base across every root.
@@ -492,6 +543,7 @@ fn search_placements(
     declared_save_path: Option<&str>,
     torrent_name: &str,
     files: &[TorrentFileRow],
+    downloads: &InProgress,
 ) -> Result<Search, PoolError> {
     let mut candidates: Vec<(i64, String)> = Vec::new();
     for &(root_id, base) in preferred {
@@ -517,6 +569,7 @@ fn search_placements(
     let mut seen: HashSet<(i64, String)> = HashSet::new();
     let mut best: Option<Placement> = None;
     let mut complete: Vec<(i64, String)> = Vec::new();
+    let mut withheld = None;
     for (root_id, base) in candidates {
         if !seen.insert((root_id, base.clone())) {
             continue;
@@ -529,7 +582,20 @@ fn search_placements(
             Some(b) => b.resolved,
             None => 0,
         };
-        let Some(p) = evaluate_base(store, root_id, &base, files, floor)? else {
+        let mut withholds = false;
+        let placed = evaluate_base(
+            store,
+            root_id,
+            &base,
+            files,
+            floor,
+            downloads,
+            &mut withholds,
+        )?;
+        if withholds {
+            withheld.get_or_insert((root_id, base));
+        }
+        let Some(p) = placed else {
             continue;
         };
         if p.is_complete() {
@@ -543,12 +609,17 @@ fn search_placements(
             best = Some(p);
         }
     }
-    Ok(Search { best, complete })
+    Ok(Search {
+        best,
+        complete,
+        withheld,
+    })
 }
 
 /// `(root_id, base)` of every complete placement of `torrent`, whose files
 /// are `files`, against the current file index. More than one means several
-/// copies of its payload are on disk.
+/// copies of its payload are on disk. One a download in progress is writing
+/// counts: its callers ask whether a copy could be mistaken for another.
 pub(crate) fn complete_copies(
     store: &PoolStore,
     torrent: &crate::model::PoolTorrent,
@@ -567,6 +638,7 @@ pub(crate) fn complete_copies(
         torrent.declared_save_path.as_deref(),
         &torrent.name,
         files,
+        &InProgress::none(),
     )?
     .complete)
 }
@@ -632,12 +704,17 @@ fn candidate_bases(
 /// keeps the size anchor linear: many equal-sized files on disk mean many
 /// candidate bases, and every wrong one now costs a lookup or two rather than
 /// one per file of the torrent.
+///
+/// A file one of `downloads` is writing does not resolve, and sets
+/// `withholds`.
 fn evaluate_base(
     store: &PoolStore,
     root_id: i64,
     base: &str,
     files: &[TorrentFileRow],
     floor: usize,
+    downloads: &InProgress,
+    withholds: &mut bool,
 ) -> Result<Option<Placement>, PoolError> {
     let mut claims = Vec::with_capacity(files.len());
     let mut resolved = 0usize;
@@ -658,6 +735,11 @@ fn evaluate_base(
         let rel = join_rel(base, &f.rel_path);
         match store.file(root_id, &rel)? {
             Some(on_disk) if on_disk.size == f.size => {
+                if downloads.writer_of((on_disk.dev, on_disk.ino)).is_some() {
+                    *withholds = true;
+                    unresolved += 1;
+                    continue;
+                }
                 resolved += 1;
                 claims.push((root_id, rel));
             }
