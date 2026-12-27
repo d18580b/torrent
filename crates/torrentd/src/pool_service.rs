@@ -1213,7 +1213,7 @@ impl PoolService {
         if gate == Gate::Held(Hold::DirMissing) {
             out.set_unknown(format!(
                 "download {hex} is on profile {profile}'s download_dir, which is missing; bring \
-                 it back, or remove the download"
+                 it back, or {REMOVE_DOWNLOAD}"
             ));
             return;
         }
@@ -1381,6 +1381,14 @@ impl PoolService {
     }
 }
 
+/// How to remove a download whose files cannot be told, as its refusals say it.
+/// The delete refuses one the boot left unloaded while the profile's stores hold
+/// what the next boot would load it from.
+const REMOVE_DOWNLOAD: &str =
+    "remove the download with DELETE /v1/torrents/{infohash} (one the boot left unloaded needs \
+     its .torrent and .resume files moved out of the profile's torrent and resume directories \
+     first)";
+
 /// The downloads on record in the profiles' torrent directories: what the next
 /// boot loads as downloads.
 pub(crate) struct RecordedDownloads {
@@ -1449,7 +1457,7 @@ impl RecordedDownloads {
         else {
             return out.set_unknown(format!(
                 "download {hex} is not loaded, and its files or its save path are not on record; \
-                 remove it"
+                 {REMOVE_DOWNLOAD}"
             ));
         };
         let save_path = Path::new(&save_path);
@@ -1458,7 +1466,7 @@ impl RecordedDownloads {
             Ok(false) => {
                 return out.set_unknown(format!(
                     "download {hex} is not loaded, and its save path {} is not there; bring it \
-                     back, or remove the download",
+                     back, or {REMOVE_DOWNLOAD}",
                     save_path.display(),
                 ))
             }

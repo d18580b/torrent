@@ -1084,6 +1084,11 @@ fn adopt_each(
     profile: &ProfileId,
 ) -> Result<AdoptionResult, AdoptError> {
     let fail = |e: torrentd_pool::PoolError| Internal::new("reading the pool index", e);
+    // One view for the whole request, so a download that begins during it is not
+    // seen by the fast-path adds still to come: reading it again for each lists
+    // every profile's torrent directory once per torrent adopted. The claim in
+    // the registry still refuses a torrent that itself began downloading, and
+    // a queued adoption is held to a new view when it is admitted.
     let downloads = pool.in_progress();
     if let Some(why) = downloads.unknown() {
         warn!(

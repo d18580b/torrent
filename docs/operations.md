@@ -377,8 +377,26 @@ inode, so a hard link of one under a root is recognised too:
 
 Where the daemon cannot tell which files a download writes, because its
 `download_dir` is missing for one, it refuses **every** adoption, plan and
-`delete_files` until it can, and queued adoptions wait. The reason is in the
-refusal or the log. Bring the disk back, or remove the download.
+`delete_files` until it can, and queued adoptions wait. A drift check then
+leaves a torrent with a changed file unchecked, and gives the reason as
+`downloads_unknown`. For the rest it is in the refusal or the log. Bring the
+disk back, or remove the download with `DELETE /v1/torrents/{infohash}`.
+
+The delete refuses a download the boot left unloaded, as it does one whose disk
+was missing then, while its `.torrent` or `.resume` file is in the profile's
+stores: the next boot would load it from them. If the disk is not coming back,
+move those files out first, then delete it. Until both are done, everything
+above stays refused:
+
+```bash
+IH=…                                 # the download's info-hash, from the refusal
+PROFILE=public
+sudo -u torrentd mkdir -p /var/lib/torrentd/retired
+sudo -u torrentd find "/var/lib/torrentd/torrents/$PROFILE" "/var/lib/torrentd/resume/$PROFILE" \
+     -maxdepth 1 \( -name "$IH.torrent" -o -name "$IH.resume" \) \
+     -exec mv -t /var/lib/torrentd/retired {} +
+curl -sX DELETE "localhost:8080/v1/torrents/$IH" -H "Authorization: Bearer $TOKEN"
+```
 
 A finished download goes on seeding from `download_dir`, in the same session.
 Moving it into the library is up to you:
