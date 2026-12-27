@@ -215,6 +215,11 @@ fn unseen_lines(report: &torrentd_pool::drift::DriftReport) -> Vec<String> {
             report.files_unreadable
         ));
     }
+    if let Some(why) = &report.downloads_unknown {
+        lines.push(format!(
+            "a changed file is not counted, since a download in progress may be writing it: {why}"
+        ));
+    }
     if !report.unchecked.is_empty() {
         lines.push(format!(
             "{} torrent(s) left unchecked: their payload could not be seen",
@@ -685,14 +690,16 @@ listen_interfaces = "0.0.0.0:6881"
             unreadable_roots: vec!["/mnt/a".into()],
             unmounted_dirs: vec!["/mnt/b/disk".into()],
             unchecked: vec!["x".into(), "y".into(), "z".into()],
+            downloads_unknown: Some("its disk is missing".into()),
             ..DriftReport::default()
         };
         let lines = unseen_lines(&report);
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 5, "{lines:?}");
         assert!(lines[0].starts_with("root unreadable") && lines[0].ends_with("/mnt/a"));
         assert!(lines[1].ends_with("/mnt/b/disk"));
         assert!(lines[2].starts_with("2 claimed file(s)"));
-        assert!(lines[3].starts_with("3 torrent(s) left unchecked"));
+        assert!(lines[3].ends_with("its disk is missing"));
+        assert!(lines[4].starts_with("3 torrent(s) left unchecked"));
     }
 
     #[test]

@@ -15313,7 +15313,14 @@
               "$ref": "#/components/schemas/InfoHashHex"
             },
             "type": "array",
-            "description": "Torrents this check could not vouch for and found no change in: over\nan unreadable root, under an unmounted directory, or with a file that\ncould not be stated. Their state is left alone, so they are neither\n`drifted` nor known unchanged."
+            "description": "Torrents this check could not vouch for and found no change in: over\nan unreadable root, under an unmounted directory, with a file that\ncould not be stated, or with one a download in progress is, or may be,\nwriting. Their state is left alone, so they are neither `drifted` nor\nknown unchanged."
+          },
+          "downloads_unknown": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the files the downloads in progress write could not all be told;\n`null` when they could. Any changed file may then be one of them, so\nit is not counted, and its torrents are in `unchecked`."
           }
         },
         "type": "object",

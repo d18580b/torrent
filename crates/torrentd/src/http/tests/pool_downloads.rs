@@ -73,4 +73,16 @@ async fn downloads_are_left_out_of_verifications_and_adoptions() {
         );
         assert!(h.state.registry.entries().is_empty(), "nothing is claimed");
     }
+
+    // A drift check says why it could not tell what the download writes.
+    let missing = downloads::Gate::Held(downloads::Hold::DirMissing);
+    for (gate, unknown) in [(downloads::Gate::Open, false), (missing, true)] {
+        downloads::set_gate(&*engine, &h.state.state, &p, gate);
+        let resp = h.send("POST", "/v1/pool/drift-check", Some(&w), None).await;
+        resp.assert_status(StatusCode::OK);
+        let r: Value = resp.json();
+        let why = r["downloads_unknown"].as_str();
+        assert_eq!(why.is_some_and(|w| w.contains("missing")), unknown, "{r}");
+        assert_eq!(why.is_some(), unknown, "{r}");
+    }
 }

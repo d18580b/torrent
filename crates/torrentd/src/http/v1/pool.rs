@@ -469,10 +469,15 @@ pub struct DriftReport {
     /// under one is not counted as vanished.
     pub unmounted_dirs: Vec<String>,
     /// Torrents this check could not vouch for and found no change in: over
-    /// an unreadable root, under an unmounted directory, or with a file that
-    /// could not be stated. Their state is left alone, so they are neither
-    /// `drifted` nor known unchanged.
+    /// an unreadable root, under an unmounted directory, with a file that
+    /// could not be stated, or with one a download in progress is, or may be,
+    /// writing. Their state is left alone, so they are neither `drifted` nor
+    /// known unchanged.
     pub unchecked: Vec<InfoHashHex>,
+    /// Why the files the downloads in progress write could not all be told;
+    /// `null` when they could. Any changed file may then be one of them, so
+    /// it is not counted, and its torrents are in `unchecked`.
+    pub downloads_unknown: Option<String>,
 }
 
 /// Check adopted and matched payload for drift.
@@ -505,6 +510,7 @@ pub async fn check_pool_drift(
         unreadable_roots: lossy(report.unreadable_roots),
         unmounted_dirs: lossy(report.unmounted_dirs),
         unchecked: hexes(report.unchecked)?,
+        downloads_unknown: report.downloads_unknown,
     }))
 }
 

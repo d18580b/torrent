@@ -223,7 +223,41 @@ fn a_file_changed_by_a_download_is_unchecked_not_drifted() {
     let report = detect(&b.downloads);
     assert!(report.drifted.is_empty(), "{report:?}");
     assert_eq!(report.unchecked, ["cc"]);
+    assert_eq!(report.downloads_unknown, None);
+
+    // Nor where the file may be one: which a download writes is not all known.
+    let mut unknown = InProgress::none();
+    unknown.set_unknown("its disk is missing".into());
+    let report = detect(&unknown);
+    assert!(report.drifted.is_empty(), "{report:?}");
+    assert_eq!((report.files_changed, report.unchecked.len()), (0, 1));
+    assert_eq!(
+        report.downloads_unknown.as_deref(),
+        Some("its disk is missing")
+    );
+
     assert_eq!(detect(&InProgress::none()).drifted, ["cc"]);
+}
+
+/// A file not known to be a download's still vouches for itself unchanged, and
+/// one that is gone is drift: no download is writing it.
+#[test]
+fn unknown_downloads_leave_an_unchanged_or_missing_file_judged() {
+    let mut b = Beside::new();
+    write_file(&b.root, "A/a.bin", 10);
+    write_file(&b.root, "B/b.bin", 20);
+    b.scan();
+    add_torrent(&mut b.store, "aa", "A", None, &[("A/a.bin", 10)]);
+    add_torrent(&mut b.store, "bb", "B", None, &[("B/b.bin", 20)]);
+    torrentd_pool::match_all(&mut b.store).unwrap();
+    std::fs::remove_file(b.root.join("B/b.bin")).unwrap();
+    b.downloads.set_unknown("its disk is missing".into());
+    let root = b.root.clone();
+    let report =
+        torrentd_pool::drift::detect_beside(&mut b.store, &b.downloads, |_| Some(root.clone()))
+            .unwrap();
+    assert_eq!(report.drifted, ["bb"]);
+    assert!(report.unchecked.is_empty(), "{report:?}");
 }
 
 /// Where what a download writes cannot be told, nothing can be shown not to be

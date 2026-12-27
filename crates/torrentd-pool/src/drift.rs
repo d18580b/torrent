@@ -53,12 +53,17 @@ pub struct DriftReport {
     pub unmounted_dirs: Vec<std::path::PathBuf>,
     /// Torrents this pass could not vouch for and found no change in: over a
     /// root unreadable before or during the pass, with a file under one of
-    /// [`Self::unmounted_dirs`], with a file that could not be stated, or with
-    /// one a download in progress is writing.
+    /// [`Self::unmounted_dirs`], with a file that could not be stated, with
+    /// one a download in progress is writing, or with a changed one that may
+    /// be, where [`Self::downloads_unknown`].
     /// Their state is left alone, so they are neither `drifted` nor known
     /// unchanged; an adopt refuses them rather than trust payload it could
     /// not see.
     pub unchecked: Vec<String>,
+    /// Why some file a download in progress is writing may not be known
+    /// ([`InProgress::unknown`]), if any may. A changed file then may be one,
+    /// and is not evidence of drift.
+    pub downloads_unknown: Option<String>,
 }
 
 /// Whether `root` can vouch for a not-found: present, listable, and not
@@ -181,7 +186,8 @@ pub fn detect(
 
 /// [`detect`], beside `downloads`. One of them is not stated: its files change
 /// because it is writing them. A torrent one of whose files is being written is
-/// not drifted for it either, but left [unchecked](DriftReport::unchecked).
+/// not drifted for it either, but left [unchecked](DriftReport::unchecked), as
+/// is one with a changed file where what is being written is not all known.
 #[tracing::instrument(name = "pool.drift", level = "info", skip_all, err(level = "info"))]
 pub fn detect_beside(
     store: &mut PoolStore,
@@ -249,7 +255,18 @@ fn detect_among(
     downloads: &InProgress,
     root_path_of: impl Fn(i64) -> Option<std::path::PathBuf>,
 ) -> Result<DriftReport, PoolError> {
-    let mut report = DriftReport::default();
+    let mut report = DriftReport {
+        downloads_unknown: downloads.unknown().map(str::to_owned),
+        ..DriftReport::default()
+    };
+    if let Some(why) = &report.downloads_unknown {
+        warn!(
+            target: "torrentd_pool::drift",
+            torrent_count = infohashes.len(),
+            error.cause = %why,
+            "the files of a download in progress could not all be read; no changed file is counted as drift",
+        );
+    }
     let mut probes = RootProbes::default();
     let mut devs = DevMap::default();
     // Each torrent with evidence, or with a file it could not check:
@@ -300,6 +317,9 @@ fn detect_among(
                         unsure = true;
                     } else if same_file(&indexed, &m) {
                         devs.learn(indexed.dev, m.dev());
+                    } else if downloads.unknown().is_some() {
+                        // It may be one a download is writing.
+                        unsure = true;
                     } else {
                         changed += 1;
                     }
