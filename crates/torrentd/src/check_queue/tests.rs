@@ -1696,6 +1696,20 @@ fn pausing_a_held_add_forgets_that_one_alone() {
     assert_eq!(held_adds(&q), [vec![3], vec![4], vec![], vec![3, 4]]);
 }
 
+/// Pausing a held add whose check ended writes its waiting release at once,
+/// and leaves the other releases waiting.
+#[test]
+fn pausing_an_add_whose_check_ended_releases_that_one_alone() {
+    let q = queue_with_held_adds();
+    // No torrent is loaded, so both checks end; the adds still waiting for a
+    // slot keep their releases back.
+    let state = torrentd_engine::StateMap::new();
+    super::worker::retire_checking(&q, &state, super::RECHECK_EXPIRY);
+    assert_eq!(held_adds(&q), [vec![1, 3], vec![], vec![1, 2], vec![3, 4]]);
+    q.forget_add(InfoHash([2; 20]));
+    assert_eq!(held_adds(&q), [vec![1, 3], vec![], vec![1], vec![3, 4]]);
+}
+
 /// Pausing a whole profile takes its held adds, and no other profile's.
 #[test]
 fn pausing_a_profile_forgets_its_held_adds_alone() {
