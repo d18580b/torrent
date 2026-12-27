@@ -1,4 +1,8 @@
 use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::io::Write as _;
+use std::net::TcpListener;
+use std::sync::mpsc;
 
 use opentelemetry_sdk::error::OTelSdkError;
 use opentelemetry_sdk::trace::InMemorySpanExporter;
@@ -348,6 +352,178 @@ fn failed_exports_are_logged_at_most_once_a_minute() {
     assert_eq!(l[1]["held_back"], 3);
 }
 
+/// What an exporter's `Debug` shows of its failures.
+#[test]
+fn the_failed_exports_debug_shows_their_count() {
+    let errors = ExportErrors::new();
+    errors.count.store(7, Ordering::Relaxed);
+    assert_eq!(format!("{errors:?}"), "ExportErrors { count: 7 }");
+}
+
+/// Each string of an array attribute is held to the same rules as a string
+/// attribute, though no span the daemon opens carries one today.
+#[test]
+fn a_credential_in_an_array_attribute_is_redacted() {
+    let url = format!("https://t.example/announce?passkey={PASSKEY}");
+    let items = vec![StringValue::from("udp://t.example"), StringValue::from(url)];
+    let mut attributes = [KeyValue::new(
+        "trackers",
+        Value::Array(Array::String(items)),
+    )];
+    redact_attributes(&mut attributes, "torrentd::http");
+    let Value::Array(Array::String(items)) = &attributes[0].value else {
+        panic!("still an array of strings: {attributes:?}");
+    };
+    assert_eq!(items[0].as_str(), "udp://t.example");
+    assert!(
+        items[1]
+            .as_str()
+            .starts_with("https://t.example/[redacted:"),
+        "{items:?}"
+    );
+}
+
+/// A collector on loopback that answers one HTTP request with a `202` and
+/// `body`. Gives its base URL, and the request once it has been read whole,
+/// which is before it is answered.
+fn http_collector(body: Vec<u8>) -> (String, mpsc::Receiver<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("an address"));
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("a connection");
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = conn.read(&mut buf).expect("read");
+            assert_ne!(n, 0, "the client closed mid-request");
+            request.extend_from_slice(&buf[..n]);
+            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .map_or(0, |v| v.parse().expect("a length"));
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+        tx.send(request).expect("the test is waiting");
+        let head = format!(
+            "HTTP/1.1 202 Accepted\r\nx-collector: here\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        conn.write_all(head.as_bytes()).expect("write");
+        // The client may stop reading a body it refuses.
+        let _ = conn.write_all(&body);
+    });
+    (url, rx)
+}
+
+/// Whether `needle` is in `haystack`.
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The whole http/protobuf path, against a collector that answers: shutdown
+/// sends the span still queued, with the headers file's headers and the
+/// resource, before it returns.
+#[test]
+fn shutdown_sends_the_queued_spans_with_their_headers_and_resource() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let headers = dir.path().join("otlp-headers");
+    std::fs::write(&headers, "x-scope-orgid = tenant-1\n").expect("write");
+    let (url, requests) = http_collector(Vec::new());
+    let telemetry = Telemetry::new(Some(&TelemetryConfig {
+        otlp_endpoint: Some(url),
+        headers_file: Some(headers),
+        resource_attributes: BTreeMap::from([(
+            "deployment.environment".to_owned(),
+            "staging-7".to_owned(),
+        )]),
+        ..cfg()
+    }))
+    .expect("an exporter");
+    let (_handle, subscriber) = for_tests_traced(LogLevel::Info, Buf::default(), &telemetry);
+    torrentd_engine::testing::with_subscriber(subscriber, || {
+        drop(tracing::info_span!("queued-at-shutdown").entered());
+    });
+    telemetry.shutdown(SHUTDOWN_FLUSH);
+    let request = requests.try_recv().expect("sent before shutdown returned");
+    for part in [
+        "POST /v1/traces HTTP/1.1",
+        "x-scope-orgid: tenant-1",
+        "queued-at-shutdown",
+        "service.name",
+        "staging-7",
+    ] {
+        assert!(
+            holds(&request, part.as_bytes()),
+            "no {part} in {}",
+            String::from_utf8_lossy(&request)
+        );
+    }
+}
+
+/// The gRPC exporter sends the headers file's headers as metadata. The
+/// collector here speaks no HTTP/2: it only reads what the client opens with.
+#[test]
+fn the_grpc_exporter_sends_the_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let export = Export {
+        protocol: OtlpProtocol::Grpc,
+        endpoint: format!("http://{}", listener.local_addr().expect("an address")),
+        headers: vec![("authorization".to_owned(), "a".repeat(40))],
+        sample_ratio: 1.0,
+        resource_attributes: Vec::new(),
+    };
+    // HTTP/2 Huffman-codes a header value, `a` as the five bits 00011, so
+    // forty of them are these five bytes five times over.
+    let coded = [0x18, 0xC6, 0x31, 0x8C, 0x63].repeat(5);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let exporter = {
+        let _entered = runtime.enter();
+        export.exporter().expect("an exporter")
+    };
+    // Never answered, so never awaited: it ends with the runtime.
+    runtime.spawn(async move { exporter.export(Vec::new()).await });
+    let (mut conn, _) = listener.accept().expect("a connection");
+    conn.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a timeout");
+    let mut sent = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !holds(&sent, &coded) {
+        match conn.read(&mut buf) {
+            Ok(n) if n > 0 => sent.extend_from_slice(&buf[..n]),
+            end => panic!("{end:?} before the header came, after {sent:02x?}"),
+        }
+    }
+}
+
+/// A collector's answer is read whole up to 4 MiB and refused past it.
+#[test]
+fn a_collectors_response_is_read_up_to_four_mebibytes() {
+    const LIMIT: usize = 4_194_304;
+    let send = |len: usize| {
+        let (url, _requests) = http_collector(vec![b'x'; len]);
+        let client = BlockingHttp::new(&url).expect("a client");
+        let request = Request::post(&url).body(Bytes::new()).expect("a request");
+        client.send(request)
+    };
+    let response = send(LIMIT).expect("a response at the limit");
+    assert_eq!(response.status(), 202);
+    assert_eq!(response.headers()["x-collector"], "here");
+    assert_eq!(response.body().len(), LIMIT);
+    let err = send(LIMIT + 1).expect_err("a response past the limit");
+    assert!(err.to_string().contains("over 4 MiB"), "{err}");
+}
+
 #[test]
 fn an_unreachable_collector_is_counted_and_never_blocks_the_daemon() {
     // Port 1 on loopback: refused at once. Both transports, the gRPC one
@@ -408,6 +584,16 @@ fn the_endpoint_falls_back_to_the_environment_then_the_default() {
         ..cfg()
     };
     assert_eq!(resolve(&grpc, &[]).endpoint, "http://localhost:4317");
+    // Each protocol by the name the environment gives it, which is also the
+    // one messages show.
+    for protocol in [OtlpProtocol::Grpc, OtlpProtocol::HttpProtobuf] {
+        let named = match protocol {
+            OtlpProtocol::Grpc => "grpc",
+            OtlpProtocol::HttpProtobuf => "http/protobuf",
+        };
+        assert_eq!(protocol.as_str(), named);
+        assert_eq!(resolve(&cfg(), &[(ENV_PROTOCOL, named)]).protocol, protocol);
+    }
 
     // A base endpoint gets the traces path for http/protobuf, and only a base
     // endpoint.
@@ -579,6 +765,15 @@ fn a_headers_file_is_read_and_never_echoed() {
         Export::resolve(&with_file, env(&[])).expect_err("refused")
     );
     assert!(!err.contains("bad"), "{err}");
+    // A name that is missing, or that no header can have.
+    for line in ["=value", "two words=value"] {
+        std::fs::write(&path, line).expect("write");
+        let err = format!(
+            "{:#}",
+            Export::resolve(&with_file, env(&[])).expect_err("refused")
+        );
+        assert!(err.contains("line 1: the header name"), "{line}: {err}");
+    }
 
     let missing = TelemetryConfig {
         headers_file: Some(dir.path().join("absent")),

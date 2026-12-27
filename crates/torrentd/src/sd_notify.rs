@@ -295,6 +295,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notify.sock");
         let listener = UnixDatagram::bind(&path).unwrap();
+        // A datagram is queued by the time `send` returns, so one that was
+        // never sent fails the test rather than hanging it.
+        listener.set_nonblocking(true).unwrap();
         let _g = EnvGuard::set(&[("NOTIFY_SOCKET", Some(path.to_str().unwrap()))]);
 
         notify("READY=1").unwrap();
@@ -302,6 +305,57 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = listener.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"READY=1");
+    }
+
+    /// A leading `@` names a socket in the abstract namespace, where systemd
+    /// puts it for a unit in a container or a user manager.
+    #[test]
+    fn notify_delivers_to_a_real_abstract_socket() {
+        let _lk = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = format!("torrentd-sd-notify-test-{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(&name).unwrap();
+        let listener = UnixDatagram::bind_addr(&addr).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _g = EnvGuard::set(&[("NOTIFY_SOCKET", Some(&format!("@{name}")))]);
+
+        notify("READY=1").unwrap();
+
+        let mut buf = [0u8; 64];
+        let n = listener.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+    }
+
+    /// The unit is `Type=notify` with a watchdog: each of these is a message
+    /// systemd acts on, and one that is never sent leaves it `activating`,
+    /// kills it, or shows no status.
+    #[test]
+    fn each_notification_sends_its_own_message() {
+        with_paused_listener(|listener| async move {
+            let sent = || {
+                let mut buf = [0u8; 64];
+                let n = listener.recv(&mut buf).expect("a message was sent");
+                String::from_utf8(buf[..n].to_vec()).unwrap()
+            };
+            ready();
+            assert_eq!(sent(), "READY=1");
+            watchdog();
+            assert_eq!(sent(), "WATCHDOG=1");
+            status("loading 3 torrents");
+            assert_eq!(sent(), "STATUS=loading 3 torrents");
+            stopping();
+            assert_eq!(sent(), "STOPPING=1");
+        });
+    }
+
+    /// A phase that ended must not go on extending the timeout of the next.
+    #[test]
+    fn a_dropped_extender_stops_extending() {
+        with_paused_listener(|listener| async move {
+            let extender = TimeoutExtender::start(Duration::from_secs(600));
+            assert!(extensions_over(&listener, 60, None).await >= 5);
+            drop(extender);
+            assert_eq!(extensions_over(&listener, 300, None).await, 0);
+        });
     }
 
     #[test]
