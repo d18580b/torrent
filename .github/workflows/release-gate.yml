@@ -2,9 +2,10 @@ name: Release gate
 
 # `master`'s ruleset requires the check `release gate`, so that the release
 # pull request merges only once its checks are green. That pull request gets
-# the check from release-plz.yml's approved dispatch on its branch: a pull
-# request this workflow's token opened triggers no `pull_request` run, so
-# this workflow never runs on it.
+# the check from release-plz.yml's approved dispatch on its branch. This
+# workflow runs on it once, when the release app opens it, and fails; the
+# next push to `master` moves the branch, with a token that starts no
+# `pull_request` run, and leaves that failure behind.
 #
 # Every other pull request gets the check here, passing in seconds, unless
 # its head is a `release-plz-*` branch of this repository. Merging such a

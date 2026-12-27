@@ -19,10 +19,9 @@ name: Release
 #    checkout, records the result as one verified commit on the pushed
 #    commit through the GraphQL API, and moves `release-plz-next` onto it.
 #    The Helm chart's version and appVersion move with it.
-#    It opens or updates the release pull request; where GitHub refuses this
-#    workflow's token a pull request (an organisation or repository
-#    setting), the run stays green and its summary links the comparison to
-#    open it from by hand. It dispatches this workflow on the branch, since
+#    It opens or updates the release pull request as a GitHub App (the
+#    RELEASE_APP_CLIENT_ID variable and the RELEASE_APP_PRIVATE_KEY secret).
+#    It dispatches this workflow on the branch, since
 #    anything this workflow's token pushes triggers no workflow of its own,
 #    and deletes the timestamped `release-plz-*` branches `release-plz
 #    release-pr` used to leave behind. With nothing to release it deletes
@@ -239,7 +238,7 @@ jobs:
       # The release branch, its commit, and deleting stale release branches,
       # all through the API.
       contents: write
-      pull-requests: write # open, update and label the release pull request
+      pull-requests: read # which release branches have an open pull request
       actions: write # `gh workflow run` on the release branch
     # One release pull request: a second run waits for the first to finish
     # rather than racing it on the same branch.
@@ -419,15 +418,21 @@ jobs:
         run: |
           set -euo pipefail
           gh workflow run release-plz.yml --repo "$REPO" --ref "$BRANCH"
-      # Opens the release pull request, or retitles an open one. Where GitHub
-      # refuses this workflow's token a pull request (the setting that lets
-      # GitHub Actions create pull requests is off), the run stays green and
-      # its summary carries the link to open it by hand; the branch, its
-      # commit and its checks are already in place.
+      # Opens the release pull request, or retitles an open one, as the
+      # release app: this workflow's token may not open one. The app does this
+      # and nothing else. Were it to push the branch too, every push to
+      # `master` would start ci.yml on it without the approval above.
+      - if: steps.update.outputs.changed == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - if: steps.update.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-          SERVER: ${{ github.server_url }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           TITLE: ${{ steps.commit.outputs.title }}
         run: |
           set -euo pipefail
@@ -439,30 +444,11 @@ jobs:
             gh api -X PATCH "repos/$REPO/pulls/$pr" -f title="$TITLE" -F body=@"$body" --jq .html_url
             exit 0
           fi
-          status=0
-          out=$(gh api -X POST "repos/$REPO/pulls" -f base=master -f head="$BRANCH" \
-            -f title="$TITLE" -F body=@"$body" --jq '"\(.number) \(.html_url)"' 2>&1) || status=$?
-          echo "$out"
-          if [ "$status" -eq 0 ]; then
-            gh api "repos/$REPO/issues/${out%% *}/labels" -f 'labels[]=release' --silent \
-              || echo "::warning::could not label the release pull request 'release'"
-            exit 0
-          fi
-          if ! grep -q 'not permitted to create or approve pull requests' <<< "$out"; then
-            echo "::error::opening the release pull request failed"
-            exit 1
-          fi
-          url="$SERVER/$REPO/compare/master...$BRANCH?expand=1&title=$(jq -rn --arg t "$TITLE" '$t | @uri')"
-          echo "::notice title=Open the release pull request by hand::GitHub refuses this workflow a pull request; $BRANCH holds $TITLE. Open it at $url"
-          {
-            echo "## Open the release pull request by hand"
-            echo
-            echo "GitHub refused this workflow's token a pull request. \`$BRANCH\` holds **$TITLE** as a verified commit on this push's \`master\`, and its checks are dispatched on it, waiting for approval."
-            echo
-            echo "[Open the pull request from \`$BRANCH\`]($url), with the body below. Merging it releases v${TITLE##* v}."
-            echo
-            cat "$body"
-          } >> "$GITHUB_STEP_SUMMARY"
+          pr=$(gh api -X POST "repos/$REPO/pulls" -f base=master -f head="$BRANCH" \
+            -f title="$TITLE" -F body=@"$body" --jq .number)
+          echo "opened #$pr"
+          gh api "repos/$REPO/issues/$pr/labels" -f 'labels[]=release' --silent \
+            || echo "::warning::could not label the release pull request 'release'"
       # Nothing to release, as after a release pull request's merge: the
       # branch would only restate `master`, and deleting it closes any pull
       # request still open from it.
