@@ -61,6 +61,34 @@ pub fn render(
     out
 }
 
+/// Where `draw` leaves the terminal's cursor in a `width` × `height` screen,
+/// and the symbol in the cell before it.
+pub fn cursor(
+    width: u16,
+    height: u16,
+    draw: impl FnOnce(&Ctx<'_>, &mut Frame, Rect),
+) -> ((u16, u16), String) {
+    let api = api();
+    let ctx = Ctx {
+        api: &api,
+        server: None,
+        theme: &theme(),
+        tick: 0,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a test terminal");
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            draw(&ctx, frame, area);
+        })
+        .expect("draw");
+    let at = terminal.get_cursor_position().expect("the cursor");
+    let before = terminal.backend().buffer()[(at.x - 1, at.y)]
+        .symbol()
+        .to_owned();
+    ((at.x, at.y), before)
+}
+
 /// Draw `draw` in `theme` into a `width` × `height` buffer.
 fn draw_in(
     theme: Theme,

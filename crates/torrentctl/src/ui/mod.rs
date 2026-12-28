@@ -377,6 +377,8 @@ mod tests {
             [format!("│:t{}│", " ".repeat(96))],
             "one palette row, holding what was typed: {screen}"
         );
+        let (_, before) = testing::cursor(100, 30, |_, frame, _| view(&m, frame));
+        assert_eq!(before, "t", "the cursor sits after what was typed");
     }
 
     #[test]
