@@ -145,7 +145,7 @@ fn a_magnet_downloads_the_files_chosen_and_is_removed_with_them_alone() {
     });
     daemon.0.kill().unwrap();
     daemon.0.wait().unwrap();
-    let daemon = boot();
+    let mut daemon = boot();
     waits();
 
     let (code, body) = http(
@@ -164,6 +164,22 @@ fn a_magnet_downloads_the_files_chosen_and_is_removed_with_them_alone() {
     assert_eq!(code, 204, "{body}");
     // From the seed that gave it the metadata, which it had let go of; the
     // tracker is not asked again.
+    poll("the chosen file", Duration::from_secs(60), || {
+        let got = std::fs::read(own.join("film/a")).unwrap_or_default();
+        (got == a).then_some(())
+    });
+    // Its start is on record once the file chosen is, well before the 30-second
+    // statistics that its completion waits for, and a crash then starts it
+    // again.
+    let record = p.join("torrents").join(PROFILE);
+    let record = record.join(format!("{ih}.download"));
+    poll("the start on record", Duration::from_secs(10), || {
+        let said = std::fs::read(&record).unwrap_or_default();
+        (said == b"selected\n").then_some(())
+    });
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    let daemon = boot();
     poll("the download", Duration::from_secs(60), || {
         let t = get();
         // Not `seeding`: it has all it wanted, and not every file.

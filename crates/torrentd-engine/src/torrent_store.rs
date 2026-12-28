@@ -229,7 +229,8 @@ pub enum Selection {
     NotAsked,
     /// It takes no payload until they are.
     Pending,
-    /// They were, and it was started. Which, its resume data says.
+    /// They were, and it was started. Which, its resume data says: this is
+    /// recorded only once that is on disk.
     Made,
 }
 

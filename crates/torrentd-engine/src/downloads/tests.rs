@@ -206,9 +206,13 @@ impl World {
     }
 
     fn save_answered(&self, h: TorrentHandle) {
+        self.save_answered_with(h, b"de".to_vec());
+    }
+
+    fn save_answered_with(&self, h: TorrentHandle, data: Vec<u8>) {
         let alert = Alert::SaveResumeData {
             hdr: Self::hdr(h, AlertKind::SaveResumeData),
-            data: ResumeData::new(b"de".to_vec()),
+            data: ResumeData::new(data),
         };
         handlers::resume::handle(&alert, &mut self.ctx());
     }
@@ -726,7 +730,7 @@ fn a_completion_waits_for_the_batch_writer() {
     w.has(h, SIZE);
     w.finished(h);
     on_queued_writes(0, &w.ctx());
-    note_saved(&h.infohash, &w.ctx());
+    note_saved(&h.infohash, b"de", &w.ctx());
     let source = ProfileSource::new(vec![(p(), Arc::clone(&w.engine))]);
     settle_completed(&source, &w.state, &Pending(true), &w.torrents);
     assert!(w.recorded(h));
@@ -1105,11 +1109,33 @@ impl World {
     }
 
     fn start(&self, h: TorrentHandle) -> Result<(), StartError> {
-        start(&*self.mock, &self.state, &self.torrents, &p(), h)
+        start(&*self.mock, &self.state, &p(), h)
     }
 
     fn selection(&self, h: TorrentHandle) -> Selection {
         self.torrents.download_selection(&p(), &h.infohash).unwrap()
+    }
+}
+
+/// Resume data of `magnet(b)` with `priorities`, a `file_priority` entry or
+/// nothing.
+fn resume_data(b: u8, priorities: &str) -> Vec<u8> {
+    let mut data = format!(
+        "d11:file-format22:libtorrent resume file12:file-versioni1e{priorities}9:info-hash20:"
+    )
+    .into_bytes();
+    data.extend_from_slice(&magnet(b).0 .0);
+    data.push(b'e');
+    data
+}
+
+fn resume_params(data: &[u8]) -> AddParams {
+    AddParams::Resume {
+        bytes: data.to_vec(),
+        torrent: None,
+        save_path: None,
+        flags_set: TorrentFlags::empty(),
+        flags_clear: TorrentFlags::empty(),
     }
 }
 
@@ -1157,7 +1183,6 @@ fn a_download_that_waits_for_its_files_takes_nothing_until_it_is_started() {
 
     w.start(h).unwrap();
     assert_eq!(w.last_set(), Some(true));
-    assert_eq!(w.selection(h), Selection::Made);
     assert!(w.download(h).unwrap().is_taking());
     // A status from before does not read as a write that failed.
     w.status(h, 3, TorrentFlags::UPLOAD_MODE);
@@ -1175,6 +1200,87 @@ fn a_download_that_waits_for_its_files_takes_nothing_until_it_is_started() {
     w.start(h).unwrap();
     w.start(at_once).unwrap();
     assert_eq!(w.mock.calls().len(), before);
+}
+
+/// A started download is recorded as one only once resume data naming the
+/// files it was started with is on disk: a crash before that has it wait again,
+/// where it would have gone on from the files chosen before.
+#[test]
+fn a_start_is_recorded_once_the_files_chosen_are_on_disk() {
+    let w = World::new();
+    let h = w.add_waiting(1);
+    let chosen = |first, second| {
+        let mut files = vec![file(0, "a", SIZE, 0), file(1, "b", SIZE, 0)];
+        (files[0].priority, files[1].priority) = (first, second);
+        w.mock.set_torrent_files(h, Some(files));
+    };
+    let saves = || w.state.dispatch_resume_saves(8);
+    let answered = |priorities: &str| {
+        w.save_answered_with(h, resume_data(1, priorities));
+        w.settle();
+    };
+    let next_boot_waits = || {
+        let mock = MockEngine::new();
+        let state = downloading_state(&mock);
+        let (ih, _) = magnet(1);
+        // What the boot records is not this one's.
+        let torrents = MemoryTorrentStore::new();
+        torrents.record_download(&p(), &ih).unwrap();
+        torrents
+            .record_selection(&p(), &ih, w.selection(h))
+            .unwrap();
+        let resume = w.resume.snapshot(&p()).remove(0).1;
+        boot_add(&mock, &state, &torrents, ih, resume_params(&resume)).unwrap();
+        waited(&mock) == [true]
+    };
+
+    // Saved with its metadata, before any file was chosen.
+    chosen(0, 0);
+    answered("13:file_priorityli0ei0ee");
+    chosen(4, 0);
+    w.start(h).unwrap();
+    w.settle();
+    assert_eq!(w.selection(h), Selection::Pending);
+    assert!(next_boot_waits());
+
+    // Resume data from before the choice, or that names none, does not count,
+    // and it is asked for again whether or not libtorrent calls it modified.
+    for stale in ["13:file_priorityli0ei0ee", ""] {
+        saves();
+        answered(stale);
+        assert_eq!(w.selection(h), Selection::Pending, "{stale}");
+        assert!(next_boot_waits(), "{stale}");
+        queue_saves(&w.state);
+        assert_eq!(saves(), [(h.infohash, ResumeFlags::empty())], "{stale}");
+    }
+
+    // Nor does data whose write failed.
+    w.save_answered_with(h, resume_data(1, "13:file_priorityli4ei0ee"));
+    w.state.note_resume_write_failed(&h.infohash);
+    w.settle();
+    assert_eq!(w.selection(h), Selection::Pending);
+
+    answered("13:file_priorityli4ei0ee");
+    assert_eq!(w.selection(h), Selection::Made);
+    assert!(!next_boot_waits());
+    assert_eq!(w.download(h).unwrap().choice, Choice::Settled);
+    // A later save is of what was chosen since, and changes nothing here.
+    answered("");
+    assert_eq!(w.selection(h), Selection::Made);
+}
+
+/// Files a list does not reach have libtorrent's default priority.
+#[test]
+fn a_short_list_of_priorities_names_the_default_for_the_rest() {
+    for (priorities, named) in [("li0ee", true), ("li4ee", false), ("le", false)] {
+        let w = World::new();
+        let h = w.add_waiting(1);
+        let mut files = vec![file(0, "a", SIZE, 0), file(1, "b", SIZE, 0)];
+        files[0].priority = 0;
+        w.mock.set_torrent_files(h, Some(files));
+        let data = resume_data(1, &format!("13:file_priority{priorities}"));
+        assert_eq!(names_choice(&data, h, &w.ctx()), named, "{priorities}");
+    }
 }
 
 /// A download whose files were all skipped is started once more as one is
@@ -1237,24 +1343,8 @@ fn one_the_session_would_not_start_can_be_started_again() {
 /// where nothing tells it which files were chosen.
 #[test]
 fn a_boot_keeps_to_the_selection_that_was_recorded() {
-    let resume = |data: &[u8]| AddParams::Resume {
-        bytes: data.to_vec(),
-        torrent: None,
-        save_path: None,
-        flags_set: TorrentFlags::empty(),
-        flags_clear: TorrentFlags::empty(),
-    };
-    let data = |priorities: &str| {
-        let mut data = format!(
-            "d11:file-format22:libtorrent resume file12:file-versioni1e{priorities}9:info-hash20:"
-        )
-        .into_bytes();
-        data.extend_from_slice(&magnet(1).0 .0);
-        data.push(b'e');
-        data
-    };
-    let chosen = &*data("13:file_priorityli0ei4ee");
-    let unsaid = &*data("");
+    let chosen = &*resume_data(1, "13:file_priorityli0ei4ee");
+    let unsaid = &*resume_data(1, "");
     for (selection, params, waits) in [
         (Selection::NotAsked, None, false),
         (Selection::Pending, None, true),
@@ -1267,7 +1357,7 @@ fn a_boot_keeps_to_the_selection_that_was_recorded() {
         let (ih, uri) = magnet(1);
         w.torrents.record_download(&p(), &ih).unwrap();
         w.torrents.record_selection(&p(), &ih, selection).unwrap();
-        let params = params.map_or(uri, resume);
+        let params = params.map_or(uri, resume_params);
         let case = format!("{selection:?} {params:?}");
         let h = boot_add(&w.mock, &w.state, &w.torrents, ih, params).unwrap();
         assert_eq!(waited(&w.mock), [waits], "{case}");

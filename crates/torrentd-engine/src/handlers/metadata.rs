@@ -190,6 +190,28 @@ fn info_is_private(info: &[u8]) -> Option<bool> {
     }
 }
 
+/// The priorities the resume data `data` names for a torrent's files, by file
+/// index, or `None` where it names none or cannot be read. Walks the top level
+/// alone, as [`info_is_private`] does.
+pub(crate) fn file_priorities(data: &[u8]) -> Option<Vec<i64>> {
+    let mut rest = data.strip_prefix(b"d")?;
+    loop {
+        let (key, after_key) = split_string(rest)?;
+        let (value, after_value) = split_value(after_key)?;
+        if key == b"file_priority" {
+            let mut items = value.strip_prefix(b"l")?.strip_suffix(b"e")?;
+            let mut priorities = Vec::new();
+            while !items.is_empty() {
+                let (item, after) = split_value(items)?;
+                priorities.push(int_value(item)?);
+                items = after;
+            }
+            return Some(priorities);
+        }
+        rest = after_value;
+    }
+}
+
 /// Split a bencoded string (`<len>:<bytes>`) off the front of `buf`: its
 /// bytes, and what follows it.
 fn split_string(buf: &[u8]) -> Option<(&[u8], &[u8])> {

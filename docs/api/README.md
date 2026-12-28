@@ -358,6 +358,10 @@ metadata. Once `download.state` is `awaiting_selection`:
    `PUT /v1/torrents/{infohash}/files/{index}/priority`;
 3. `POST /v1/torrents/{infohash}/start`.
 
+A daemon killed within moments of the start, before the choice is on disk, has
+the download at `awaiting_selection` again: check the priorities and start it
+once more.
+
 **`download`** on a torrent says what it is doing in `state`, and in `reason`
 what keeps it from going on. It is `null` for a torrent that is no download,
 and becomes `null` once a download has completed and only seeds. The older

@@ -162,8 +162,7 @@ pub async fn resume_torrent(
 #[derive(Debug, thiserror::Error, ApiError)]
 #[problem(base = crate::http::security::PROBLEM_BASE)]
 pub enum StartTorrentError {
-    /// The session refused the request, or that the download was started could
-    /// not be recorded.
+    /// The session refused the request.
     #[error(transparent)]
     #[problem(transparent)]
     Internal(#[from] Internal),
@@ -194,8 +193,10 @@ pub enum StartTorrentError {
 /// being skipped until then, and start it. It fetches nothing before. `204`
 /// for one already started, which it leaves as it is. A pause is not lifted:
 /// a paused download starts once it is resumed, and one whose disk is short of
-/// space once there is room. Refused while the profile is fenced or offline,
-/// as resuming is.
+/// space once there is room. A daemon that is killed or loses power within
+/// moments of a start, before the choice of files is on disk, has the download
+/// wait again (`awaiting_selection`); start it again. Refused while the profile
+/// is fenced or offline, as resuming is.
 #[kynos::post("/torrents/{infohash}/start", tag = Torrents)]
 pub async fn start_torrent(
     _caller: Scoped<Bearer, Write>,
@@ -218,17 +219,11 @@ pub async fn start_torrent(
                 return Err(StartTorrentError::MetadataPending);
             }
         }
-        torrentd_engine::downloads::start(
-            engine.as_ref(),
-            &state.state,
-            &*state.torrents,
-            &st.profile_id,
-            st.handle,
-        )
-        .map_err(|e| match e {
-            StartError::NotADownload => StartTorrentError::NotADownload,
-            e => Internal::new("starting the download", e).into(),
-        })
+        torrentd_engine::downloads::start(engine.as_ref(), &state.state, &st.profile_id, st.handle)
+            .map_err(|e| match e {
+                StartError::NotADownload => StartTorrentError::NotADownload,
+                e => Internal::new("starting the download", e).into(),
+            })
     })
     .await?;
     Ok(NoContent)

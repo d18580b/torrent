@@ -37,9 +37,11 @@
 //!
 //! A download may be added to wait until its files are chosen
 //! ([`Start::OnceSelected`]): it fetches a magnet's metadata and nothing else,
-//! with every file skipped, until [`start`]. The `.download` record says it
-//! waits, then that it was started, and a boot that finds it started but not
-//! which files were chosen has it wait again, rather than fetch them all.
+//! with every file skipped, until [`start`]. Which files were chosen is in its
+//! resume data alone, so the `.download` record goes on saying that it waits
+//! until resume data naming them is on disk ([`Choice`]), and only then that it
+//! was started. A crash before that boots it waiting, with nothing lost but the
+//! start, rather than fetching other files than were chosen.
 //!
 //! # The gate
 //!
@@ -68,6 +70,7 @@ use tracing::warn;
 
 use crate::engine::EngineError;
 use crate::engine::TorrentEngine;
+use crate::handlers::metadata::file_priorities;
 use crate::handlers::HandlerCtx;
 use crate::profile::ProfileId;
 use crate::resume_store::Payload;
@@ -124,6 +127,18 @@ impl WriteStop {
     }
 }
 
+/// Whether resume data on disk says which files a download was started with.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Choice {
+    /// It does, and the `.download` record says so. Also of a download that
+    /// never waited, or still does.
+    Settled,
+    /// Not that anyone knows.
+    Unsaved,
+    /// Resume data that says so was handed to the resume store.
+    Accepted,
+}
+
 /// One opted-in torrent, as the state map holds it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Download {
@@ -135,6 +150,8 @@ pub struct Download {
     pub stage: DownloadStage,
     /// Waits for its files to be chosen: [`start`] ends it.
     pub selecting: bool,
+    /// What is on disk of the files it was started with.
+    pub choice: Choice,
     /// Set while a failed write keeps it in upload mode.
     pub stopped: Option<WriteStop>,
     /// A write failed since the payload was last checked. libtorrent may have
@@ -160,6 +177,7 @@ impl Download {
             recorded: false,
             stage: DownloadStage::Fetching,
             selecting,
+            choice: Choice::Settled,
             stopped: None,
             recheck: check,
             recheck_recorded: check,
@@ -278,8 +296,6 @@ pub enum StartError {
     /// It was not added as a download, or has completed.
     #[error("the torrent is not a download")]
     NotADownload,
-    #[error("that the download was started could not be recorded: {0}")]
-    NotRecorded(#[from] TorrentStoreError),
     #[error(transparent)]
     Engine(#[from] EngineError),
 }
@@ -288,13 +304,12 @@ pub enum StartError {
 /// takes payload from now on, once its profile's [`Gate`] is open. Does nothing
 /// for one that does not wait, and lifts no pause.
 ///
-/// Recorded first, so that a boot after a crash starts what this may have
-/// started. Where the session then refuses, the download still waits, and may
-/// be started again.
+/// The record says so only once the files chosen are on disk too
+/// ([`settle_choice`]): a boot after a crash before that has it wait again.
+/// Where the session refuses, it still waits, and may be started again.
 pub fn start(
     engine: &dyn TorrentEngine,
     state: &StateMap,
-    torrents: &dyn TorrentStore,
     profile: &ProfileId,
     h: TorrentHandle,
 ) -> Result<(), StartError> {
@@ -302,9 +317,7 @@ pub fn start(
     if !d.selecting {
         return Ok(());
     }
-    torrents.record_selection(profile, &h.infohash, Selection::Made)?;
     gate::start(engine, state, profile, h)?;
-    // Which files were chosen is in the resume data alone.
     state.queue_resume_save_now(h.infohash);
     Ok(())
 }
@@ -414,10 +427,36 @@ pub fn add_at_boot(
 /// Whether `params` say which files the torrent is to fetch: its resume data
 /// does, once saved with the torrent's metadata there.
 fn names_priorities(params: &AddParams) -> bool {
-    const KEY: &[u8] = b"13:file_priority";
     match params {
-        AddParams::Resume { bytes, .. } => bytes.windows(KEY.len()).any(|key| key == KEY),
+        AddParams::Resume { bytes, .. } => file_priorities(bytes).is_some(),
         _ => false,
+    }
+}
+
+/// Whether the resume data `data` names the priorities `h`'s files have in its
+/// session now. libtorrent sets one on its disk thread, so data asked for after
+/// a file was chosen may still not name it.
+fn names_choice(data: &[u8], h: TorrentHandle, ctx: &HandlerCtx<'_>) -> bool {
+    /// What libtorrent takes a file it names no priority for to have.
+    const DEFAULT: i64 = 4;
+    let Some(saved) = file_priorities(data) else {
+        return false;
+    };
+    match ctx.engine.torrent_files(h) {
+        Ok(Some(files)) => files.iter().all(|f| {
+            let saved = saved.get(f.index as usize).copied();
+            saved.unwrap_or(DEFAULT) == i64::from(f.priority)
+        }),
+        Ok(None) => false,
+        Err(e) => {
+            warn!(
+                target: "torrentd_engine::downloads",
+                infohash = %h.infohash,
+                error.cause = %e,
+                "could not read which files of a download were chosen; they are saved again",
+            );
+            false
+        }
     }
 }
 
@@ -868,10 +907,22 @@ pub(crate) fn payload_behind(ih: &InfoHash, ctx: &HandlerCtx<'_>) -> PayloadBehi
     })
 }
 
-/// Resume data for `ih` was accepted for writing.
-pub(crate) fn note_saved(ih: &InfoHash, ctx: &HandlerCtx<'_>) {
+/// Resume data for `ih`, `data`, was accepted for writing.
+pub(crate) fn note_saved(ih: &InfoHash, data: &[u8], ctx: &HandlerCtx<'_>) {
     if let Some(st) = ctx.state.get(ih) {
+        let unsettled = ctx
+            .state
+            .download(&ctx.profile_id, st.handle)
+            .is_some_and(|d| d.choice != Choice::Settled);
+        let choice = if unsettled && names_choice(data, st.handle, ctx) {
+            Choice::Accepted
+        } else {
+            Choice::Unsaved
+        };
         ctx.state.update_download(&ctx.profile_id, st.handle, |d| {
+            if unsettled {
+                d.choice = choice;
+            }
             if let DownloadStage::Saving { accepted } = &mut d.stage {
                 *accepted = true;
             }
@@ -886,9 +937,9 @@ pub(crate) fn note_saved(ih: &InfoHash, ctx: &HandlerCtx<'_>) {
 pub(crate) fn queue_saves(state: &StateMap) {
     for d in state.downloads() {
         let Some(h) = d.handle else { continue };
-        if matches!(d.stage, DownloadStage::Saving { .. }) {
+        if matches!(d.stage, DownloadStage::Saving { .. }) || d.choice == Choice::Unsaved {
             // Its save was refused, or its write failed, or it would have
-            // settled by now.
+            // settled by now. Or it did not name the files chosen yet.
             state.queue_resume_save(h.infohash, ResumeFlags::empty());
         } else if state
             .get(&h.infohash)
@@ -899,8 +950,48 @@ pub(crate) fn queue_saves(state: &StateMap) {
     }
 }
 
-/// End every completed download whose resume data has reached the disk: remove
-/// its record, then its opt-in. Nothing opts it in again.
+/// Record that `d` was started, once resume data naming the files it was
+/// started with has reached the disk.
+fn settle_choice(
+    d: &Download,
+    state: &StateMap,
+    resume: &dyn ResumeStore,
+    torrents: &dyn TorrentStore,
+) {
+    let (Some(h), Choice::Accepted, true) = (d.handle, d.choice, d.recorded) else {
+        return;
+    };
+    let profile = &d.profile_id;
+    // Read before the failure mark, as in `settle_completed`. A write that
+    // failed is made again, and accepted again.
+    let pending = resume.write_pending(profile, &h.infohash);
+    let saved = state
+        .get(&h.infohash)
+        .is_some_and(|st| st.handle == h && !st.resume_write_failed);
+    if pending || !saved {
+        return;
+    }
+    let choice = match torrents.record_selection(profile, &h.infohash, Selection::Made) {
+        Ok(()) => Choice::Settled,
+        Err(e) => {
+            warn!(
+                target: "torrentd_engine::downloads",
+                profile_id = %profile,
+                infohash = %h.infohash,
+                error.cause = %e,
+                "could not record that a download was started; a restart before that is \
+                 recorded has it wait for its files to be chosen again",
+            );
+            // Tried again after its next save.
+            Choice::Unsaved
+        }
+    };
+    state.update_download(profile, h, |d| d.choice = choice);
+}
+
+/// Record every started download whose choice of files has reached the disk
+/// ([`settle_choice`]), and end every completed one whose resume data has:
+/// remove its record, then its opt-in. Nothing opts it in again.
 pub(crate) fn settle_completed(
     source: &dyn AlertSource,
     state: &StateMap,
@@ -908,6 +999,7 @@ pub(crate) fn settle_completed(
     torrents: &dyn TorrentStore,
 ) {
     for d in state.downloads() {
+        settle_choice(&d, state, resume, torrents);
         let (Some(h), DownloadStage::Saving { accepted: true }) = (d.handle, d.stage) else {
             continue;
         };

@@ -14,6 +14,7 @@
 use libtorrent_safe::TorrentHandle;
 use tracing::error;
 
+use super::Choice;
 use super::Download;
 use super::DownloadStage;
 use crate::engine::EngineError;
@@ -88,6 +89,7 @@ pub(super) fn start(
     }
     state.update_download(profile, h, |d| {
         d.selecting = false;
+        d.choice = Choice::Unsaved;
         // A status from before may still show it in upload mode.
         d.reopened = open;
         d.held = !open;

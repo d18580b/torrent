@@ -4401,7 +4401,7 @@
           "torrents"
         ],
         "summary": "Start a download whose files have been chosen.",
-        "description": "For one added with `select_files`: set the priority of each file it is to\nfetch with `PUT /v1/torrents/{infohash}/files/{index}/priority`, every one\nbeing skipped until then, and start it. It fetches nothing before. `204`\nfor one already started, which it leaves as it is. A pause is not lifted:\na paused download starts once it is resumed, and one whose disk is short of\nspace once there is room. Refused while the profile is fenced or offline,\nas resuming is.",
+        "description": "For one added with `select_files`: set the priority of each file it is to\nfetch with `PUT /v1/torrents/{infohash}/files/{index}/priority`, every one\nbeing skipped until then, and start it. It fetches nothing before. `204`\nfor one already started, which it leaves as it is. A pause is not lifted:\na paused download starts once it is resumed, and one whose disk is short of\nspace once there is room. A daemon that is killed or loses power within\nmoments of a start, before the choice of files is on disk, has the download\nwait again (`awaiting_selection`); start it again. Refused while the profile\nis fenced or offline, as resuming is.",
         "operationId": "start_torrent",
         "parameters": [
           {
