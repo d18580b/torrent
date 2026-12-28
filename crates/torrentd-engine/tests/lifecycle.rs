@@ -1173,7 +1173,16 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
                     flags_clear: resume_flags_clear(),
                 };
                 let intent = downloads::read_intent(&*torrent_store, p, &hashes[i]);
-                downloads::add_at_boot(&*b.engine, &b.state, p, hashes[i], params, intent).unwrap()
+                downloads::add_at_boot(
+                    &*b.engine,
+                    &b.state,
+                    &*torrent_store,
+                    p,
+                    hashes[i],
+                    params,
+                    intent,
+                )
+                .unwrap()
             })
             .collect()
     };
@@ -1203,6 +1212,7 @@ fn only_an_opted_in_torrent_downloads_and_only_until_it_completes() {
                 p,
                 hashes[i],
                 params,
+                downloads::Start::AtOnce,
             )
             .unwrap();
         } else {
@@ -1920,6 +1930,7 @@ fn a_download_on_a_full_disk_resumes_when_space_returns() {
             flags: TorrentFlags::UPLOAD_MODE,
             trackers: Vec::new(),
         },
+        te::downloads::Start::AtOnce,
     )
     .unwrap();
 
@@ -2057,6 +2068,7 @@ fn a_held_or_fenced_download_takes_nothing_from_a_willing_seeder() {
             flags: TorrentFlags::UPLOAD_MODE,
             trackers: Vec::new(),
         },
+        te::downloads::Start::AtOnce,
     )
     .unwrap();
 

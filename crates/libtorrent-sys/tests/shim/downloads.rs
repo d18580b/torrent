@@ -312,8 +312,8 @@ fn only_the_torrent_that_opted_in_downloads() {
     let s = make_session();
     keep_idle_connections(s);
 
-    // No paused bit: it is the only one that would hide a download.
-    let all = !LT_TF_PAUSED;
+    // Neither of the bits an opted-in add would stop for.
+    let all = !(LT_TF_PAUSED | LT_TF_UPLOAD_MODE);
     let opted = add(s, &payload_torrent("opted"), &dir, all, true).unwrap();
     assert_downloads(s, opted);
     let library = add(s, &payload_torrent("library"), &dir, all, false).unwrap();
@@ -484,7 +484,7 @@ fn resume_data_neither_grants_nor_withholds_the_opt_in() {
     resume.extend_from_slice(b"11:upload_modei1ee");
 
     let s = make_session();
-    let set = LT_TF_PAUSED | LT_TF_UPLOAD_MODE | LT_TF_SEED_MODE | FORBIDDEN;
+    let set = LT_TF_PAUSED | LT_TF_SEED_MODE | FORBIDDEN;
     let h = add_resume(s, &resume, &torrent, &dir, set, true).unwrap();
     assert_downloads(s, h);
     let own = saved(s, h);
@@ -495,6 +495,136 @@ fn resume_data_neither_grants_nor_withholds_the_opt_in() {
     assert_never_downloads(s, h);
     assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, LT_ERR);
     unsafe { lt_session_destroy(s) };
+}
+
+/// Asked for in upload mode, an opted-in torrent takes nothing beside a
+/// willing seeder and has every file skipped, until it is started, and then
+/// takes what was chosen since. A `.torrent`, and resume data that names no
+/// priority; one it names is kept, and what it says of upload mode is not read.
+#[test]
+fn an_opted_in_add_can_wait_for_its_files_to_be_chosen() {
+    let torrent = payload_torrent("p");
+    let resume = |keys: &str| {
+        let mut resume = b"d11:file-format22:libtorrent resume file".to_vec();
+        resume.extend_from_slice(b"12:file-versioni1e");
+        resume.extend_from_slice(keys.as_bytes());
+        resume.extend_from_slice(b"9:info-hash20:");
+        resume.extend_from_slice(&v1_hash(&torrent));
+        resume.extend_from_slice(b"6:pausedi0e11:upload_modei1ee");
+        resume
+    };
+    let wait = LT_TF_UPLOAD_MODE;
+
+    let seed_dir = Scratch::new("wait-seed");
+    let (seed, port) = seeder(&["p"], &seed_dir);
+    let dir = Scratch::new("wait");
+    let s = make_session();
+    keep_idle_connections(s);
+    let h = add(s, &torrent, &dir, wait, true).unwrap();
+    assert_never_downloads(s, h);
+    assert_eq!(counters(s, h).total_wanted, 0);
+    assert!(pump(s, h, port, || status_of(s, h).num_seeds >= 1));
+    // Chosen, and still nothing until it is started.
+    let ok = LT_OK as i32;
+    assert_eq!(unsafe { lt_torrent_set_file_priority(s, h, 0, 4) }, ok);
+    let until = Instant::now() + Duration::from_secs(3);
+    pump(s, h, port, || Instant::now() > until);
+    let c = counters(s, h);
+    assert_eq!((c.total_wanted, c.total_payload_download), (LEN as u64, 0));
+    // Choosing a skipped file makes it, at its full length and all a hole.
+    let made = std::fs::read(dir.0.join("p")).unwrap_or_default();
+    assert!(made.iter().all(|b| *b == 0));
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, ok);
+    assert!(pump(s, h, port, || counters(s, h).total_done == LEN as u64));
+    unsafe { lt_session_destroy(s) };
+    unsafe { lt_session_destroy(seed) };
+
+    let dir = Scratch::new("wait-resume");
+    for (keys, flags, wanted) in [
+        ("", wait, 0),
+        ("13:file_priorityli4ee", wait, LEN),
+        ("13:file_priorityli0ee", 0, 0),
+        ("", 0, LEN),
+    ] {
+        let s = make_session();
+        let h = add_resume(s, &resume(keys), &torrent, &dir, flags, true).unwrap();
+        if flags == wait {
+            assert_never_downloads(s, h);
+        } else {
+            assert_downloads(s, h);
+        }
+        let got = counters(s, h).total_wanted;
+        assert_eq!(got, wanted as u64, "{keys:?} {flags:#x}");
+        unsafe { lt_session_destroy(s) };
+    }
+}
+
+/// A seed dropped while every file was skipped is dialled again once one is
+/// chosen and the torrent is started, with nothing naming it a second time.
+#[test]
+fn a_started_download_dials_the_seeds_it_had_no_use_for() {
+    let seed_dir = Scratch::new("redial-seed");
+    let (seed, port) = seeder(&["p"], &seed_dir);
+    let dir = Scratch::new("redial");
+    let s = make_session();
+    let torrent = payload_torrent("p");
+    let h = add(s, &torrent, &dir, LT_TF_UPLOAD_MODE, true).unwrap();
+    // Connected, and dropped again.
+    assert!(pump(s, h, port, || {
+        let st = status_of(s, h);
+        st.total_uploaded > 0 && st.num_peers == 0
+    }));
+    let ok = LT_OK as i32;
+    assert_eq!(unsafe { lt_torrent_set_file_priority(s, h, 0, 4) }, ok);
+    let wants = || counters(s, h).total_wanted == LEN as u64;
+    let within = |done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done()
+    };
+    assert!(within(&wants));
+    assert_eq!(unsafe { lt_torrent_set_download(s, h, 1) }, ok);
+    assert!(within(&|| counters(s, h).total_done == LEN as u64));
+    unsafe { lt_session_destroy(s) };
+    unsafe { lt_session_destroy(seed) };
+}
+
+/// A magnet that names its files (`so=`) wants no other once its metadata is
+/// there: this one names a second file of a torrent that has one.
+#[test]
+fn a_magnets_own_choice_of_files_is_kept() {
+    let seed_dir = Scratch::new("so-seed");
+    let (seed, port) = seeder(&["p"], &seed_dir);
+    let hash: String = v1_hash(&payload_torrent("p"))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    for (so, wanted) in [("&so=1", 0), ("", LEN)] {
+        let dir = Scratch::new("so");
+        let s = make_session();
+        let uri = CString::new(format!("magnet:?xt=urn:btih:{hash}{so}")).unwrap();
+        let save = dir.c_path();
+        let mut ih = [0u8; 20];
+        let mut err = [0 as c_char; 512];
+        let h = unsafe {
+            lt_add_torrent_magnet_download(
+                s,
+                uri.as_ptr(),
+                save.as_ptr(),
+                0,
+                ih.as_mut_ptr(),
+                err.as_mut_ptr(),
+                512,
+            )
+        };
+        assert_ne!(h, 0, "{}", c_buf(&err));
+        assert!(pump(s, h, port, || status_of(s, h).has_metadata != 0));
+        assert_eq!(counters(s, h).total_wanted, wanted as u64, "{so:?}");
+        unsafe { lt_session_destroy(s) };
+    }
+    unsafe { lt_session_destroy(seed) };
 }
 
 /// Seed mode's piece list was never hashed. An opted-in add clears seed mode,
@@ -767,7 +897,7 @@ fn opted_in_adds_drop_web_seeds() {
             s,
             uri.as_ptr(),
             dir.c_path().as_ptr(),
-            LT_TF_PAUSED | LT_TF_UPLOAD_MODE | FORBIDDEN,
+            LT_TF_PAUSED | FORBIDDEN,
             ih.as_mut_ptr(),
             err.as_mut_ptr(),
             512,

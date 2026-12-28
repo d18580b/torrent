@@ -931,7 +931,7 @@ pub(super) async fn resume_scan(
                 );
                 continue;
             }
-            match add_at_boot(&*engine, state, &profile, ih, params, intent) {
+            match add_at_boot(&*engine, state, torrent_store, &profile, ih, params, intent) {
                 // The session keyed it by another infohash than the one it was
                 // filed under, which the check above reads from the params as
                 // the add does, so only a session that reads them otherwise,
@@ -1299,7 +1299,7 @@ pub(super) async fn torrent_dir_scan(
             if held_for_check {
                 params = with_paused(params);
             }
-            match add_at_boot(&*engine, state, &profile, ih, params, intent) {
+            match add_at_boot(&*engine, state, torrent_store, &profile, ih, params, intent) {
                 Ok(h) => {
                     added += 1;
                     loaded.insert(ih);
@@ -1560,7 +1560,7 @@ async fn readd_magnets(
             );
             continue;
         }
-        match add_at_boot(engine, state, profile, ih, params, intent) {
+        match add_at_boot(engine, state, torrent_store, profile, ih, params, intent) {
             Ok(h) => {
                 added += 1;
                 loaded.insert(ih);

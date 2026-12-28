@@ -216,6 +216,7 @@ fn the_fence_pauses_a_download_and_an_opening_gate_does_not_resume_it() {
             save_path: "/downloads".to_owned(),
             flags: torrentd_engine::TorrentFlags::empty(),
         },
+        torrentd_engine::downloads::Start::AtOnce,
     )
     .unwrap();
     // Its add alert handled, as the alert loop tracks it.

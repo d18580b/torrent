@@ -392,8 +392,16 @@ mod tests {
             flags: TorrentFlags::empty(),
         };
         let store = MemoryTorrentStore::new();
-        torrentd_engine::downloads::add(&*entry.engine, state, &store, entry.id(), ih, params)
-            .unwrap();
+        torrentd_engine::downloads::add(
+            &*entry.engine,
+            state,
+            &store,
+            entry.id(),
+            ih,
+            params,
+            torrentd_engine::downloads::Start::AtOnce,
+        )
+        .unwrap();
     }
 
     fn told(engine: &MockEngine) -> Vec<bool> {

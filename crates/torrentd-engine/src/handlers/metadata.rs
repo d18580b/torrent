@@ -74,6 +74,16 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>, lift: TorrentFlags) {
     }
 
     lift_discovery_guards(ctx, ih, hdr.handle, info_section, lift);
+
+    // A download's files are known, and skipped or not, from here on. Only its
+    // resume data says which.
+    let is_download = ctx
+        .state
+        .get(&ih)
+        .is_some_and(|st| ctx.state.download(&ctx.profile_id, st.handle).is_some());
+    if is_download {
+        ctx.state.queue_resume_save_now(ih);
+    }
 }
 
 /// Clear `lift` on the magnet `ih` names when `info` shows it public, and

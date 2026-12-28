@@ -33,6 +33,14 @@
 //! piece, so the `.download` record says a check is due before any is, and the
 //! next boot makes it.
 //!
+//! # Waiting for a selection
+//!
+//! A download may be added to wait until its files are chosen
+//! ([`Start::OnceSelected`]): it fetches a magnet's metadata and nothing else,
+//! with every file skipped, until [`start`]. The `.download` record says it
+//! waits, then that it was started, and a boot that finds it started but not
+//! which files were chosen has it wait again, rather than fetch them all.
+//!
 //! # The gate
 //!
 //! A download takes payload only while its profile's [`Gate`] is open:
@@ -67,6 +75,7 @@ use crate::resume_store::ResumeStore;
 use crate::source::AlertSource;
 use crate::state::StateMap;
 use crate::state::TorrentPhase;
+use crate::torrent_store::Selection;
 use crate::torrent_store::TorrentStore;
 use crate::torrent_store::TorrentStoreError;
 
@@ -124,6 +133,8 @@ pub struct Download {
     /// The `.download` file is on disk.
     pub recorded: bool,
     pub stage: DownloadStage,
+    /// Waits for its files to be chosen: [`start`] ends it.
+    pub selecting: bool,
     /// Set while a failed write keeps it in upload mode.
     pub stopped: Option<WriteStop>,
     /// A write failed since the payload was last checked. libtorrent may have
@@ -142,12 +153,13 @@ pub struct Download {
 }
 
 impl Download {
-    pub(crate) fn new(profile_id: ProfileId, check: bool) -> Self {
+    pub(crate) fn new(profile_id: ProfileId, check: bool, selecting: bool) -> Self {
         Self {
             profile_id,
             handle: None,
             recorded: false,
             stage: DownloadStage::Fetching,
+            selecting,
             stopped: None,
             recheck: check,
             recheck_recorded: check,
@@ -164,8 +176,16 @@ impl Download {
     /// Whether the torrent should be out of upload mode now, as far as it is
     /// concerned: its profile's [`Gate`] may still keep it in.
     pub fn is_taking(&self) -> bool {
-        self.stage == DownloadStage::Fetching && self.stopped.is_none()
+        self.stage == DownloadStage::Fetching && !self.selecting && self.stopped.is_none()
     }
+}
+
+/// When a download [`add`] takes begins to fetch payload.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Start {
+    AtOnce,
+    /// At [`start`], once the files it is to fetch have been chosen.
+    OnceSelected,
 }
 
 /// Why [`add`] or [`add_at_boot`] did not add a download.
@@ -204,7 +224,8 @@ fn admit(state: &StateMap, profile: &ProfileId) -> Result<(), AddDownloadError> 
     }
 }
 
-/// Add `ih` to `profile`'s session as a download, and record that it is one.
+/// Add `ih` to `profile`'s session as a download that starts `when`, and
+/// record that it is one.
 pub fn add(
     engine: &dyn TorrentEngine,
     state: &StateMap,
@@ -212,16 +233,25 @@ pub fn add(
     profile: &ProfileId,
     ih: InfoHash,
     params: AddParams,
+    when: Start,
 ) -> Result<TorrentHandle, AddDownloadError> {
     admit(state, profile)?;
-    if state.contains(&ih) || !state.begin_download(profile, ih, false) {
+    let selecting = when == Start::OnceSelected;
+    if state.contains(&ih) || !state.begin_download(profile, ih, false, selecting) {
         return Err(AddDownloadError::AlreadyLoaded);
     }
-    let h = add_opted_in(engine, state, profile, ih, params)?;
+    let h = add_opted_in(engine, state, profile, ih, params, selecting)?;
     if h.infohash != ih {
         return Err(AddDownloadError::Rekeyed(h));
     }
-    let Err(e) = torrents.record_download(profile, &ih) else {
+    // Before the record is written: a removal of the info-hash whose alert is
+    // still to come would delete it.
+    state.note_readded(profile, &ih);
+    let recorded = match when {
+        Start::AtOnce => torrents.record_download(profile, &ih),
+        Start::OnceSelected => torrents.record_selection(profile, &ih, Selection::Pending),
+    };
+    let Err(e) = recorded else {
         // Completion waits for this, so no record is written after the one
         // a finished download removed.
         state.update_download(profile, h, |d| d.recorded = true);
@@ -242,6 +272,43 @@ pub fn add(
     Err(AddDownloadError::NotRecorded(h, e))
 }
 
+/// Why [`start`] did not start a torrent.
+#[derive(Debug, Error)]
+pub enum StartError {
+    /// It was not added as a download, or has completed.
+    #[error("the torrent is not a download")]
+    NotADownload,
+    #[error("that the download was started could not be recorded: {0}")]
+    NotRecorded(#[from] TorrentStoreError),
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+}
+
+/// Start `profile`'s download `h`, which waits for its files to be chosen: it
+/// takes payload from now on, once its profile's [`Gate`] is open. Does nothing
+/// for one that does not wait, and lifts no pause.
+///
+/// Recorded first, so that a boot after a crash starts what this may have
+/// started. Where the session then refuses, the download still waits, and may
+/// be started again.
+pub fn start(
+    engine: &dyn TorrentEngine,
+    state: &StateMap,
+    torrents: &dyn TorrentStore,
+    profile: &ProfileId,
+    h: TorrentHandle,
+) -> Result<(), StartError> {
+    let d = state.download(profile, h).ok_or(StartError::NotADownload)?;
+    if !d.selecting {
+        return Ok(());
+    }
+    torrents.record_selection(profile, &h.infohash, Selection::Made)?;
+    gate::start(engine, state, profile, h)?;
+    // Which files were chosen is in the resume data alone.
+    state.queue_resume_save_now(h.infohash);
+    Ok(())
+}
+
 /// Whether a torrent the boot is about to add is recorded as a download.
 #[derive(Debug)]
 pub enum Intent {
@@ -250,6 +317,7 @@ pub enum Intent {
     /// may have been lost.
     Download {
         check: bool,
+        selection: Selection,
     },
     /// The record could not be read.
     Unread(TorrentStoreError),
@@ -260,9 +328,12 @@ pub enum Intent {
 pub fn read_intent(torrents: &dyn TorrentStore, profile: &ProfileId, ih: &InfoHash) -> Intent {
     match torrents.is_download(profile, ih) {
         Ok(false) => Intent::Seed,
-        Ok(true) => match torrents.download_needs_check(profile, ih) {
-            Ok(check) => Intent::Download { check },
-            Err(e) => Intent::Unread(e),
+        Ok(true) => match (
+            torrents.download_needs_check(profile, ih),
+            torrents.download_selection(profile, ih),
+        ) {
+            (Ok(check), Ok(selection)) => Intent::Download { check, selection },
+            (Err(e), _) | (_, Err(e)) => Intent::Unread(e),
         },
         Err(e) => Intent::Unread(e),
     }
@@ -281,14 +352,15 @@ pub fn read_intent(torrents: &dyn TorrentStore, profile: &ProfileId, ih: &InfoHa
 pub fn add_at_boot(
     engine: &dyn TorrentEngine,
     state: &StateMap,
+    torrents: &dyn TorrentStore,
     profile: &ProfileId,
     ih: InfoHash,
     params: AddParams,
     intent: Intent,
 ) -> Result<TorrentHandle, AddDownloadError> {
-    let check = match intent {
+    let (check, selection) = match intent {
         Intent::Seed => return Ok(engine.add_torrent(params)?),
-        Intent::Download { check } => check,
+        Intent::Download { check, selection } => (check, selection),
         Intent::Unread(e) => {
             error!(
                 target: "torrentd_engine::downloads",
@@ -308,12 +380,55 @@ pub fn add_at_boot(
         }
     };
     admit(state, profile)?;
-    if !state.begin_download(profile, ih, check) {
+    let forgotten = selection == Selection::Made && !names_priorities(&params);
+    if forgotten {
+        warn!(
+            target: "torrentd_engine::downloads",
+            profile_id = %profile,
+            infohash = %ih,
+            "no resume data says which files of the download were chosen; it waits for them to be \
+             chosen again",
+        );
+        // Before resume data is saved that names what is skipped meanwhile,
+        // which the next boot would take for the choice.
+        if let Err(e) = torrents.record_selection(profile, &ih, Selection::Pending) {
+            error!(
+                target: "torrentd_engine::downloads",
+                profile_id = %profile,
+                infohash = %ih,
+                error.cause = %e,
+                "could not record that a download waits for its files to be chosen; the next boot \
+                 may start it with none",
+            );
+        }
+    }
+    let selecting = forgotten || selection == Selection::Pending;
+    if !state.begin_download(profile, ih, check, selecting) {
         return Ok(engine.add_torrent(params)?);
     }
-    let h = add_opted_in(engine, state, profile, ih, params)?;
+    let h = add_opted_in(engine, state, profile, ih, params, selecting)?;
     state.update_download(profile, h, |d| d.recorded = true);
     Ok(h)
+}
+
+/// Whether `params` say which files the torrent is to fetch: its resume data
+/// does, once saved with the torrent's metadata there.
+fn names_priorities(params: &AddParams) -> bool {
+    const KEY: &[u8] = b"13:file_priority";
+    match params {
+        AddParams::Resume { bytes, .. } => bytes.windows(KEY.len()).any(|key| key == KEY),
+        _ => false,
+    }
+}
+
+/// Have `params` add the torrent stopped and with every file skipped, or not:
+/// what [`TorrentEngine::add_torrent_download`] reads upload mode as.
+fn hold(params: &mut AddParams, hold: bool) {
+    let flags = match params {
+        AddParams::File { flags, .. } | AddParams::Magnet { flags, .. } => flags,
+        AddParams::Resume { flags_set, .. } => flags_set,
+    };
+    flags.set(TorrentFlags::UPLOAD_MODE, hold);
 }
 
 /// Add with the opt-in and bind the [`Download`] begun for `ih` to the
@@ -324,8 +439,10 @@ fn add_opted_in(
     state: &StateMap,
     profile: &ProfileId,
     ih: InfoHash,
-    params: AddParams,
+    mut params: AddParams,
+    selecting: bool,
 ) -> Result<TorrentHandle, EngineError> {
+    hold(&mut params, selecting);
     let h = engine
         .add_torrent_download(params)
         .inspect_err(|_| state.forget_download(&ih))?;
@@ -398,8 +515,14 @@ pub(crate) fn phase(download: Option<&Download>, gate: Gate) -> TorrentPhase {
 }
 
 /// Act on an opted-in torrent's status: complete it, take a completion back,
-/// or put its upload mode where its stage says it belongs.
-pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &HandlerCtx<'_>) {
+/// or put its upload mode where its stage says it belongs. `wants_again`: it
+/// was finished at the status before, and no longer is.
+pub(crate) fn follow_status(
+    s: &TorrentStatusView,
+    mut d: Download,
+    wants_again: bool,
+    ctx: &HandlerCtx<'_>,
+) {
     let h = s.handle;
     let flags = TorrentFlags::from_bits_truncate(s.flags);
     let upload_mode = flags.contains(TorrentFlags::UPLOAD_MODE);
@@ -457,7 +580,12 @@ pub(crate) fn follow_status(s: &TorrentStatusView, mut d: Download, ctx: &Handle
     // flag, or an upload mode that should not be there or is not, is acted on.
     // A gate that is not open puts even a stopped one in upload mode: what
     // resumes it from its pause does not ask.
-    if !forbidden && ((d.stopped.is_some() && open) || taking != upload_mode) {
+    //
+    // One that wants a file again, a skipped one chosen or a piece a recheck
+    // found missing, is started once more though nothing stopped it: only that
+    // has the session dial the seeds it had no use for.
+    let restart = wants_again && running && taking;
+    if !forbidden && !restart && ((d.stopped.is_some() && open) || taking != upload_mode) {
         return;
     }
     if forbidden {
