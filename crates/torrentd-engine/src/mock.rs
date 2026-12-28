@@ -934,6 +934,8 @@ impl TorrentEngine for MockEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -1195,5 +1197,60 @@ mod tests {
         m.pop_alerts();
         m.post_updates();
         assert!(m.calls().is_empty());
+    }
+
+    /// `forbids_downloading` is what the daemon's no-download tests assert of
+    /// every add, so each of its three conditions must be able to fail it.
+    #[test]
+    fn an_add_forbids_downloading_only_with_upload_mode_and_nothing_forbidden() {
+        let upload = TorrentFlags::UPLOAD_MODE.bits();
+        let forbidden = crate::policy::forbidden().bits();
+        assert_ne!(forbidden, 0);
+        let magnet = |flags_bits| AddParamsSummary::Magnet {
+            uri: String::new(),
+            save_path: String::new(),
+            flags_bits,
+        };
+        assert!(magnet(upload).forbids_downloading());
+        assert!(!magnet(0).forbids_downloading(), "no upload mode");
+        assert!(!magnet(forbidden).forbids_downloading());
+        assert!(!magnet(upload | forbidden).forbids_downloading());
+
+        let resume = |flags_set, flags_clear| AddParamsSummary::Resume {
+            byte_len: 0,
+            has_torrent: false,
+            save_path: None,
+            flags_set,
+            flags_clear,
+        };
+        assert!(resume(upload, forbidden).forbids_downloading());
+        assert!(
+            !resume(upload, 0).forbids_downloading(),
+            "the resume data's own forbidden flags stand"
+        );
+        assert!(!resume(0, forbidden).forbids_downloading());
+        assert!(!resume(upload | forbidden, forbidden).forbids_downloading());
+    }
+
+    #[test]
+    fn auto_check_is_set_on_the_engine_it_is_asked_of() {
+        let m = MockEngine::new();
+        let h = m.register_handle(InfoHash([1u8; 20]));
+        let m = m.with_auto_check(true);
+        assert_eq!(m.handle_count(), 1, "the engine built so far is kept");
+        m.force_recheck(h).unwrap();
+        assert!(matches!(m.pop_alerts()[..], [Alert::TorrentChecked { .. }]));
+        let m = m.with_auto_check(false);
+        m.force_recheck(h).unwrap();
+        assert!(m.pop_alerts().is_empty());
+    }
+
+    /// The daemon holds its sessions in an `Arc`, whose own `TorrentEngine`
+    /// has to pass each request on.
+    #[test]
+    fn a_shared_engine_passes_a_stats_request_on() {
+        let m = Arc::new(MockEngine::new());
+        <Arc<MockEngine> as TorrentEngine>::post_stats(&m);
+        assert!(matches!(m.calls()[..], [RecordedCall::PostStats]));
     }
 }

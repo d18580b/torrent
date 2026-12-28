@@ -1016,4 +1016,15 @@ mod tests {
         assert!(store.load_all(&ProfileId::new("p")).unwrap().is_empty());
         assert_eq!(store.load_all(&a).unwrap().len(), 1);
     }
+
+    #[test]
+    fn the_memory_store_reads_back_what_was_written_and_nothing_else() {
+        let store = MemoryTorrentStore::new();
+        let p = ProfileId::new("p");
+        let ih = InfoHash([0x01u8; 20]);
+        assert_eq!(store.read(&p, &ih).unwrap(), None);
+        store.write(&p, &ih, b"t").unwrap();
+        assert_eq!(store.read(&p, &ih).unwrap().as_deref(), Some(&b"t"[..]));
+        assert_eq!(store.read(&ProfileId::new("q"), &ih).unwrap(), None);
+    }
 }

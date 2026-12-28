@@ -104,8 +104,14 @@ fn the_lock_file_is_left_readable_and_an_unreadable_one_is_skipped() {
         crate::scan::permissions_do_not_bind("a lock file this user may not write");
         return;
     }
-    let store = PoolStore::open(&db).expect("an unreadable lock file does not refuse the open");
-    assert!(store._hold.is_none());
+    let warned = crate::scan::logged(tracing::Level::WARN, || {
+        let store = PoolStore::open(&db).expect("an unreadable lock file does not refuse the open");
+        assert!(store._hold.is_none());
+    });
+    assert!(
+        warned.iter().any(|m| m.contains("without the lock")),
+        "the index was opened without its lock, and nothing said so: {warned:?}"
+    );
 }
 
 fn plan_of(store: &mut PoolStore, n: usize) -> i64 {

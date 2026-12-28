@@ -514,3 +514,13 @@ fn a_disk_error_is_reported_given_up_once_until_a_check_completes() {
     assert!(!s.note_disk_error(at(5)), "and said once");
     assert!(s.retry.is_none(), "no more checks within the day");
 }
+
+#[test]
+fn a_map_is_empty_until_it_holds_a_torrent() {
+    let m = StateMap::new();
+    assert!(m.is_empty());
+    let s = TorrentState::newly_added(handle(1, 1), ProfileId::new("p"), Instant::now());
+    m.insert(s.handle.infohash, s);
+    assert!(!m.is_empty());
+    assert_eq!(m.len(), 1);
+}
