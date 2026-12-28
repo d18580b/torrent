@@ -906,4 +906,61 @@ mod tests {
         let encoded = STANDARD.encode(vec![0u8; MAX_TORRENT_FILE_BYTES as usize]);
         assert_eq!(encoded.len() as u64, MAX_METAINFO_BASE64_LEN);
     }
+
+    /// A download its session keys by another info-hash than it was filed
+    /// under is taken out again, by the handle the session gave it, and leaves
+    /// no claim and no record. No request brings that about over a mock
+    /// session, which reads the same key as the route does.
+    #[test]
+    fn a_download_its_session_keys_otherwise_is_taken_out_again() {
+        use torrentd_engine::downloads::set_gate;
+        use torrentd_engine::MockEngine;
+        use torrentd_engine::RecordedCall;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::app_state::build_test_state(None);
+        s.registry = Arc::new(crate::registry::AssignmentRegistry::new_empty(
+            dir.path().join("reg.db"),
+        ));
+        let (engine, p) = (MockEngine::new(), ProfileId::new("p"));
+        set_gate(&engine, &s.state, &p, Gate::Open);
+        let (filed, keyed) = (InfoHash([1; 20]), InfoHash([2; 20]));
+        s.registry.assign(filed, p.clone()).unwrap();
+        let uri = format!("magnet:?xt=urn:btih:{}", keyed.to_hex());
+        let save_path = dir.path().join("own").to_str().unwrap().to_owned();
+        let added = add_and_settle(
+            &s,
+            &engine,
+            AddParams::Magnet {
+                uri: uri.clone(),
+                save_path: save_path.clone(),
+                flags: torrentd_engine::TorrentFlags::empty(),
+            },
+            filed,
+            &p,
+            AddRecord::Magnet(uri),
+            &save_path,
+            Some(Download {
+                dir: dir.path().to_owned(),
+                hashes: vec![filed],
+                files: None,
+                start: Start::AtOnce,
+            }),
+        );
+        assert!(
+            matches!(
+                added,
+                Err(SettleError::Download(AddDownloadError::Rekeyed(h))) if h.infohash == keyed
+            ),
+            "{added:?}"
+        );
+        let removed = |c: &RecordedCall| {
+            matches!(c, RecordedCall::RemoveTorrent { handle, delete_files: false }
+                if handle.infohash == keyed)
+        };
+        assert!(engine.calls().iter().any(removed), "{:?}", engine.calls());
+        assert_eq!(s.registry.lookup(&filed), None);
+        assert_eq!(s.torrents.read_save_path(&p, &filed).unwrap(), None);
+        assert!(s.state.downloads().is_empty());
+    }
 }

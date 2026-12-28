@@ -565,8 +565,9 @@ pub(crate) fn prove_trashable(
     })
 }
 
-/// How long a removal waits for its session to be done with the files.
-pub(crate) const SETTLE: Duration = Duration::from_secs(20);
+/// How long a removal waits for its session to be done with the files. A test
+/// that waits all of it out waits less.
+pub(crate) const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 20 });
 
 /// Wait until the removal of `profile`'s torrent `h` has been settled:
 /// libtorrent confirms one once the last write it queued is done, and a write

@@ -1,6 +1,9 @@
 //! Downloads: what an add may write, choosing files, what a download reports,
 //! and taking its payload away.
 
+use libtorrent_safe::alert::AlertHeader;
+use libtorrent_safe::Alert;
+use libtorrent_safe::AlertKind;
 use libtorrent_safe::DownloadCounters;
 use torrentd_engine::downloads::set_gate;
 use torrentd_engine::downloads::Gate;
@@ -74,6 +77,11 @@ fn infohash_of(torrent: &[u8]) -> InfoHash {
 
 impl World {
     fn new(cov: &Arc<Coverage>) -> Self {
+        Self::with(cov, |_, _| {})
+    }
+
+    /// One `setup` changes, given the directory all of it is in.
+    fn with(cov: &Arc<Coverage>, setup: impl FnOnce(&mut AppState, &Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (d_engine, p) = (Arc::new(MockEngine::new()), Arc::new(MockEngine::new()));
         std::fs::create_dir(dir.path().join("downloads")).unwrap();
@@ -95,6 +103,7 @@ impl World {
             ]));
             s.registry = Arc::new(AssignmentRegistry::new_empty(dir.path().join("reg.db")));
             s.default_save_path = dir.path().join("library");
+            setup(s, dir.path());
         });
         let w = Self {
             h,
@@ -161,6 +170,40 @@ impl World {
         self.session_has(&self.d, ih, &self.downloads(), Some(files));
         self.track(ih, TorrentPhase::Downloading);
         ih
+    }
+
+    /// `d`'s alert loop handling `alert`.
+    fn on_alert(&self, alert: &Alert) {
+        let s = &self.h.state;
+        let engine = self.d.clone() as Arc<dyn TorrentEngine>;
+        let mut ctx = torrentd_engine::handlers::HandlerCtx {
+            state: &s.state,
+            resume: &*s.resume,
+            torrents: &*s.torrents,
+            metrics: &*s.metrics,
+            clock: &torrentd_engine::SystemClock,
+            engine: &engine,
+            profile_fenced: None,
+            fence_hold: None,
+            profile_id: d(),
+            span: tracing::info_span!("test"),
+        };
+        match alert {
+            Alert::FileError { .. } => torrentd_engine::handlers::error::handle(alert, &mut ctx),
+            Alert::TorrentFinished { .. } => {
+                torrentd_engine::handlers::state_update::handle(alert, &mut ctx);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn hdr(&self, ih: InfoHash, kind: AlertKind) -> AlertHeader {
+        AlertHeader {
+            kind,
+            infohash: Some(ih),
+            handle: Some(handle(&self.d, ih)),
+            timestamp_us: 0,
+        }
     }
 
     async fn summary(&self, ih: InfoHash) -> Value {
@@ -424,6 +467,50 @@ async fn a_download_says_what_it_is_doing_and_why_it_is_not() {
     let torrent = w.summary(ih).await;
     assert_eq!(torrent["session"]["download_totals"], Value::Null);
     assert!(torrent["session"]["save_path"].is_string());
+
+    // One that has all it wants, and then has a write fail after all.
+    w.gate(Gate::Open);
+    let ih = w.downloading(&many_files("u", &["a"]), &["u/a"]).await;
+    w.d.set_download_counters(
+        handle(&w.d, ih),
+        DownloadCounters {
+            total_wanted: 1,
+            total_wanted_done: 1,
+            ..Default::default()
+        },
+    );
+    let hdr = w.hdr(ih, AlertKind::TorrentFinished);
+    w.on_alert(&Alert::TorrentFinished { hdr });
+    w.track(ih, P::Idle);
+    assert_eq!(
+        w.summary(ih).await["download"],
+        json!({"state": "finishing", "reason": null})
+    );
+    for (error_code, reason) in [
+        (libc::ENOSPC, "disk_full"),
+        (libc::EDQUOT, "quota_exceeded"),
+        (libc::EROFS, "write_refused"),
+    ] {
+        w.on_alert(&Alert::FileError {
+            hdr: w.hdr(ih, AlertKind::FileError),
+            error_code,
+            filename: "u/a".into(),
+            operation: "file_write".into(),
+            message: String::new(),
+        });
+        for (phase, state) in [
+            (P::Incomplete, "stopped"),
+            (P::DiskError, "stopped"),
+            (P::Paused, "paused"),
+        ] {
+            w.track(ih, phase);
+            assert_eq!(
+                w.summary(ih).await["download"],
+                json!({"state": state, "reason": reason}),
+                "{phase:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -530,6 +617,136 @@ async fn a_download_over_another_torrents_files_is_refused() {
     w.session_has(&w.d, infohash_of(&other), &downloads, Some(&["free/f"]));
     body["save_path"] = json!(downloads.join("own"));
     w.add(body).await.assert_status(StatusCode::CREATED);
+}
+
+/// A download the session took and that could not be recorded as one is taken
+/// out again, and nothing of it is left.
+#[tokio::test]
+async fn a_download_that_cannot_be_recorded_is_taken_out_again() {
+    let w = World::with(&Coverage::new(), |s, dir| {
+        s.torrents = Arc::new(torrentd_engine::FsTorrentStore::new(dir.join("torrents")));
+    });
+    let torrent = many_files("t", &["a"]);
+    let ih = infohash_of(&torrent);
+    let store = &w.h.state.torrents;
+    // A directory where the record is written before it is renamed.
+    let of_d = w.dir.path().join("torrents").join("d");
+    let in_the_way = of_d.join(format!("{}.download.tmp", hex(ih)));
+    std::fs::create_dir_all(&in_the_way).unwrap();
+
+    let resp = w.add(torrent_download(&torrent)).await;
+    assert_problem(&resp, 500, "internal");
+    let removed = |c: &RecordedCall| matches!(c, RecordedCall::RemoveTorrent { handle, delete_files: false } if handle.infohash == ih);
+    assert!(w.d.calls().iter().any(removed), "{:?}", w.d.calls());
+    assert_eq!(w.h.state.registry.lookup(&ih), None, "its claim");
+    assert_eq!(store.read_save_path(&d(), &ih).unwrap(), None);
+    assert!(!store.is_download(&d(), &ih).unwrap());
+    assert!(w.h.state.state.downloads().is_empty());
+    assert_eq!(w.h.state.checks.depth(), 0, "its first check");
+
+    // So that it can be added once that has passed.
+    std::fs::remove_dir(&in_the_way).unwrap();
+    w.h.state.state.settle_removal(&d(), &ih, |_| {});
+    let resp = w.add(torrent_download(&torrent)).await;
+    resp.assert_status(StatusCode::CREATED);
+    assert!(store.is_download(&d(), &ih).unwrap());
+}
+
+/// A file the pool index has a torrent claiming is not a download's to write,
+/// though no torrent the daemon has is at it; and where the index cannot say,
+/// nothing already on disk is.
+#[tokio::test]
+async fn a_download_over_a_file_the_pool_index_claims_is_refused() {
+    let w = World::with(&Coverage::new(), |s, dir| {
+        let cfg = crate::config::Config::minimal_for_tests(dir, false);
+        s.pool = crate::pool_service::PoolService::open(&cfg).unwrap();
+    });
+    let (root, downloads) = (w.dir.path().join("pool"), w.downloads());
+    std::fs::create_dir(downloads.join("t")).unwrap();
+    std::fs::write(downloads.join("t/a"), b"x").unwrap();
+    // The root reaches it by another path: it has one name all the same.
+    std::os::unix::fs::symlink(downloads.join("t"), root.join("t")).unwrap();
+    let on_disk = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(downloads.join("t/a"))
+            .map(|m| (m.dev(), m.ino()))
+            .unwrap()
+    };
+    let claimant = "ab".repeat(20);
+    let pool = w.h.state.pool.clone().unwrap();
+    let claim = |rel: &str| {
+        let root_id = pool.roots()[0].0;
+        pool.with_store_mut(|st| {
+            st.upsert_torrent(
+                &torrentd_pool::PoolTorrent {
+                    infohash: claimant.clone(),
+                    infohash_v1: None,
+                    infohash_v2: None,
+                    name: "t".into(),
+                    total_size: 1,
+                    num_files: 1,
+                    source_path: w.dir.path().join("library/t.torrent"),
+                    fastresume_path: None,
+                    declared_save_path: None,
+                    category: None,
+                    tags: vec![],
+                    profile: None,
+                },
+                0,
+            )?;
+            let file = torrentd_pool::PoolFile {
+                root_id,
+                rel_path: rel.to_owned(),
+                size: 1,
+                mtime_ns: 0,
+                dev: on_disk.0,
+                ino: on_disk.1,
+                v2_root: None,
+            };
+            st.replace_root_files(root_id, &[file], 0)?;
+            st.replace_claims(&claimant, &[(root_id, rel.to_owned())])
+        })
+        .unwrap();
+    };
+    let torrent = many_files("t", &["a"]);
+    let mut magnet = magnet_download(ADDING);
+    magnet["save_path"] = json!(downloads.join("t"));
+
+    claim("t/a");
+    for body in [torrent_download(&torrent), magnet] {
+        let resp = w.add(body).await;
+        assert_problem(&resp, 409, "download-overlap");
+        let detail = resp.problem().detail.unwrap();
+        let claimed = root.join("t/a");
+        assert!(detail.contains(claimed.to_str().unwrap()), "{detail}");
+    }
+    assert!(w.d.calls().is_empty());
+
+    let index = rusqlite::Connection::open(w.dir.path().join("pool.db")).unwrap();
+    index
+        .execute_batch("ALTER TABLE claim RENAME TO hidden;")
+        .unwrap();
+    let resp = w.add(torrent_download(&torrent)).await;
+    assert_problem(&resp, 409, "download-overlap");
+    let detail = resp.problem().detail.unwrap();
+    assert!(detail.contains("index could not be read"), "{detail}");
+    // One with nothing on disk yet has nothing to ask it of.
+    let resp = w.add(torrent_download(&many_files("new", &["a"]))).await;
+    resp.assert_status(StatusCode::CREATED);
+    w.session_has(
+        &w.d,
+        infohash_of(&many_files("new", &["a"])),
+        &downloads,
+        Some(&["new/a"]),
+    );
+    index
+        .execute_batch("ALTER TABLE hidden RENAME TO claim;")
+        .unwrap();
+
+    // Indexed by an identity that is another file's by now.
+    claim("gone/a");
+    let resp = w.add(torrent_download(&torrent)).await;
+    resp.assert_status(StatusCode::CREATED);
 }
 
 /// What is on disk already is written to only where it is a plain file with
@@ -656,6 +873,29 @@ async fn deleting_a_download_with_its_files_moves_only_its_own() {
     assert!(!downloads.join("t/a").exists(), "left empty, and removed");
     assert_eq!(w.h.state.registry.lookup(&ih), None);
     assert!(!w.h.state.torrents.is_download(&d(), &ih).unwrap());
+}
+
+/// A session that does not confirm the removal may still write the files: none
+/// is moved, and the answer says so of a torrent that is gone all the same.
+#[tokio::test]
+async fn a_download_its_session_does_not_let_go_of_keeps_its_files() {
+    let w = World::new(&Coverage::new());
+    let ih = w.downloading(&many_files("t", &["a"]), &["t/a"]).await;
+    let at = w.downloads().join("t/a");
+    std::fs::create_dir(w.downloads().join("t")).unwrap();
+    std::fs::write(&at, b"half").unwrap();
+
+    let resp = w.delete_files(ih).await;
+    assert_problem(&resp, 500, "internal");
+    let detail = resp.problem().detail.unwrap();
+    assert!(detail.contains("none was moved to the trash"), "{detail}");
+    assert!(detail.contains(w.downloads().to_str().unwrap()), "{detail}");
+    assert_eq!(std::fs::read(&at).unwrap(), b"half");
+    assert!(!w.downloads().join(".torrentd-trash").exists());
+    assert_eq!(w.h.state.registry.lookup(&ih), None);
+    let removes = w.d.calls().into_iter();
+    let removes = removes.filter(|c| matches!(c, RecordedCall::RemoveTorrent { .. }));
+    assert_eq!(removes.count(), 1);
 }
 
 /// A plain delete leaves the files, and the torrent added again goes on from
