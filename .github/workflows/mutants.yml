@@ -187,9 +187,10 @@ jobs:
 
   # Shard counts are estimates too, from ci.yml's times for the suites: every mutant
   # no unit test fails on runs its whole suite, about 400 s for the daemon's
-  # and 700 s for the tunnel's. A tunnel mutant that hangs is given five times
-  # that, an hour, so its shards hold 8 mutants each. Three at a time, beside
-  # the shards' 12, leave the pull requests' checks a runner.
+  # and 700 s for the tunnel's, whose shards therefore hold 8 mutants each. A
+  # mutant that hangs is given twice its suite's time (mise.toml's
+  # mutants-suite). Three at a time, beside the shards' 12, leave the pull
+  # requests' checks a runner.
   suite:
     name: mutants ${{ matrix.suite }} ${{ matrix.shard }} (nightly)
     if: github.event_name != 'pull_request'
@@ -233,6 +234,7 @@ jobs:
           - { suite: tunnel, shard: 9/12 }
           - { suite: tunnel, shard: 10/12 }
           - { suite: tunnel, shard: 11/12 }
+          - { suite: fault-injection, shard: 0/1 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

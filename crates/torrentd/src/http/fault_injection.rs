@@ -675,6 +675,36 @@ mod tests {
         assert!(FaultEngine::find(&other).is_none());
     }
 
+    /// A daemon wraps one session per profile, and the endpoint has to find
+    /// each of them: wrapping a second forgets only the dropped ones.
+    #[test]
+    fn wrapping_another_session_keeps_the_live_ones_findable() {
+        let (first, _) = wrapped();
+        let (second, _) = wrapped();
+        assert!(FaultEngine::find(&first).is_some());
+        assert!(FaultEngine::find(&second).is_some());
+    }
+
+    /// What the drill does to a profile from outside still reaches libtorrent.
+    #[test]
+    fn a_wrapped_session_is_the_one_acted_on_and_read() {
+        let (engine, inner) = wrapped();
+        let h = inner.register_handle(DEFAULT_INFOHASH);
+        engine.set_file_priority(h, 3, 0).unwrap();
+        assert!(matches!(
+            inner.calls()[..],
+            [torrentd_engine::RecordedCall::SetFilePriority {
+                handle,
+                file_idx: 3,
+                priority: 0,
+            }] if handle == h
+        ));
+        engine.pause_session().unwrap();
+        assert!(inner.session_paused().unwrap());
+        inner.set_alert_translate_errors(7);
+        assert_eq!(engine.alert_translate_errors(), 7);
+    }
+
     #[test]
     fn the_registry_does_not_keep_a_dropped_session_alive() {
         let (engine, inner) = wrapped();

@@ -213,7 +213,7 @@ cannot find for itself (mise.toml's mutants section says why). Results land in
 | `mise run mutants <crate> [--file <glob>]... [-- <flags>]` | one crate, or the files in it each `--file` glob matches; flags after `--` go to cargo-mutants (`-- --list`, `-- --iterate`) |
 | `mise run mutants-diff [base]` | the Rust lines changed since `base` (default `origin/master`), uncommitted edits included |
 | `mise run mutants-shard <k/n>` | shard `k` (from 0) of `n` of every mutant in the workspace, less the suites' files |
-| `mise run mutants-suite <suite> [-- <flags>]` | the files one ignored suite constrains, with its ignored tests included: `lifecycle`, `daemon`, `torrentctl`, `netns` or `tunnel`, each needing what its `test-` task needs (`tunnel` needs what `test-netns` needs) |
+| `mise run mutants-suite <suite> [-- <flags>]` | the files one ignored suite constrains, with its ignored tests included: `lifecycle`, `daemon`, `torrentctl`, `netns`, `tunnel` or `fault-injection`, each needing what its `test-` task needs (`tunnel` needs what `test-netns` needs) |
 
 The files `mutants-suite` covers (mise.toml's `TORRENTD_MUTANTS_*` lists) are left
 out of `mutants-diff` and `mutants-shard`, whose runs cannot reach their decisive
