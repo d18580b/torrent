@@ -197,7 +197,7 @@ is never silently treated as the first page.
 **404.** No torrent with this infohash is assigned to any profile.
 
 The operations that act through the torrent's session — `pause`, `resume`,
-`recheck`, `reannounce`, `upload-limit`, `files`, a file's `priority`, and
+`recheck`, `reannounce`, `start`, `upload-limit`, `files`, a file's `priority`, and
 `trackers` — also answer this for a torrent that is assigned but not loaded in
 a session: one still being added, or one the boot left unloaded.
 `GET /v1/torrents` and `GET /v1/torrents/{infohash}` still list such a
@@ -233,7 +233,49 @@ allow_mutations` is off. `GET /v1/server` reports the switch as
 
 - creating a mutation plan
 - applying a mutation plan
-- `DELETE /v1/torrents/{infohash}?delete_files=true`
+- `DELETE /v1/torrents/{infohash}?delete_files=true`, except for a torrent in
+  its profile's `download_dir`: what the daemon downloaded, it may remove
+
+## `downloads-not-allowed`
+
+**403**, from `POST /v1/torrents` with `download`. The profile names no
+`download_dir`, so it never downloads. Nothing was added.
+
+## `download-dir-unavailable`
+
+**409**, from `POST /v1/torrents` with `download`. The profile's `download_dir`
+is missing, does not answer, or lacks the `.torrentd-download-dir` marker file
+the operator creates in it: most likely its disk is not mounted. Nothing was
+added. Mount the disk, or create the marker if the directory is new, and retry;
+the daemon looks again every two seconds.
+
+## `download-overlap`
+
+**409**, from `POST /v1/torrents` with `download`. The download would write
+over a file that is not its own, or that cannot be shown to be. Nothing was
+added. `detail` names the torrent or the file:
+
+- another torrent has a file at the same path, whether it seeds, downloads, or
+  is on record and not loaded;
+- a magnet that has no metadata yet has the directory: its files may be
+  anything in it. A magnet being added needs a directory with no other
+  torrent's file in it for the same reason;
+- something is there already that is not a plain file with one name (a
+  symlink, a hard link, a directory), or that the pool index has a torrent
+  claiming;
+- where another torrent keeps its files cannot be told: no session holds it and
+  no save path is recorded for it, or its session could not be asked. Retry
+  once it is loaded or removed.
+
+Give the download another `save_path` inside the `download_dir`, or remove the
+torrent that has the files.
+
+## `not-a-download`
+
+**409**, from `POST /v1/torrents/{infohash}/start`. The torrent was not added
+with `download`, or its download has completed; its `download` is `null`. A
+torrent cannot be made a download after it was added: remove it and add it
+again.
 
 ## `profile-unavailable`
 
@@ -296,6 +338,10 @@ cross-seed of the same payload, or a conflict — so deleting them would delete
 that torrent's payload too. `detail` names the first. Retry without
 `delete_files` to remove the torrent alone.
 
+For a torrent in its profile's `download_dir` it is another torrent having one
+of its files, or one whose files cannot be told, as
+[`download-overlap`](#download-overlap) describes.
+
 ## `payload-untrashable`
 
 **409**, from `DELETE /v1/torrents/{infohash}?delete_files=true`. The payload
@@ -311,6 +357,10 @@ there. `detail` names the first file and which of these failed:
 Nothing was changed: the torrent is still in its session. Rescan
 (`POST /v1/pool/scan`) and retry, or retry without `delete_files` to remove
 the torrent alone and deal with the files by hand.
+
+For a torrent in its profile's `download_dir`, which needs no index, it means
+that a file is a symlink, not a regular file, or reached through one, or that
+the directory is missing or not marked.
 
 It is also the answer for a torrent the boot left unloaded: no session holds
 it, so nothing can reach its payload. Nothing was changed; retry without
@@ -342,7 +392,8 @@ nothing left behind the claim, the delete clears it.
 ## `metadata-pending`
 
 **409.** The torrent was added from a magnet URI and has not received its
-metadata yet, so it has no file list. Retry once `name` appears on the torrent.
+metadata yet, so it has no file list, and a download waiting for its files to
+be chosen cannot be started. Retry once `name` appears on the torrent.
 
 ## `path-not-confined`
 
@@ -352,6 +403,10 @@ directories the daemon may use:
 - A `server_path` source must lie inside the daemon's `.torrent` store, the
   pool's library, or a managed root.
 - A `save_path` must lie inside `default_save_path` or a managed root.
+- With `download`, a `save_path` must be an absolute path inside the profile's
+  `download_dir`, with no `..`, and a magnet's must be a directory below it.
+  No file of the torrent may lie outside the `download_dir`, through a symlink
+  included, or be the marker file or in the trash the daemon keeps there.
 
 The detail never says whether the path exists.
 

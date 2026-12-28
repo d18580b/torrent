@@ -41,6 +41,7 @@ mod cli;
 mod config;
 mod config_watch;
 mod download_dir;
+mod download_files;
 mod fence;
 mod http;
 mod instance_lock;

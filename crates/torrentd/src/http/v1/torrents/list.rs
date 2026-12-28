@@ -6,10 +6,9 @@ use kynos::prelude::*;
 use kynos::security::auth::Scoped;
 use libtorrent_safe::InfoHash;
 use torrentd_engine::ProfileId;
-use torrentd_engine::TorrentDetails;
-use torrentd_engine::TorrentEngine;
 use tracing::warn;
 
+use super::model::SessionReport;
 use super::model::Torrent;
 use super::model::TorrentPage;
 use super::model::TorrentPath;
@@ -202,8 +201,8 @@ pub enum GetTorrentError {
 /// Read one torrent.
 ///
 /// Everything the listing reports, plus what only its session can answer:
-/// `name`, `total_size`, `save_path`, `upload_limit_bytes_per_sec` and
-/// `added_at`. Those are `null` when no session holds the torrent (its profile
+/// `name`, `total_size`, `save_path`, `upload_limit_bytes_per_sec`,
+/// `added_at` and `download_totals`. Those are `null` when no session holds the torrent (its profile
 /// failed to come up, or the boot left it unloaded), or when the session
 /// could not be asked; the rest is still reported.
 #[kynos::get("/torrents/{infohash}", tag = Torrents)]
@@ -214,22 +213,22 @@ pub async fn get_torrent(
 ) -> Result<Json<Torrent>, GetTorrentError> {
     let ih = p.infohash.get();
     let profile = s.registry.lookup(&ih).ok_or(TorrentNotFound::UNASSIGNED)?;
-    let details = match s.state.get(&ih) {
-        Some(st) => details_of(&s, &profile, st.handle).await,
+    let report = match s.state.get(&ih) {
+        Some(st) => report_of(&s, &profile, st.handle).await,
         None => None,
     };
-    Ok(Json(Torrent::build(&s, &ih, &profile, details)))
+    Ok(Json(Torrent::build(&s, &ih, &profile, report)))
 }
 
-/// The session's details for a loaded torrent, or `None` if it cannot be
+/// The session's report of a loaded torrent, or `None` if it cannot be
 /// asked. A torrent is still worth reporting without them.
-async fn details_of(
+async fn report_of(
     s: &AppState,
     profile: &ProfileId,
     handle: torrentd_engine::TorrentHandle,
-) -> Option<TorrentDetails> {
+) -> Option<SessionReport> {
     let engine = s.source.engine_for(profile)?;
-    blocking(move || engine.torrent_details(handle))
+    blocking(move || SessionReport::read(engine.as_ref(), handle))
         .await
         .inspect_err(|e| {
             warn!(

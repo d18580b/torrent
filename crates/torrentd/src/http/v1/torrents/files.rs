@@ -217,9 +217,12 @@ pub enum SetFilePriorityError {
 
 /// Set a file's download priority.
 ///
-/// Priority 0 skips the file. The torrent stays in upload mode whatever the
-/// priority, so this decides what a later recheck or relocation expects, not
-/// what is fetched. A magnet without metadata has no files yet:
+/// Priority 0 skips the file. For a download, that is a file it does not
+/// fetch, and the others are fetched in the order of their priority; one
+/// waiting for its files to be chosen fetches none before
+/// `POST /v1/torrents/{infohash}/start`. Every other torrent fetches nothing
+/// whatever the priority, which then decides only what a later recheck or
+/// relocation expects. A magnet without metadata has no files yet:
 /// `409 metadata-pending`.
 #[kynos::put("/torrents/{infohash}/files/{index}/priority", tag = Torrents)]
 pub async fn set_file_priority(
@@ -245,7 +248,14 @@ pub async fn set_file_priority(
         .ok_or(SetFilePriorityError::FileNotFound)?;
     let priority = body.priority;
     match blocking(move || engine.set_file_priority(st.handle, index, priority)).await {
-        Ok(()) => Ok(NoContent),
+        Ok(()) => {
+            // What a download fetches after a crash is what its resume data
+            // last said: a file skipped since would be fetched all the same.
+            if s.state.download(&st.profile_id, st.handle).is_some() {
+                s.state.queue_resume_save_now(st.handle.infohash);
+            }
+            Ok(NoContent)
+        }
         // Removed between the count and the set.
         Err(e) if is_gone(&e) => Err(Lookup::from(TorrentNotFound::NOT_LOADED).into()),
         Err(e) => Err(Internal::new("setting the file's priority", e).into()),

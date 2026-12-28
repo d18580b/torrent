@@ -140,6 +140,7 @@ pub use add::*;
 pub use delete::*;
 pub use files::*;
 pub use list::*;
+pub(super) use model::TorrentDownload;
 pub use model::TorrentPage;
 pub use trackers::*;
 
@@ -158,6 +159,7 @@ macro_rules! bodyless_routes {
             crate::http::v1::torrents::resume_torrent,
             crate::http::v1::torrents::recheck_torrent,
             crate::http::v1::torrents::reannounce_torrent,
+            crate::http::v1::torrents::start_torrent,
             crate::http::v1::torrents::list_torrent_files,
             crate::http::v1::torrents::list_torrent_trackers,
         ])
