@@ -1222,7 +1222,7 @@ fn the_add_dialog_checks_its_fields() {
 /// The arrows choose a profile only in its field: in a text field they move
 /// the cursor, and the profile the operator chose stands.
 #[test]
-fn arrows_in_a_text_field_leave_the_profile() {
+fn arrows_choose_a_profile_only_in_its_field() {
     let mut state = loaded(1..8, None);
     testing::with_ctx(None, |ctx| {
         dialog(&mut state, ctx);
@@ -1236,6 +1236,13 @@ fn arrows_in_a_text_field_leave_the_profile() {
         let add = state.add.as_ref().unwrap();
         assert_eq!(add.profile.as_deref(), Some("acct_a"));
         assert_eq!(add.save_path.cursor(), 3);
+
+        // In its own field they step through the active ones, both ways.
+        state.add.as_mut().unwrap().focus = add::Field::Profile;
+        for want in ["acct_c", "acct_a"] {
+            update(&mut state, Msg::AddKey(testing::key(KeyCode::Left)), ctx);
+            assert_eq!(state.add.as_ref().unwrap().profile.as_deref(), Some(want));
+        }
     });
 }
 
