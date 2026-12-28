@@ -543,6 +543,22 @@ mod tests {
         assert!(out.ends_with(r#"]).","next":"x"}"#), "{out}");
     }
 
+    /// A closing bracket is the prose's unless the URL opened one, as an IPv6
+    /// host does.
+    #[test]
+    fn a_closing_bracket_is_trimmed_only_where_the_url_opened_none() {
+        for (url, kept) in [
+            ("http://t.example/a]", "http://t.example/a"),
+            ("http://t.example/a)", "http://t.example/a"),
+            ("http://t.example/a}", "http://t.example/a"),
+            ("http://[::1]", "http://[::1]"),
+            ("http://t.example/(a)", "http://t.example/(a)"),
+            ("http://t.example/{a}", "http://t.example/{a}"),
+        ] {
+            assert_eq!(trim_trailing_punctuation(url), kept);
+        }
+    }
+
     #[test]
     fn url_nested_in_another_urls_query_is_redacted() {
         let secret = "SECRETVALUE";

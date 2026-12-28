@@ -656,6 +656,24 @@ fn read_local_torrent(state: &AppState, path: &FsPath) -> Result<Vec<u8>, AddTor
 mod tests {
     use super::*;
 
+    /// The cap is what a file may be, not what it must stay under.
+    #[test]
+    fn a_torrent_of_exactly_the_cap_is_read_and_a_byte_more_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("big.torrent");
+        let mut state = crate::app_state::build_test_state(None);
+        state.torrent_dir = root;
+        let read = |len: u64| {
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(len).unwrap();
+            read_local_torrent(&state, &path)
+        };
+        let whole = read(MAX_TORRENT_FILE_BYTES).unwrap();
+        assert_eq!(whole.len() as u64, MAX_TORRENT_FILE_BYTES);
+        assert!(read(MAX_TORRENT_FILE_BYTES + 1).is_err());
+    }
+
     #[test]
     fn the_base64_bound_covers_exactly_a_64_mib_torrent() {
         let encoded = STANDARD.encode(vec![0u8; MAX_TORRENT_FILE_BYTES as usize]);

@@ -1831,7 +1831,7 @@ pub fn check(
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print_human(&report);
+        print!("{}", human(&report));
     }
 
     if let Some(signal) = host.interrupted() {
@@ -1869,26 +1869,25 @@ fn symbol(c: &Check) -> &'static str {
     }
 }
 
-fn print_human(report: &Report) {
-    println!("host");
-    for c in &report.host {
-        println!("  [{}] {:<20} {}", symbol(c), c.name, c.detail);
-    }
+/// The report as an operator reads it, a line per check.
+fn human(report: &Report) -> String {
+    let line = |c: &Check| format!("  [{}] {:<20} {}\n", symbol(c), c.name, c.detail);
+    let mut out = String::from("host\n");
+    out.extend(report.host.iter().map(line));
     for s in &report.profiles {
-        println!("\nprofile {} ({})", s.profile_id, s.vpn_type);
-        for c in &s.checks {
-            println!("  [{}] {:<20} {}", symbol(c), c.name, c.detail);
-        }
+        out.push_str(&format!("\nprofile {} ({})\n", s.profile_id, s.vpn_type));
+        out.extend(s.checks.iter().map(line));
     }
     if report.capability_bound() {
-        println!(
+        out.push_str(
             "\n[?cap] marks a check nothing this invocation could be given would settle — \
              usually for want of CAP_NET_ADMIN, which the daemon holds and this shell does \
              not; each line says which. It is not counted against the exit status, because \
              no argument to this command would change it, so the status says nothing about \
-             it either way."
+             it either way.\n",
         );
     }
+    out
 }
 
 #[cfg(test)]

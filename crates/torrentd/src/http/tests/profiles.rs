@@ -662,6 +662,10 @@ async fn bulk_operations_count_what_the_engine_refused() {
     let (a, eng_a) = live("acct_a", ProfileStatus::Active);
     let h = Harness::authed(&Coverage::new(), |s| install(s, vec![a], vec![]));
     load(&h.state, 1, "acct_a");
+    let log = crate::tracing_init::Buf::default();
+    let (_reload, subscriber) =
+        crate::tracing_init::for_tests(crate::config::LogLevel::Info, log.clone());
+    let _guard = torrentd_engine::testing::set_subscriber(subscriber);
 
     for (path, op) in [
         ("/v1/torrents/pause-all", "pause_torrent"),
@@ -691,6 +695,11 @@ async fn bulk_operations_count_what_the_engine_refused() {
             "{path}: and which one it was, so the operator can retry it"
         );
     }
+    let log = log.text();
+    assert!(
+        !log.contains("paused while a resume-all ran"),
+        "nothing was paused meanwhile: {log}"
+    );
     h.assert_conformance();
 }
 

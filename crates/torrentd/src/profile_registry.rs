@@ -1813,6 +1813,19 @@ mod tests {
         assert!(!entry.is_resuming());
     }
 
+    /// A pause walks the gates of the runs still going, and forgets those of
+    /// the runs that ended.
+    #[test]
+    fn the_gate_of_a_run_that_ended_is_forgotten() {
+        let r = ProfileRegistry::new(vec![test_host_entry("p")]);
+        let entry = r.resolve(&ProfileId::new("p")).active().unwrap();
+        let (running, ended) = (entry.open_gate(), entry.open_gate());
+        drop(ended);
+        entry.halt_resumes();
+        assert_eq!(entry.gates.lock().len(), 1);
+        assert_eq!(running.resume(handle(1), || ()), Err(Gated::Halted));
+    }
+
     /// A run begun on a gate opened before it keeps to what a pause closed
     /// that gate with since: a torrent paused alone is not taken back, and a
     /// pause of the whole profile leaves none of it to take back.

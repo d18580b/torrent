@@ -17,6 +17,11 @@ use crate::registry::AssignmentRegistry;
 /// Run a full index: walk every managed root, read the torrent library, then
 /// match one against the other.
 pub fn scan(cfg: &Config) -> anyhow::Result<()> {
+    // Not locked for the whole scan: its warnings go to stdout too.
+    scan_to(cfg, &mut std::io::stdout())
+}
+
+fn scan_to(cfg: &Config, out: &mut dyn Write) -> anyhow::Result<()> {
     let pool_cfg = cfg
         .pool
         .as_ref()
@@ -37,34 +42,36 @@ pub fn scan(cfg: &Config) -> anyhow::Result<()> {
         ),
         Err(e) => return Err(e).with_context(|| format!("open {}", db.display())),
     };
-    println!("index: {}", db.display());
+    writeln!(out, "index: {}", db.display())?;
 
     // One transaction for the whole scan, so a reader never sees the claim
     // table half rebuilt.
-    store.in_transaction(|store| scan_inner(cfg, pool_cfg, store))
+    store.in_transaction(|store| scan_inner(cfg, pool_cfg, store, out))
 }
 
 fn scan_inner(
     cfg: &Config,
     pool_cfg: &crate::config::PoolConfig,
     store: &mut PoolStore,
+    out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let mut files = 0u64;
     let mut bytes = 0u64;
     let mut errors = 0u64;
     let dropped = store.retain_roots(&pool_cfg.roots)?;
     if dropped > 0 {
-        println!("  dropped {dropped} root(s) no longer configured");
+        writeln!(out, "  dropped {dropped} root(s) no longer configured")?;
     }
     for root in &pool_cfg.roots {
         let s = torrentd_pool::scan_root(store, root)
             .with_context(|| format!("scan root {}", root.display()))?;
-        println!(
+        writeln!(
+            out,
             "  root {:<40} {:>10} files  {:>12}",
             root.display(),
             s.files_indexed,
             human_bytes(s.bytes_indexed),
-        );
+        )?;
         files += s.files_indexed;
         bytes += s.bytes_indexed;
         errors += s.errors;
@@ -74,43 +81,50 @@ fn scan_inner(
     // torrents are kept regardless (`PoolStore::retain_torrents`).
     let lib = torrentd_pool::scan_library(store, &pool_cfg.library_dir, &Default::default())
         .with_context(|| format!("scan library {}", pool_cfg.library_dir.display()))?;
-    println!(
+    writeln!(
+        out,
         "  library {:<37} {:>10} torrents",
         pool_cfg.library_dir.display(),
         lib.torrents_indexed,
-    );
+    )?;
     errors += lib.errors;
 
     if pool_cfg.import_legacy_registry {
-        import_legacy(store, &open_registry(cfg)?)?;
+        import_legacy(store, &open_registry(cfg)?, out)?;
     }
 
     // No session runs to say what is downloading, but the next boot goes on with
     // every download on record.
     let downloads = recorded_downloads(cfg)?;
     if let Some(why) = downloads.unknown() {
-        println!(
+        writeln!(
+            out,
             "  a torrent sharing a file with a download in progress may read as matched: {why}"
-        );
+        )?;
     }
     let m = torrentd_pool::match_all_beside(store, &downloads)?;
-    println!(
+    writeln!(
+        out,
         "\n{} files ({}) across {} torrents",
         files,
         human_bytes(bytes),
         store.torrent_count()?,
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  matched {}   partial {}   missing {}   overlap {}   shared {}   drifted {}",
         m.matched, m.partial, m.missing, m.overlap, m.shared, m.drifted,
-    );
+    )?;
     if errors > 0 {
         // Unreadable directories look exactly like empty ones, so never let
         // this stay quiet — it is the difference between "nothing to adopt"
         // and "you ran this as the wrong user".
-        println!("  {errors} entries could not be read (see warnings above)");
+        writeln!(
+            out,
+            "  {errors} entries could not be read (see warnings above)"
+        )?;
     }
-    print_rollups(&mut std::io::stdout().lock(), &*store)?;
+    print_rollups(out, &*store)?;
     Ok(())
 }
 
@@ -309,10 +323,17 @@ fn recorded_downloads(cfg: &Config) -> anyhow::Result<torrentd_pool::InProgress>
 /// registry held nothing is indistinguishable, from the operator's side, from
 /// a successful import — and the case that produces it is an upgrade where
 /// the assignments really are somewhere else.
-fn import_legacy(store: &mut PoolStore, registry: &AssignmentRegistry) -> anyhow::Result<()> {
+fn import_legacy(
+    store: &mut PoolStore,
+    registry: &AssignmentRegistry,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
     let from = registry.source_path().display().to_string();
     if registry.is_empty() {
-        println!("  the assignment registry at {from} is empty — nothing to import");
+        writeln!(
+            out,
+            "  the assignment registry at {from} is empty — nothing to import"
+        )?;
         return Ok(());
     }
     let raw: HashMap<String, String> = registry
@@ -322,12 +343,13 @@ fn import_legacy(store: &mut PoolStore, registry: &AssignmentRegistry) -> anyhow
         .collect();
     let n = store.import_legacy_registry(&raw)?;
     if n > 0 {
-        println!("  imported {n} profile assignments from {from}");
+        writeln!(out, "  imported {n} profile assignments from {from}")?;
     } else {
-        println!(
+        writeln!(
+            out,
             "  {from} added no assignments ({} entries, all already in the index)",
             raw.len(),
-        );
+        )?;
     }
     Ok(())
 }
@@ -467,12 +489,12 @@ listen_interfaces = "0.0.0.0:6881"
         // What the daemon's `PoolService::open` holds for its whole life.
         let daemon = PoolStore::open(&cfg.pool_db_path()).unwrap();
 
-        let e = scan(&cfg).unwrap_err().to_string();
+        let e = scan_to(&cfg, &mut std::io::sink()).unwrap_err().to_string();
         assert!(e.contains("stopped daemon"), "{e}");
         assert!(daemon.roots().unwrap().is_empty(), "the refused scan wrote");
 
         drop(daemon);
-        scan(&cfg).expect("the scan runs once the daemon is gone");
+        scan_to(&cfg, &mut std::io::sink()).expect("the scan runs once the daemon is gone");
     }
 
     /// A pool of one torrent, `a`, whose one-byte payload `pool/a` is on
@@ -487,7 +509,7 @@ listen_interfaces = "0.0.0.0:6881"
         bare.extend_from_slice(&[0u8; 20]);
         bare.extend_from_slice(b"ee");
         std::fs::write(dir.join("library/t.torrent"), &bare).unwrap();
-        scan(&cfg).unwrap();
+        scan_to(&cfg, &mut std::io::sink()).unwrap();
         let ih = PoolStore::open(&cfg.pool_db_path())
             .unwrap()
             .torrents()
@@ -501,6 +523,29 @@ listen_interfaces = "0.0.0.0:6881"
         let mut out = Vec::new();
         run(&mut out).expect("the command succeeds");
         String::from_utf8(out).unwrap()
+    }
+
+    /// A scan totals what every root and the library held, and what it could
+    /// not read in any of them.
+    #[test]
+    fn a_scan_totals_its_roots_and_what_it_could_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::minimal_for_tests(dir.path(), false);
+        let second = dir.path().join("second");
+        std::fs::create_dir(&second).unwrap();
+        cfg.pool.as_mut().unwrap().roots.push(second.clone());
+        for root in [dir.path().join("pool"), second] {
+            std::fs::write(root.join("a"), b"xyz").unwrap();
+            // Never followed, and counted as unread.
+            std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+        }
+        std::fs::write(dir.path().join("library/broken.torrent"), b"no").unwrap();
+        let told = output(|out| scan_to(&cfg, out));
+        assert!(
+            told.contains("\n2 files (6 B) across 0 torrents\n"),
+            "{told}"
+        );
+        assert!(told.contains("  3 entries could not be read"), "{told}");
     }
 
     /// Payload rewritten since the scan: `pool check` marks its torrent
@@ -585,7 +630,7 @@ listen_interfaces = "0.0.0.0:6881"
         assert_eq!(state_of(&cfg, &ih), Some(AdoptionState::Matched));
 
         std::fs::write(dir.path().join("pool/a"), b"x").unwrap();
-        scan(&cfg).unwrap();
+        scan_to(&cfg, &mut std::io::sink()).unwrap();
         assert_eq!(state_of(&cfg, &ih), Some(AdoptionState::Missing));
     }
 
@@ -603,7 +648,7 @@ listen_interfaces = "0.0.0.0:6881"
             .set_adoption(&ih, adopted, Some(root_id), Some(""), Some(1), None, None)
             .unwrap();
         drop(store);
-        scan(&cfg).unwrap();
+        scan_to(&cfg, &mut std::io::sink()).unwrap();
         assert_eq!(state_of(&cfg, &ih), Some(adopted));
         let store = PoolStore::open(&cfg.pool_db_path()).unwrap();
         assert_eq!(store.claims_of(&ih).unwrap().len(), 1);
@@ -666,7 +711,7 @@ listen_interfaces = "0.0.0.0:6881"
         bare.extend_from_slice(&[0u8; 20]);
         bare.extend_from_slice(b"ee");
         std::fs::write(dir.path().join("library/t.torrent"), &bare).unwrap();
-        scan(&cfg).unwrap();
+        scan_to(&cfg, &mut std::io::sink()).unwrap();
         // The directory is claimed: the listing would show it first.
         let store = PoolStore::open(&cfg.pool_db_path()).unwrap();
         let (root_id, _) = store.roots().unwrap()[0].clone();
@@ -695,7 +740,7 @@ listen_interfaces = "0.0.0.0:6881"
         for name in ["p", "q", "r"] {
             std::fs::write(dir.path().join("pool").join(name), b"z").unwrap();
         }
-        scan(&cfg).unwrap();
+        scan_to(&cfg, &mut std::io::sink()).unwrap();
         assert_eq!(
             output(|out| orphans_to(&cfg, 2, out)),
             format!(

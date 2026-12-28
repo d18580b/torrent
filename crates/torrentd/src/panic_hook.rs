@@ -119,9 +119,7 @@ fn report(info: &PanicHookInfo<'_>) {
         .unwrap_or_else(|| "<unknown>".to_string());
     let message = payload_message(info.payload());
     let backtrace = Backtrace::force_capture().to_string();
-    let subscribed =
-        tracing::dispatcher::get_default(|d| !d.is::<tracing::subscriber::NoSubscriber>());
-    if subscribed {
+    if subscribed() {
         error!(
             thread,
             panic.location = %location,
@@ -132,6 +130,11 @@ fn report(info: &PanicHookInfo<'_>) {
     } else {
         write_early(&early_line(thread, &location, &message, &backtrace));
     }
+}
+
+/// Whether a subscriber is there to take this thread's events.
+fn subscribed() -> bool {
+    tracing::dispatcher::get_default(|d| !d.is::<tracing::subscriber::NoSubscriber>())
 }
 
 /// The panic's message: its payload where that is a string, as `panic!`'s
@@ -206,6 +209,38 @@ mod tests {
         assert_eq!(thread_label("bulk-adopt-3"), "other");
         assert_eq!(thread_label("<unnamed>"), "other");
         assert_eq!(PANIC_THREADS.last(), Some(&"other"));
+    }
+
+    #[test]
+    fn a_snapshot_reads_what_each_thread_counted() {
+        let counts = PanicCounts::new();
+        counts.count("torrentd-alert-loop");
+        counts.count("torrentd-alert-loop");
+        counts.count("bulk-adopt-3");
+        let snapshot = counts.snapshot();
+        assert_eq!(snapshot.len(), PANIC_THREADS.len());
+        for (thread, n) in snapshot {
+            let want = match thread {
+                "torrentd-alert-loop" => 2,
+                "other" => 1,
+                _ => 0,
+            };
+            assert_eq!(n, want, "{thread}");
+        }
+    }
+
+    /// Which of its two outputs the hook writes: the subscriber's where there
+    /// is one, a line of its own before that.
+    #[test]
+    fn a_thread_is_subscribed_only_under_a_subscriber() {
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            assert!(!subscribed());
+        });
+        let (_reload, subscriber) = crate::tracing_init::for_tests(
+            crate::config::LogLevel::Info,
+            crate::tracing_init::Buf::default(),
+        );
+        torrentd_engine::testing::with_subscriber(subscriber, || assert!(subscribed()));
     }
 
     #[test]

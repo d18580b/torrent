@@ -834,6 +834,32 @@ mod tests {
     use super::*;
     use crate::profile_registry::ProfileStatus;
 
+    /// A read that has not returned is logged once it is overdue, and once.
+    #[tokio::test]
+    async fn a_stalled_state_read_is_logged_once() {
+        let log = crate::tracing_init::Buf::default();
+        let (_reload, subscriber) =
+            crate::tracing_init::for_tests(crate::config::LogLevel::Info, log.clone());
+        let _guard = torrentd_engine::testing::set_subscriber(subscriber);
+        let warnings = || log.text().matches("state read has not returned").count();
+
+        let mut read = StateRead {
+            last: 7,
+            pending: Some((
+                tokio::spawn(std::future::pending()),
+                std::time::Instant::now(),
+            )),
+            warned: false,
+        };
+        read.collect(Duration::ZERO).await;
+        assert_eq!(warnings(), 0, "not overdue yet");
+        read.pending.as_mut().unwrap().1 -= READ_STALL;
+        read.collect(Duration::ZERO).await;
+        read.collect(Duration::ZERO).await;
+        assert_eq!(warnings(), 1, "{}", log.text());
+        assert_eq!(read.last, 7, "the value last read stands");
+    }
+
     /// A test state whose heartbeat age reads zero on every tick, so two
     /// fingerprints differ only where the state they hash does.
     fn steady() -> AppState {

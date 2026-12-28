@@ -192,6 +192,11 @@ struct CapData {
     inheritable: u32,
 }
 
+/// The word of a version 3 set that holds `cap`, and its bit in that word.
+fn word_and_mask(cap: u32) -> (usize, u32) {
+    ((cap / 32) as usize, 1u32 << (cap % 32))
+}
+
 /// Add `cap`, which must be permitted, to this thread's effective and
 /// inheritable sets, leaving everything else as it is.
 fn raise_effective_and_inheritable(cap: u32) -> io::Result<()> {
@@ -205,8 +210,7 @@ fn raise_effective_and_inheritable(cap: u32) -> io::Result<()> {
     if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let word = (cap / 32) as usize;
-    let mask = 1u32 << (cap % 32);
+    let (word, mask) = word_and_mask(cap);
     data[word].effective |= mask;
     data[word].inheritable |= mask;
     // SAFETY: as above; `capset` only reads them.
@@ -311,6 +315,35 @@ mod tests {
         let none = CapSets::parse(&status(0, 0, 0, 0)).unwrap();
         assert_eq!(plan(&none, 1000), Prepared::NotPermitted);
         assert_eq!(plan(&none, 0), Prepared::NotPermitted);
+    }
+
+    #[test]
+    fn a_capability_is_one_bit_of_the_word_that_holds_it() {
+        assert_eq!(word_and_mask(CAP_NET_ADMIN), (0, 0x1000));
+        assert_eq!(word_and_mask(31), (0, 0x8000_0000));
+        // CAP_PERFMON.
+        assert_eq!(word_and_mask(38), (1, 0x40));
+    }
+
+    /// `vpn::exec` asks before every spawn. The flag is the process's, so it
+    /// is set in one of its own.
+    #[test]
+    fn the_raise_is_armed_once_the_boot_arms_it() {
+        assert!(!ambient_raise_armed());
+        crate::tracing_init::run_in_a_process_of_its_own(
+            "vpn::caps::tests::armed_in_a_process_of_its_own",
+            "armed",
+        );
+    }
+
+    #[test]
+    #[ignore = "run by the_raise_is_armed_once_the_boot_arms_it, in a process of its own"]
+    fn armed_in_a_process_of_its_own() {
+        if std::env::var_os(crate::tracing_init::OWN_PROCESS).is_none() {
+            return;
+        }
+        RAISE_AMBIENT.store(true, Ordering::Relaxed);
+        assert!(ambient_raise_armed());
     }
 
     /// This process's own sets are readable, and agree with the effective

@@ -513,12 +513,24 @@ pub struct MemoryTorrentStore {
     trackers: DashMap<(ProfileId, InfoHash), Vec<Vec<String>>>,
     /// Each recorded download, and whether it needs a check.
     downloads: DashMap<(ProfileId, InfoHash), bool>,
+    unreadable: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl MemoryTorrentStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many entries of its directory every listing says it could not
+    /// read, from now on.
+    pub fn set_unreadable(&self, n: u64) {
+        self.unreadable
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn unreadable(&self) -> u64 {
+        self.unreadable.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn len(&self) -> usize {
@@ -539,7 +551,7 @@ impl TorrentStore for MemoryTorrentStore {
                 .filter(|e| e.key().0 == *profile)
                 .map(|e| (e.key().1, e.value().clone()))
                 .collect(),
-            unreadable: 0,
+            unreadable: self.unreadable(),
         })
     }
 
@@ -551,7 +563,7 @@ impl TorrentStore for MemoryTorrentStore {
                 .filter(|e| e.key().0 == *profile)
                 .map(|e| e.key().1)
                 .collect(),
-            unreadable: 0,
+            unreadable: self.unreadable(),
         })
     }
 
@@ -703,7 +715,7 @@ impl TorrentStore for MemoryTorrentStore {
                 .filter(|e| e.key().0 == *profile)
                 .map(|e| e.key().1)
                 .collect(),
-            unreadable: 0,
+            unreadable: self.unreadable(),
         })
     }
 }

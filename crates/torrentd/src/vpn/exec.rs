@@ -538,6 +538,19 @@ mod tests {
         let kept = logged_stderr(long.as_bytes(), false);
         assert!(kept.ends_with(" …"), "{kept}");
         assert!(kept.len() <= STDERR_LOGGED + " …".len(), "{}", kept.len());
+
+        // The cut falls inside a character: it moves back to the one before.
+        // On a thread, so a cut that never moves fails rather than hangs.
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let split = format!("{}é tail", "a".repeat(STDERR_LOGGED - 1));
+            // ignore-result: the test stopped waiting.
+            let _ = done.send(logged_stderr(split.as_bytes(), false));
+        });
+        let kept = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the cut finds a character boundary");
+        assert_eq!(kept, format!("{} …", "a".repeat(STDERR_LOGGED - 1)));
     }
 
     /// Every run is timed; only the one the judge calls failed is counted.

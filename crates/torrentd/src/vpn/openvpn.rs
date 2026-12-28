@@ -1750,6 +1750,28 @@ mod tests {
         reaper.join().unwrap().unwrap();
     }
 
+    /// The caller takes `false` as a process still running, so a delivered
+    /// signal has to say `true`.
+    #[test]
+    fn a_signal_says_whether_it_was_delivered() {
+        let (_d, m) = mgr();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        assert!(m.signal("tun0", child.id(), "-KILL"));
+        assert!(!child.wait().unwrap().success());
+        assert!(!m.signal("tun0", 4294967294, "-TERM"), "no such process");
+    }
+
+    /// An empty list would leave the kill switch's fence built without the
+    /// session's IPv6 addresses.
+    #[test]
+    fn the_ipv6_addresses_of_an_interface_that_is_not_there_are_an_error() {
+        let (_d, m) = mgr();
+        assert!(m.global_ipv6("no-such-tun").is_err());
+    }
+
     #[test]
     fn a_stale_pid_file_is_not_signalled_and_is_left_standing() {
         // Nothing to signal, so nothing is signalled — and the file is not

@@ -2465,6 +2465,31 @@ mod tests {
         assert_eq!(settle(true, false), (unloaded, false));
     }
 
+    /// Its removal deletes what the profile files under the session's key, so
+    /// it is taken out only where the profile files nothing there.
+    #[test]
+    fn a_rekeyed_torrent_is_unloaded_only_where_the_profile_files_nothing_under_its_key() {
+        let p = ProfileId::new("p");
+        let key = libtorrent_safe::InfoHash([7; 20]);
+        let dir = tempfile::tempdir().unwrap();
+        let registry = AssignmentRegistry::new_empty(dir.path().join("registry.db"));
+        let resume = torrentd_engine::MemoryResumeStore::new();
+        let torrents = torrentd_engine::MemoryTorrentStore::new();
+        let may = || may_unload_rekeyed(&registry, &resume, &torrents, &p, &key);
+        assert!(may(), "nothing is filed");
+        resume.write(&p, &key, b"de").unwrap();
+        assert!(!may(), "a resume file");
+        resume.delete(&p, &key).unwrap();
+        torrents.write(&p, &key, b"de").unwrap();
+        assert!(!may(), "a `.torrent`");
+        torrents.delete(&p, &key).unwrap();
+        registry.assign(key, p.clone()).unwrap();
+        assert!(!may(), "a claim");
+        registry.remove(&key).unwrap();
+        registry.assign(key, ProfileId::new("other")).unwrap();
+        assert!(may(), "another profile's claim");
+    }
+
     /// Issue 166: both boot scans hold what they add to the profile's account
     /// binding. Account A's torrent, in account B's resume directory (with
     /// and without its `.torrent`) or torrent directory, is refused and
