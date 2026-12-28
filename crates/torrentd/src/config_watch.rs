@@ -252,6 +252,87 @@ mod tests {
         assert!(ended.is_err(), "{ended:?}");
     }
 
+    /// The file is read only once the directory has been quiet for the
+    /// debounce, so an editor's half-written file is not what gets loaded.
+    #[tokio::test]
+    async fn a_change_is_reported_no_sooner_than_the_debounce() {
+        const DEBOUNCE: Duration = Duration::from_millis(300);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrentd.toml");
+        std::fs::write(&path, "a = 1\n").unwrap();
+        let mut watch = ConfigWatch::start_with(&path, DEBOUNCE).unwrap();
+        let written = std::time::Instant::now();
+        std::fs::write(&path, "a = 2\n").unwrap();
+        tokio::time::timeout(SETTLE, watch.changed())
+            .await
+            .expect("the write was not reported")
+            .unwrap();
+        let waited = written.elapsed();
+        assert!(waited >= DEBOUNCE, "reported after {waited:?}");
+    }
+
+    /// Each way the directory can change is watched for on its own: every
+    /// case below raises one kind of event and no other.
+    #[tokio::test]
+    async fn every_kind_of_change_to_the_directory_is_an_event() {
+        use std::os::unix::fs::PermissionsExt;
+
+        /// What a case acts on: the watched directory, holding `file` and an
+        /// empty `sub`, a second directory beside it holding `new`, and a
+        /// handle that has had `file` open for writing since before the watch.
+        struct Case {
+            conf: PathBuf,
+            outside: PathBuf,
+            handle: Option<std::fs::File>,
+        }
+        type Act = fn(&mut Case);
+        let cases: [(&str, bool, Act); 9] = [
+            ("nothing", false, |_| {}),
+            ("create", true, |c| {
+                std::fs::create_dir(c.conf.join("made")).unwrap();
+            }),
+            ("delete", true, |c| {
+                std::fs::remove_dir(c.conf.join("sub")).unwrap();
+            }),
+            ("move out", true, |c| {
+                std::fs::rename(c.conf.join("sub"), c.outside.join("sub")).unwrap();
+            }),
+            ("move in", true, |c| {
+                std::fs::rename(c.outside.join("new"), c.conf.join("new")).unwrap();
+            }),
+            ("close after writing", true, |c| drop(c.handle.take())),
+            ("write", true, |c| {
+                std::io::Write::write_all(c.handle.as_mut().unwrap(), b"a = 2\n").unwrap();
+            }),
+            ("chmod", true, |c| {
+                let mode = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(c.conf.join("file"), mode).unwrap();
+            }),
+            ("move the directory", true, |c| {
+                std::fs::rename(&c.conf, c.outside.join("conf")).unwrap();
+            }),
+        ];
+        for (what, noticed, act) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut case = Case {
+                conf: dir.path().join("conf"),
+                outside: dir.path().join("outside"),
+                handle: None,
+            };
+            std::fs::create_dir_all(case.conf.join("sub")).unwrap();
+            std::fs::create_dir(&case.outside).unwrap();
+            std::fs::write(case.outside.join("new"), "").unwrap();
+            let file = case.conf.join("file");
+            std::fs::write(&file, "a = 1\n").unwrap();
+            case.handle = Some(std::fs::OpenOptions::new().write(true).open(&file).unwrap());
+            let mut watch = ConfigWatch::start_with(&file, QUICK).unwrap();
+            act(&mut case);
+            let wait = if noticed { SETTLE } else { QUICK };
+            let event = tokio::time::timeout(wait, watch.next_event()).await;
+            assert_eq!(event.is_ok(), noticed, "{what}: {event:?}");
+        }
+    }
+
     #[test]
     fn a_bare_file_name_is_in_the_working_directory() {
         assert_eq!(directory_of(Path::new("torrentd.toml")), Path::new("."));

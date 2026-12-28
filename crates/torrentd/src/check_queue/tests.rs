@@ -149,11 +149,57 @@ fn an_undecided_recheck_is_forgotten_after_the_expiry() {
         assert_eq!(recheck_step(undecided, young), RecheckStep::Hold);
         assert_eq!(recheck_step(undecided, RECHECK_EXPIRY), RecheckStep::Forget);
     }
+    // A day: a large torrent's check runs for hours, and is still waited for.
+    let hours = |n: u64| Duration::from_secs(n * 60 * 60);
+    assert_eq!(recheck_step(None, hours(23)), RecheckStep::Hold);
+    assert_eq!(recheck_step(None, hours(24)), RecheckStep::Forget);
     // A verdict is recorded whatever its age.
     assert_eq!(
         recheck_step(Some(VerifyOutcome::Verified), RECHECK_EXPIRY),
         RecheckStep::Record(VerifyOutcome::Verified),
     );
+}
+
+/// A torrent waits for one verdict, of the re-hash started last, and leaves
+/// the others' alone.
+#[test]
+fn a_later_rehash_replaces_only_its_own_torrents_wait() {
+    let q = super::VerifyQueue::new(1);
+    let (a, b) = ("ab".repeat(20), "cd".repeat(20));
+    let first = Instant::now();
+    let later = first + Duration::from_secs(1);
+    q.await_recheck_verdict(a.clone(), first);
+    q.await_recheck_verdict(b.clone(), first);
+    q.await_recheck_verdict(a.clone(), later);
+    assert_eq!(*q.rechecks.lock(), [(b, first), (a, later)]);
+}
+
+/// What the queue holds is every adoption it was given and has no verdict for.
+#[test]
+fn what_the_queue_holds_is_what_waits_and_what_is_in_flight() {
+    let q = super::VerifyQueue::new(1);
+    assert_eq!(q.held(), Vec::<String>::new());
+    let (waiting, checking) = (InfoHash([0x31; 20]), "ab".repeat(20));
+    q.enqueue(pending(waiting, "p"));
+    q.track_in_flight(checking.clone());
+    assert_eq!(q.held(), [waiting.to_hex(), checking]);
+}
+
+/// The exported counters are incremented by what was recorded since the last
+/// tick, each by its own; the running totals are not reset.
+#[test]
+fn each_export_takes_the_verdicts_since_the_last() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let q = super::VerifyQueue::new(1);
+    assert_eq!(q.take_export_deltas(), (0, 0));
+    q.completed.fetch_add(3, Relaxed);
+    q.failed.fetch_add(2, Relaxed);
+    assert_eq!(q.take_export_deltas(), (3, 2));
+    assert_eq!(q.take_export_deltas(), (0, 0));
+    q.completed.fetch_add(4, Relaxed);
+    assert_eq!(q.take_export_deltas(), (4, 0));
+    assert_eq!((q.completed(), q.failed()), (7, 2));
 }
 
 /// The enqueue writes the pool index's owner before the worker runs, so a
@@ -1632,4 +1678,140 @@ fn a_graceful_stop_writes_the_release_of_held_adds_whose_check_ended() {
         std::collections::HashSet::from([waiting]),
         "the stop writes the release, and keeps the add still waiting",
     );
+}
+
+/// A torrent held again while the release of its earlier hold still waits
+/// for its write keeps the new hold; the releases waiting beside it are
+/// written.
+#[test]
+fn a_torrent_held_again_is_not_released_by_its_earlier_check() {
+    use super::CheckSource;
+
+    let q = super::VerifyQueue::new(2);
+    let p = ProfileId::new("p");
+    let [again, ended, waiting] = [0x11, 0x22, 0x33].map(|b| InfoHash([b; 20]));
+    for ih in [again, ended, waiting] {
+        q.hold_add(&p, ih).unwrap();
+        q.enqueue_add(p.clone(), ih, CheckSource::Add);
+    }
+    q.start_held_add_now(again);
+    q.start_held_add_now(ended);
+    // Neither is loaded, so both slots are freed and both releases wait.
+    let state = torrentd_engine::StateMap::new();
+    super::worker::retire_checking(&q, &state, super::RECHECK_EXPIRY);
+    assert_eq!(q.in_flight(), 0);
+    assert_eq!(q.holds().held(&p).len(), 3, "batched while one waits");
+
+    q.hold_add(&p, again).unwrap();
+    q.release_ended_holds_at_shutdown(&state);
+    assert_eq!(
+        q.holds().held(&p),
+        std::collections::HashSet::from([again, waiting])
+    );
+}
+
+/// A queue holding, for each of `p` and `other`, one add waiting for a slot
+/// and one whose check has started: 1 and 2 for `p`, 3 and 4 for `other`.
+fn queue_with_held_adds() -> super::VerifyQueue {
+    let q = super::VerifyQueue::new(4);
+    for (n, profile) in [(1, "p"), (2, "p"), (3, "other"), (4, "other")] {
+        let (id, ih) = (ProfileId::new(profile), InfoHash([n; 20]));
+        q.hold_add(&id, ih).unwrap();
+        q.enqueue_add(id, ih, super::CheckSource::Add);
+        if n % 2 == 0 {
+            q.start_held_add_now(ih);
+        }
+    }
+    assert_eq!((q.depth(), q.in_flight()), (2, 2));
+    q
+}
+
+/// The first byte of each torrent `q` still has waiting, of each it has
+/// checking, and of each the record holds for `p` and for `other`, sorted.
+fn held_adds(q: &super::VerifyQueue) -> [Vec<u8>; 4] {
+    let recorded = |id: &str| q.holds().held(&ProfileId::new(id)).into_iter();
+    let waiting = q
+        .pending_adds
+        .lock()
+        .iter()
+        .map(|a| a.infohash.0[0])
+        .collect();
+    let checking = q
+        .checking
+        .lock()
+        .iter()
+        .map(|(r, _)| InfoHash::from_hex(&r.infohash).unwrap().0[0])
+        .collect();
+    let mut all = [
+        waiting,
+        checking,
+        recorded("p").map(|h| h.0[0]).collect(),
+        recorded("other").map(|h| h.0[0]).collect(),
+    ];
+    all.iter_mut().for_each(|v: &mut Vec<u8>| v.sort_unstable());
+    all
+}
+
+/// Pausing a held add takes it, and nothing else, from the queue and from the
+/// record, whether it still waits or its check has started.
+#[test]
+fn pausing_a_held_add_forgets_that_one_alone() {
+    let q = queue_with_held_adds();
+    q.forget_add(InfoHash([1; 20]));
+    assert_eq!(held_adds(&q), [vec![3], vec![2, 4], vec![2], vec![3, 4]]);
+    q.forget_add(InfoHash([2; 20]));
+    assert_eq!(held_adds(&q), [vec![3], vec![4], vec![], vec![3, 4]]);
+}
+
+/// Pausing a held add whose check ended writes its waiting release at once,
+/// and leaves the other releases waiting.
+#[test]
+fn pausing_an_add_whose_check_ended_releases_that_one_alone() {
+    let q = queue_with_held_adds();
+    // No torrent is loaded, so both checks end; the adds still waiting for a
+    // slot keep their releases back.
+    let state = torrentd_engine::StateMap::new();
+    super::worker::retire_checking(&q, &state, super::RECHECK_EXPIRY);
+    assert_eq!(held_adds(&q), [vec![1, 3], vec![], vec![1, 2], vec![3, 4]]);
+    q.forget_add(InfoHash([2; 20]));
+    assert_eq!(held_adds(&q), [vec![1, 3], vec![], vec![1], vec![3, 4]]);
+}
+
+/// Pausing a whole profile takes its held adds, and no other profile's.
+#[test]
+fn pausing_a_profile_forgets_its_held_adds_alone() {
+    let q = queue_with_held_adds();
+    q.forget_profile_adds(&ProfileId::new("p"));
+    assert_eq!(held_adds(&q), [vec![3], vec![4], vec![], vec![3, 4]]);
+}
+
+/// A boot says how many held adds it queued again, and says nothing where
+/// there were none.
+#[test]
+fn a_boot_logs_the_held_adds_it_queued_again() {
+    let p = ProfileId::new("p");
+    let [loaded, gone] = [0x11, 0x22].map(|b| InfoHash([b; 20]));
+    let restore = |held: &[InfoHash]| {
+        let q = super::VerifyQueue::new(1);
+        for ih in held {
+            q.hold_add(&p, *ih).unwrap();
+        }
+        let log = crate::tracing_init::Buf::default();
+        let (_handle, subscriber) =
+            crate::tracing_init::for_tests(crate::config::LogLevel::Info, log.clone());
+        let queued = torrentd_engine::testing::with_subscriber(subscriber, || {
+            q.restore_held_adds([p.clone()], &std::collections::HashSet::from([loaded]))
+        });
+        assert_eq!(q.depth(), queued);
+        assert!(!q.holds().held(&p).contains(&gone), "not loaded, released");
+        (queued, log.text())
+    };
+
+    let (queued, log) = restore(&[loaded, gone]);
+    assert_eq!(queued, 1);
+    let line: serde_json::Value = serde_json::from_str(log.trim_end()).expect("one line");
+    assert_eq!(line["count"], 1, "{log}");
+    assert_eq!(line["target"], "torrentd::pool", "{log}");
+
+    assert_eq!(restore(&[gone]), (0, String::new()));
 }

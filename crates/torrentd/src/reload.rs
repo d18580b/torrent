@@ -1453,6 +1453,30 @@ listen_interfaces = "0.0.0.0:6882"
             !refused(&with(6_000), None),
             "an unreadable limit is unchecked"
         );
+
+        // Deleting the key applies nothing until a restart, so there is no
+        // raise to refuse, though the default it would leave needs more.
+        let mut deleted = current.clone();
+        deleted.connections_limit = None;
+        let mut diff = Config::diff(&current, &deleted);
+        assert_eq!(diff.reloadable_deletions, ["connections_limit"]);
+        let default_need = crate::startup::descriptors_needed(&deleted);
+        assert!(default_need > need(5_000), "{default_need}");
+        assert_eq!(
+            refuse_short_descriptors(&mut diff, &current, &deleted, Some(default_need - 1)),
+            None
+        );
+        assert!(diff.reloadable_changes.contains(&"connections_limit"));
+    }
+
+    /// With no watch the pump's `select!` arm must never complete: one that
+    /// did would reload in a loop.
+    #[tokio::test]
+    async fn without_a_watch_no_change_is_ever_reported() {
+        let mut watch = None;
+        let change = watched_change(&mut watch);
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(50), change).await;
+        assert!(waited.is_err(), "a change with nothing watched");
     }
 
     #[tokio::test]

@@ -1085,6 +1085,15 @@ fn a_unix_path_is_refused_when_its_staging_path_would_not_bind() {
     let longer = format!("unix:{}a", accepted.display());
     let msg = longer.parse::<HttpListen>().unwrap_err();
     assert!(msg.contains("staging path"), "{msg}");
+    // It names the length that would have been accepted, and that length's
+    // staging path is the longest the kernel binds.
+    let longest = accepted.as_os_str().len();
+    assert!(
+        msg.contains(&format!("longer than the {longest} bytes")),
+        "{msg}"
+    );
+    let (_, staged) = crate::api_socket::staging_paths(&accepted, u32::MAX).unwrap();
+    assert_eq!(staged.as_os_str().len(), MAX_UNIX_PATH_BYTES);
     // Without the staging allowance, a path the kernel accepts as is
     // would have passed and failed at boot.
     assert!(longer.len() - "unix:".len() <= MAX_UNIX_PATH_BYTES);
@@ -1410,6 +1419,24 @@ fn a_configured_json_registry_path_is_imported_into_a_database_beside_it() {
         None,
         "a configured database path imports nothing from the state dir",
     );
+
+    // Only a `.json` name is the old file: any other is the database itself,
+    // whatever it is called, and is neither renamed nor imported.
+    let db = dir.path().join("assignments.sqlite");
+    cfg.registry_path = Some(db.clone());
+    fs::write(&db, b"").unwrap();
+    assert_eq!(cfg.registry_path(), db);
+    assert_eq!(cfg.registry_import(), None);
+}
+
+/// Every release locks the same file, or a daemon and the one replacing it
+/// could run against one state directory at once.
+#[test]
+fn the_instance_lock_is_a_file_in_the_state_dir() {
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::load(&write_cfg(dir.path(), &single_session())).unwrap();
+    cfg.resume_dir = dir.path().join("resume");
+    assert_eq!(cfg.instance_lock_path(), dir.path().join("torrentd.lock"));
 }
 
 #[test]
@@ -1644,6 +1671,9 @@ fn pool_mutations_are_off_unless_asked_for() {
     let p = write_cfg(dir.path(), &body);
     let cfg = Config::load(&p).unwrap();
     assert!(!cfg.pool.as_ref().unwrap().allow_mutations);
+    // The other switch left out here is on by default: a migration's old
+    // assignments are not lost for want of naming it.
+    assert!(cfg.pool.as_ref().unwrap().import_legacy_registry);
 
     let on = body + "allow_mutations = true\n";
     let p = write_cfg(dir.path(), &on);

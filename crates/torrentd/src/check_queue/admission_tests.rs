@@ -674,6 +674,46 @@ fn a_disk_error_retry_takes_a_slot_in_the_shared_limit() {
     assert!(q.try_take(a, DiskErrorRetry));
 }
 
+/// The engine's disk-error retry reaches the queue through `CheckSlots`,
+/// which takes and gives back the queue's own slots.
+#[test]
+fn the_engines_check_slots_are_the_queues() {
+    let q = super::VerifyQueue::new(1);
+    let slots: &dyn torrentd_engine::CheckSlots = &q;
+    let p = ProfileId::new("p");
+    let (a, b) = (InfoHash([1; 20]), InfoHash([2; 20]));
+    assert!(slots.try_take(&p, a));
+    assert_eq!(q.in_flight(), 1);
+    assert_eq!(
+        q.age_checks(Duration::ZERO),
+        [super::CheckSource::DiskErrorRetry]
+    );
+    assert!(!slots.try_take(&p, b), "past the limit");
+    slots.release(&a);
+    assert_eq!(q.in_flight(), 0);
+    assert!(slots.try_take(&p, b));
+}
+
+/// A torrent asked for twice is queued once, and its verdict is recorded
+/// where either request wanted it recorded, whichever came first.
+#[test]
+fn a_rehash_asked_for_twice_is_recorded_if_either_request_wanted_it() {
+    for (first, second, recorded) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
+        let q = super::VerifyQueue::new(1);
+        let (asked, other) = ("ab".repeat(20), "cd".repeat(20));
+        q.enqueue_recheck(other.clone(), false);
+        q.enqueue_recheck(asked.clone(), first);
+        q.enqueue_recheck(asked.clone(), second);
+        assert_eq!(q.depth(), 2);
+        assert_eq!(q.tracks_recheck(&asked), recorded, "{first}, {second}");
+        assert!(!q.tracks_recheck(&other), "asked for by neither");
+    }
+}
+
 /// The disk-error retry takes its slot on an error-paused torrent and
 /// resumes it, and the queue's next tick, before any status update has
 /// cleared the error, still reads it error-paused. That is the error the
@@ -740,7 +780,13 @@ fn a_rehash_frees_its_slot_when_removed_or_expired() {
         "nothing left to record"
     );
 
-    // Inside the expiry, the silent check keeps its slot.
+    // Inside the expiry, the silent check keeps its slot, past the settle
+    // too: a re-hash always starts its check, so showing none running is a
+    // report still to come, not a check that never started.
+    assert_eq!(
+        q.age_checks(super::CHECK_SETTLE),
+        [super::CheckSource::Recheck]
+    );
     super::worker::retire_checking(q, &w.state, Duration::from_secs(3600));
     assert_eq!(q.in_flight(), 1);
     // Past it, the slot is freed and the re-hash forgotten.
