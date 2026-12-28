@@ -262,7 +262,10 @@ added. `detail` names the torrent or the file:
   torrent's file in it for the same reason;
 - something is there already that is not a plain file with one name (a
   symlink, a hard link, a directory), or that the pool index has a torrent
-  claiming;
+  claiming, or the pool index could not be read to tell;
+- the `save_path` of a magnet that has no metadata yet holds more than 100,000
+  entries, files and directories together, which is as many as are looked
+  through. Give it a directory of its own;
 - where another torrent keeps its files cannot be told: no session holds it and
   no save path is recorded for it, or its session could not be asked. Retry
   once it is loaded or removed.
