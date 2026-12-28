@@ -11,7 +11,7 @@ name: Mutants
 #   as many as fit in 12 minutes. The job's header says why it always
 #   ends green inside its 28-minute cap.
 # - shard: nightly, every mutant in the workspace but the suites' files, in
-#   40 shards.
+#   80 shards.
 # - suite: nightly, the files only an ignored suite constrains (mise.toml's
 #   TORRENTD_MUTANTS_* lists), with that suite's tests.
 #
@@ -130,24 +130,33 @@ jobs:
           if-no-files-found: ignore
 
   # The step caps are short of the jobs' own limits, so the steps after a run
-  # that ran out of time still upload what it got through. 40 shards is an
-  # estimate no finished nightly has tested: at 83 s a mutant (torrentd's
-  # average while each still rebuilt the workspace twice), a shard's 197 take
-  # 4.5 h of the 5.3 h cap. Not every shard at once: the account's runners are
-  # shared with the pull requests' checks.
+  # that ran out of time still upload what it got through. In the nightly of
+  # 2026-12-27 a shard of 40 held 227 mutants: 23 shards finished them in 228
+  # to 318 minutes and 17 ran into the 320-minute cap, two or three mutants
+  # that hang the tests costing each about 20 minutes apiece. A shard of 80
+  # holds half as many, so it has about half the cap to spare. The time a
+  # hanging mutant is given stays cargo-mutants' own (five times the
+  # baseline's tests): a shorter one would report a slow test as a timeout.
+  # Not every shard at once: the account's runners are shared with the pull
+  # requests' checks. These shards need about 230 runner-hours, so 12 at a
+  # time end inside the day, before the next nightly starts.
   shard:
-    name: mutants shard ${{ matrix.shard }}/40 (nightly)
+    name: mutants shard ${{ matrix.shard }}/80 (nightly)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 12
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
                 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
                 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
-                30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+                30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+                40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+                50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+                60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+                70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -167,7 +176,7 @@ jobs:
         timeout-minutes: 320
         env:
           SHARD: ${{ matrix.shard }}
-        run: mise run mutants-shard "$SHARD/40"
+        run: mise run mutants-shard "$SHARD/80"
 
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -177,7 +186,10 @@ jobs:
           if-no-files-found: ignore
 
   # Shard counts are estimates too, from ci.yml's times for the suites: every mutant
-  # no unit test fails on runs its whole suite, about 400 s for the daemon's.
+  # no unit test fails on runs its whole suite, about 400 s for the daemon's
+  # and 700 s for the tunnel's. A tunnel mutant that hangs is given five times
+  # that, an hour, so its shards hold 8 mutants each. Three at a time, beside
+  # the shards' 12, leave the pull requests' checks a runner.
   suite:
     name: mutants ${{ matrix.suite }} ${{ matrix.shard }} (nightly)
     if: github.event_name != 'pull_request'
@@ -185,7 +197,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 3
       matrix:
         include:
           - { suite: lifecycle, shard: 0/4 }
@@ -209,12 +221,18 @@ jobs:
           - { suite: torrentctl, shard: 2/3 }
           - { suite: netns, shard: 0/2 }
           - { suite: netns, shard: 1/2 }
-          - { suite: tunnel, shard: 0/6 }
-          - { suite: tunnel, shard: 1/6 }
-          - { suite: tunnel, shard: 2/6 }
-          - { suite: tunnel, shard: 3/6 }
-          - { suite: tunnel, shard: 4/6 }
-          - { suite: tunnel, shard: 5/6 }
+          - { suite: tunnel, shard: 0/12 }
+          - { suite: tunnel, shard: 1/12 }
+          - { suite: tunnel, shard: 2/12 }
+          - { suite: tunnel, shard: 3/12 }
+          - { suite: tunnel, shard: 4/12 }
+          - { suite: tunnel, shard: 5/12 }
+          - { suite: tunnel, shard: 6/12 }
+          - { suite: tunnel, shard: 7/12 }
+          - { suite: tunnel, shard: 8/12 }
+          - { suite: tunnel, shard: 9/12 }
+          - { suite: tunnel, shard: 10/12 }
+          - { suite: tunnel, shard: 11/12 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -225,7 +243,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           system-deps: 'true'
-          extra-packages: nftables wireguard-tools iproute2 util-linux
+          # openvpn and openssl for the tunnel suite's OpenVPN tests: without
+          # them its unmutated baseline fails and no mutant is tested.
+          extra-packages: nftables wireguard-tools iproute2 util-linux openvpn openssl
 
       - uses: ./.github/actions/native-cache
         with:
@@ -234,12 +254,14 @@ jobs:
       # The same host setup as ci.yml's vpn-netns job, which says why each
       # line is needed. The daemon suite's full-target relocate test needs the
       # first too, as ci.yml's integration job says.
-      - name: Allow unprivileged user namespaces, and load wireguard
+      - name: Allow unprivileged user namespaces, and load wireguard and tun
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          sudo modprobe -a wireguard nf_tables veth
+          sudo modprobe -a wireguard nf_tables veth tun
+          openvpn --version | head -n 1
+          ls -l /dev/net/tun
           sudo install -d -m 0700 /etc/wireguard
           nft --version
           unshare --user --map-root-user --net -- ip link add probe type wireguard

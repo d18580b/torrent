@@ -221,7 +221,7 @@ tests. In the `Mutants` workflow a missed mutant never fails a check, and an
 unfinished nightly run always does: on a pull request it runs `mutants-diff`
 against the base for as many mutants as fit in 12 minutes, inside a 28-minute job
 that always ends green (a native-cache miss skips the run rather than fetching the
-submodules), and nightly it runs `mutants-shard` in 40 shards and `mutants-suite`
+submodules), and nightly it runs `mutants-shard` in 80 shards and `mutants-suite`
 beside them, each of which fails if it times out or cargo-mutants stops part-way.
 Each job uploads its `mutants.out` as an artifact, and each nightly one lists its
 survivors in its summary.

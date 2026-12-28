@@ -7,3 +7,12 @@
 # body routinely leaves a parameter or import unused. Uncapped, every such
 # mutant fails to build and is reported unviable instead of being tested.
 cap_lints = true
+
+# torrentd-bench is the benchmark program, which nothing ships. Its unit tests
+# hold the synthetic pool it builds and the verdicts it gives, and catch 90 of
+# its 187 viable mutants; the 97 they miss are in the measuring itself (the
+# timed loops, the memory readings, the daemon it spawns), which only a bench
+# run reaches: CI's bench job, in release, against
+# crates/torrentd-bench/budgets.toml. Mutating it nightly would list those 97
+# again each time. No other crate or file is excluded here.
+exclude_globs = ["crates/torrentd-bench/**"]
