@@ -426,6 +426,15 @@ mod tests {
         assert!(screen.contains("never came up: wg-c did not come up within 30s"));
     }
 
+    /// A change that arrives after a load that worked is not fetched again.
+    #[test]
+    fn a_load_reads_as_failed_only_until_one_works() {
+        let mut state = loaded();
+        assert!(!load_failed(&state));
+        state.error = Some("503".into());
+        assert!(load_failed(&state));
+    }
+
     #[test]
     fn rates_are_kept_as_a_bounded_history() {
         let mut state = loaded();

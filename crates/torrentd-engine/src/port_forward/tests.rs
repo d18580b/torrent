@@ -950,3 +950,15 @@ fn renew_surfaces_gateway_reboot_without_extra_work() {
         .iter()
         .any(|c| matches!(c, RecordedCall::ApplySettings(_))));
 }
+
+/// The target goes into log lines, so what it prints names the bind and the
+/// profile.
+#[test]
+fn a_rebind_target_prints_what_it_binds() {
+    let profile = ProfileId::new("acct_a");
+    let listen = unattached();
+    let shown = format!("{:?}", target(&profile, &listen));
+    for part in ["RebindTarget", &TUNNEL.to_string(), "wg0", "acct_a", "5s"] {
+        assert!(shown.contains(part), "{part} is not in {shown}");
+    }
+}

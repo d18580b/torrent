@@ -22,8 +22,13 @@ use crate::config::Config;
 /// daemon cannot raise it. A reload holds `connections_limit` to the same
 /// sum and refuses a raise past the limit (`reload::refuse_short_descriptors`).
 pub(super) fn warn_if_descriptors_are_short(cfg: &Config) {
-    let need = descriptors_needed(cfg);
-    match nofile_soft_limit() {
+    warn_if_short(nofile_soft_limit(), descriptors_needed(cfg));
+}
+
+/// [`warn_if_descriptors_are_short`] for a soft limit of `limit` and a sum of
+/// `need`.
+fn warn_if_short(limit: Option<u64>, need: u64) {
+    match limit {
         Some(limit) if limit < need => warn!(
             rlimit_nofile = limit,
             needed = need,
@@ -104,5 +109,20 @@ mod tests {
         cfg.profile.truncate(1);
         assert!(descriptors_needed(&cfg) <= 65_536);
         assert!(nofile_soft_limit().is_some_and(|n| n > 0));
+    }
+
+    /// A limit the daemon can just fill is enough; one descriptor more is not.
+    #[test]
+    fn only_a_need_past_the_limit_is_warned_of() {
+        let logged = |limit, need| {
+            let log = crate::tracing_init::Buf::default();
+            let (_reload, subscriber) =
+                crate::tracing_init::for_tests(crate::config::LogLevel::Info, log.clone());
+            torrentd_engine::testing::with_subscriber(subscriber, || warn_if_short(limit, need));
+            log.text()
+        };
+        assert_eq!(logged(Some(1024), 1024), "", "exactly enough");
+        assert!(logged(Some(1024), 1025).contains("the open-file limit is below"));
+        assert!(logged(None, 1).contains("could not read RLIMIT_NOFILE"));
     }
 }

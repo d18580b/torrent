@@ -300,7 +300,9 @@ fn a_restart_queues_again_the_adoptions_still_waiting() {
         .unwrap()
         .unwrap();
     let scanned: std::collections::HashSet<_> = [loaded, admitted].into();
-    assert_eq!(pool.restore_verify_queue(&reg, &scanned), [waiting]);
+    let (queued, log) = restored(&pool, &reg, &scanned);
+    assert_eq!(queued, [waiting]);
+    assert!(log.contains("queued the adoptions left waiting"), "{log}");
 
     assert_eq!(pool.verify_queue().depth(), 1);
     let item = pool.verify_queue().pop_pending().unwrap();
@@ -490,7 +492,9 @@ fn a_restored_in_flight_adoption_records_its_verdict_and_a_removed_one_is_forgot
         .unwrap()
         .unwrap();
     let scanned: std::collections::HashSet<_> = [checked, removed].into();
-    assert!(pool.restore_verify_queue(&reg, &scanned).is_empty());
+    let (queued, log) = restored(&pool, &reg, &scanned);
+    assert!(queued.is_empty());
+    assert!(!log.contains("queued the adoptions"), "none was: {log}");
     assert_eq!(pool.verify_queue().in_flight(), 2);
 
     let engine = Arc::new(MockEngine::new());
@@ -1814,4 +1818,19 @@ fn a_boot_logs_the_held_adds_it_queued_again() {
     assert_eq!(line["target"], "torrentd::pool", "{log}");
 
     assert_eq!(restore(&[gone]), (0, String::new()));
+}
+
+/// What `restore_verify_queue` queues again, and what it logs of it.
+fn restored(
+    pool: &crate::pool_service::PoolService,
+    reg: &crate::registry::AssignmentRegistry,
+    loaded: &std::collections::HashSet<libtorrent_safe::InfoHash>,
+) -> (Vec<libtorrent_safe::InfoHash>, String) {
+    let log = crate::tracing_init::Buf::default();
+    let (_reload, subscriber) =
+        crate::tracing_init::for_tests(crate::config::LogLevel::Info, log.clone());
+    let queued = torrentd_engine::testing::with_subscriber(subscriber, || {
+        pool.restore_verify_queue(reg, loaded)
+    });
+    (queued, log.text())
 }

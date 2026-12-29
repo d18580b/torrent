@@ -166,6 +166,14 @@ mod tests {
     }
 
     #[test]
+    fn a_tone_is_the_colour_the_terminal_can_show() {
+        let bad = |depth| Theme::new(depth).fg(Tone::Bad).fg;
+        assert_eq!(bad(Depth::TrueColor), Some(Color::Rgb(0xf3, 0x8b, 0xa8)));
+        assert_eq!(bad(Depth::Ansi256), Some(Color::Indexed(211)));
+        assert_eq!(bad(Depth::Mono), None);
+    }
+
+    #[test]
     fn every_bad_state_is_marked_without_colour() {
         let mono = Theme::new(Depth::Mono);
         for state in [

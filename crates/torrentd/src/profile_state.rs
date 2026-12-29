@@ -450,6 +450,14 @@ mod tests {
         ProfileId::new(s)
     }
 
+    /// The API and the metrics name a state as the file does.
+    #[test]
+    fn a_state_is_named_as_it_is_written() {
+        for state in [DesiredState::Online, DesiredState::Offline] {
+            assert_eq!(serde_json::to_value(state).unwrap(), state.as_str());
+        }
+    }
+
     #[test]
     fn a_missing_file_is_every_profile_online() {
         let dir = tempfile::tempdir().unwrap();

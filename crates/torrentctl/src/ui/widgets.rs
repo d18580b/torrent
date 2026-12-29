@@ -545,6 +545,15 @@ mod tests {
     }
 
     #[test]
+    fn a_list_scrolls_only_as_far_as_its_selection_needs() {
+        let at = |offset, selected, rows| scroll(&Cell::new(offset), selected, rows, 10);
+        assert_eq!(at(2, 1, 3), 1, "above the window");
+        assert_eq!(at(2, 4, 3), 2, "its last row");
+        assert_eq!(at(2, 5, 3), 3, "one below it");
+        assert_eq!(at(0, 3, 0), 0, "no room to show anything");
+    }
+
+    #[test]
     fn a_page_from_an_old_reload_is_dropped() {
         let mut p: Paged<u32> = Paged::default();
         let old = p.reload().generation;

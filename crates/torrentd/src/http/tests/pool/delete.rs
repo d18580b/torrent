@@ -1,6 +1,6 @@
-//! Deleting a torrent the pool index knows: the owner record it releases, and
-//! payload deletes that answer while a scan holds the writer, and a delete
-//! plan whose end the index refuses to record.
+//! Deleting a torrent the pool index knows: the owner record it releases,
+//! payload deletes that answer while a scan holds the writer, a delete plan
+//! whose end the index refuses to record, and one beside a hard link.
 
 use super::*;
 
@@ -386,4 +386,35 @@ async fn a_delete_plan_whose_end_cannot_be_recorded_answers_plan_not_draft() {
     );
     let after: Value = h.read(&format!("/v1/pool/plans/{id}")).await.json();
     assert_eq!(after["status"], "applying");
+}
+
+/// A hard link of a claimed file reads as unclaimed by its path. The plan
+/// that would trash it leaves it out, by the index the daemon serves.
+#[tokio::test]
+async fn a_delete_plan_leaves_out_a_hard_link_of_a_claimed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // Before the fixture, whose write keeps the inode and whose scan indexes
+    // both paths.
+    write(&dir.path().join("pool"), "movies/a.bin", 64);
+    write(&dir.path().join("pool"), "junk/orphan.bin", 16);
+    std::fs::hard_link(
+        dir.path().join("pool/movies/a.bin"),
+        dir.path().join("pool/junk/twin.bin"),
+    )
+    .unwrap();
+    let (pool, root_id) = fixture(dir.path(), true);
+    let h = Harness::authed(&Coverage::new(), |s| s.pool = Some(pool));
+    let resp = h
+        .send(
+            "POST",
+            "/v1/pool/plans",
+            Some(&h.tokens.write.clone()),
+            Some(json!({"kind": "delete_orphans", "root_id": root_id, "prefix": "junk"})),
+        )
+        .await;
+    resp.assert_status(StatusCode::CREATED);
+    let plan: Value = resp.json();
+    assert_eq!(plan["step_counts"]["total"], 1, "{plan}");
+    let src = plan["steps"][0]["src"].as_str().unwrap();
+    assert!(src.ends_with("junk/orphan.bin"), "{src}");
 }

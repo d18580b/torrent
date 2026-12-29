@@ -1181,6 +1181,43 @@ fn a_uid_mismatch_is_reported_without_colouring_the_exit_status() {
     );
 }
 
+/// The footnote explains a marker, so it is there only where the marker is.
+#[test]
+fn the_report_is_a_line_per_check_and_a_footnote_for_what_nothing_settles() {
+    let mut report = Report {
+        host: vec![Check::pass("iproute2", "`ip` is available")],
+        profiles: vec![ProfileReport {
+            profile_id: "acct_a".into(),
+            vpn_type: "wireguard",
+            checks: vec![
+                Check::fail("interface", "wg-a does not exist"),
+                Check::unknown("port", "no answer"),
+                Check::skip("rp_filter", "not bound"),
+            ],
+        }],
+    };
+    let lines = "host\n\
+        \x20 [ok  ] iproute2             `ip` is available\n\
+        \n\
+        profile acct_a (wireguard)\n\
+        \x20 [FAIL] interface            wg-a does not exist\n\
+        \x20 [?   ] port                 no answer\n\
+        \x20 [skip] rp_filter            not bound\n";
+    assert_eq!(human(&report), lines);
+
+    report.profiles[0]
+        .checks
+        .push(Check::unknown_unsettleable("ruleset", "needs a capability"));
+    let told = human(&report);
+    let more = told.strip_prefix(lines).expect("the same lines first");
+    assert!(
+        more.starts_with(
+            "  [?cap] ruleset              needs a capability\n\n[?cap] marks a check"
+        ),
+        "{more}"
+    );
+}
+
 #[test]
 fn a_named_uid_of_zero_is_a_failure_whoever_is_asking() {
     // `killswitch::enable` refuses uid 0 whoever asks: a failure.

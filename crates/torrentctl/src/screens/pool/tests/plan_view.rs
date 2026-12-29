@@ -192,6 +192,17 @@ fn a_plan_is_drafted_from_a_checked_form() {
 }
 
 #[test]
+fn escape_leaves_the_form_and_sends_nothing() {
+    let mut state = with_tree();
+    state.view = View::Plans;
+    press(&mut state, KeyCode::Char('c'), true);
+    assert!(state.plans.form.is_some());
+    assert_eq!(press(&mut state, KeyCode::Esc, true), 0);
+    assert!(state.plans.form.is_none());
+    assert!(!capturing(&state));
+}
+
+#[test]
 fn a_deleting_plan_applies_only_with_its_token_typed_back() {
     let mut state = with_detail(delete_plan("draft"));
     assert_eq!(press(&mut state, KeyCode::Char('x'), true), 0);

@@ -320,6 +320,26 @@ fn only_operations_with_a_body_declare_a_deadline() {
 }
 
 #[test]
+fn a_deadline_is_described_as_the_daemon_s_own() {
+    // kynos merges a 408 of its own, for a timer the daemon turns off, into
+    // each of these.
+    let doc = doc();
+    let mut seen = 0;
+    for (method, path, op) in operations(&doc) {
+        let Some(timed_out) = op["responses"].get("408") else {
+            continue;
+        };
+        seen += 1;
+        let described = timed_out["description"].as_str().unwrap();
+        assert!(
+            !described.starts_with("Request Timeout"),
+            "{method} {path}: {described}"
+        );
+    }
+    assert!(seen > 0);
+}
+
+#[test]
 fn an_untimed_operation_declares_the_400_for_a_body_that_did_not_arrive_whole() {
     // kynos' `BodySize` hands a body whose transfer failed part-way on as a
     // failed read, and the JSON extractor refuses it with `400` (issue #703):

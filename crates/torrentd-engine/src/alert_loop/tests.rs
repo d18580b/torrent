@@ -31,6 +31,7 @@ use crate::metrics::MetricsSink;
 use crate::metrics::NoopSink;
 use crate::metrics::RecordingSink;
 use crate::mock::MockEngine;
+use crate::mock::RecordedCall;
 use crate::port_forward::ListenEvents;
 use crate::profile::ProfileId;
 use crate::resume_store::MemoryResumeStore;
@@ -327,6 +328,8 @@ fn a_panicking_handler_takes_the_process_down() {
         "a panicking handler did not raise a fatal shutdown",
     );
     assert_eq!(*seen.lock(), vec![ShutdownReason::LoopPanicked]);
+    // What makes the daemon exit non-zero, and `Restart=on-failure` restart it.
+    assert!(handle.panicked());
     // The thread is gone either way; joining must not itself panic the
     // test, which is what `catch_unwind` buys.
     handle.join().expect("panic should not escape the thread");
@@ -1067,6 +1070,7 @@ fn heartbeat_advances_while_the_loop_runs() {
         "heartbeat should advance on every iteration",
     );
     assert!(heartbeat_age(&hb) < Duration::from_secs(1));
+    assert!(!handle.panicked());
 
     handle.signal_shutdown(ShutdownReason::Test);
     handle.join().expect("loop thread panicked");
@@ -2272,4 +2276,93 @@ fn the_builders_shutdown_deadline_is_the_one_the_drain_waits_out() {
         waited + SHUTDOWN_DRAIN_INTERVAL >= deadline && waited <= deadline,
         "the drain waited {waited:?}, not the configured {deadline:?}",
     );
+}
+
+/// A clock whose time moves only when a test advances it, whose sleeps are
+/// short and real, and which counts how often the loop reads it.
+#[derive(Debug, Default)]
+struct HeldClock {
+    time: MockClock,
+    reads: AtomicU64,
+}
+
+impl Clock for HeldClock {
+    fn now(&self) -> Instant {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.time.now()
+    }
+    fn sleep(&self, _: Duration) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+impl HeldClock {
+    /// Let the loop go round several times at the time it is now.
+    fn let_the_loop_turn(&self) {
+        let until = self.reads.load(Ordering::SeqCst) + 40;
+        assert!(
+            wait_for(|| self.reads.load(Ordering::SeqCst) >= until),
+            "the loop stopped reading its clock",
+        );
+    }
+}
+
+/// Each session is asked for its torrents' states every
+/// [`POST_UPDATES_INTERVAL`] and for its counters every
+/// [`POST_STATS_INTERVAL`]: once each time, and not before.
+#[test]
+fn the_loop_asks_every_session_for_updates_and_stats_on_their_intervals() {
+    let engines = [Arc::new(MockEngine::new()), Arc::new(MockEngine::new())];
+    let source = ProfileSource::new(vec![
+        (
+            ProfileId::new("a"),
+            engines[0].clone() as Arc<dyn TorrentEngine>,
+        ),
+        (
+            ProfileId::new("b"),
+            engines[1].clone() as Arc<dyn TorrentEngine>,
+        ),
+    ]);
+    let clock = Arc::new(HeldClock::default());
+    let handle = AlertLoopBuilder::new(
+        Arc::new(source),
+        Arc::new(StateMap::new()),
+        Arc::new(MemoryResumeStore::new()),
+        Arc::new(MemoryTorrentStore::new()),
+        Arc::new(NoopSink),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .spawn();
+    let asked = || {
+        engines.each_ref().map(|e| {
+            let calls = e.calls();
+            let count = |f: fn(&RecordedCall) -> bool| calls.iter().filter(|c| f(c)).count();
+            (
+                count(|c| matches!(c, RecordedCall::PostUpdates)),
+                count(|c| matches!(c, RecordedCall::PostStats)),
+            )
+        })
+    };
+    clock.let_the_loop_turn();
+    let start = asked();
+    assert_eq!(start[0], start[1]);
+    let (updates, stats) = start[0];
+    assert!(updates <= 1 && stats <= 1, "asked at every turn: {start:?}");
+
+    clock
+        .time
+        .advance(POST_UPDATES_INTERVAL - Duration::from_millis(1));
+    clock.let_the_loop_turn();
+    assert_eq!(asked(), start, "asked before the interval was up");
+    clock.time.advance(Duration::from_millis(1));
+    clock.let_the_loop_turn();
+    assert_eq!(asked(), [(updates + 1, stats); 2]);
+    clock
+        .time
+        .advance(POST_STATS_INTERVAL - POST_UPDATES_INTERVAL);
+    clock.let_the_loop_turn();
+    assert_eq!(asked(), [(updates + 2, stats + 1); 2]);
+
+    assert!(handle.signal_shutdown(ShutdownReason::Test));
+    handle.join().expect("loop thread panicked");
 }

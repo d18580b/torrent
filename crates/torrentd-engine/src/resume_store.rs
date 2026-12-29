@@ -1244,4 +1244,69 @@ mod tests {
         assert_eq!(store.snapshot(&a)[0].1, b"profile-a");
         assert_eq!(store.snapshot(&b)[0].1, b"profile-b");
     }
+
+    /// What a store with no listing of its own answers with.
+    #[test]
+    fn a_scan_lists_as_its_names_and_what_it_could_not_read() {
+        let (a, b) = (InfoHash([0x01u8; 20]), InfoHash([0x02u8; 20]));
+        let listing = Listing::from(Scan {
+            entries: vec![(a, "a"), (b, "b")],
+            unreadable: 3,
+        });
+        assert_eq!(listing.names, [a, b]);
+        assert_eq!(listing.unreadable, 3);
+    }
+
+    /// The `removed` field of each event dispatched on this thread.
+    #[derive(Default)]
+    struct Removals(std::sync::Mutex<Vec<u64>>);
+
+    impl tracing::field::Visit for &Removals {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            if field.name() == "removed" {
+                self.0.lock().unwrap().push(value);
+            }
+        }
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl tracing::Subscriber for Removals {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = self;
+            event.record(&mut visitor);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Temp files a boot found and removed are the trace of an interrupted
+    /// write, so they are logged with their count, and a boot that found none
+    /// says nothing.
+    #[test]
+    fn removed_temp_files_are_logged_and_a_clean_directory_is_not() {
+        let dir = tempdir().unwrap();
+        let store = FsResumeStore::new(dir.path());
+        let p = ProfileId::new("p");
+        let ih = InfoHash([0x01u8; 20]);
+        store.write(&p, &ih, b"kept").unwrap();
+        let removals = std::sync::Arc::new(Removals::default());
+        crate::testing::with_subscriber(std::sync::Arc::clone(&removals), || {
+            store.scan(&p).unwrap();
+            assert!(removals.0.lock().unwrap().is_empty(), "nothing was removed");
+            for ext in ["resume.tmp", "resume.now.tmp"] {
+                let torn = dir.path().join("p").join(format!("{}.{ext}", ih.to_hex()));
+                std::fs::write(torn, b"torn").unwrap();
+            }
+            store.scan(&p).unwrap();
+        });
+        assert_eq!(*removals.0.lock().unwrap(), [2]);
+    }
 }
