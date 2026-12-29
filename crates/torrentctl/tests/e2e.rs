@@ -73,6 +73,9 @@ const EXIT_LISTEN_PORT: u16 = 16997;
 /// The OpenID Connect test's daemon.
 const OIDC_HTTP: &str = "127.0.0.1:18197";
 const OIDC_LISTEN_PORT: u16 = 16998;
+/// The download test's daemon.
+const DOWNLOAD_HTTP: &str = "127.0.0.1:18198";
+const DOWNLOAD_LISTEN_PORT: u16 = 16999;
 const MAGNET_HEX: &str = "0505050505050505050505050505050505050505";
 /// How long the `App` is given to reach each state it is driven to.
 const STEP: Duration = Duration::from_secs(30);
@@ -718,6 +721,139 @@ async fn app_against_daemon_logs_in_lists_and_quits() {
         .await
         .expect_err("a revoked token is refused");
     assert_eq!(refused.status, Some(401), "{refused:?}");
+}
+
+/// A `.torrent` of two files, 16 KiB each in a piece of its own, whose
+/// payload is nowhere.
+fn two_files() -> Vec<u8> {
+    let mut bytes = b"d4:infod5:filesl\
+        d6:lengthi16384e4:pathl5:a.isoeed6:lengthi16384e4:pathl5:b.isoeee\
+        4:name4:pair12:piece lengthi16384e6:pieces40:"
+        .to_vec();
+    bytes.extend([7; 40]);
+    bytes.extend(b"ee");
+    bytes
+}
+
+#[tokio::test]
+#[ignore = "spawns torrentd; run with `mise run test-torrentctl`"]
+async fn app_against_daemon_adds_chooses_starts_and_deletes_a_download() {
+    let dir = tempfile::tempdir().unwrap();
+    // Apart from the state directory, which the config is held to.
+    let disk = tempfile::tempdir().unwrap();
+    std::fs::write(disk.path().join(".torrentd-download-dir"), b"").unwrap();
+    let torrent = dir.path().join("pair.torrent");
+    std::fs::write(&torrent, two_files()).unwrap();
+    let cfg = config_listening(
+        dir.path(),
+        None,
+        &format!("\"{DOWNLOAD_HTTP}\""),
+        DOWNLOAD_LISTEN_PORT,
+    );
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!(
+        "download_dir = \"{}\"\ndownload_free_space_reserve = 0\n",
+        disk.path().display()
+    ));
+    std::fs::write(&cfg, text).unwrap();
+    let _daemon = spawn(&cfg);
+    let base = format!("http://{DOWNLOAD_HTTP}");
+    wait_ready(&api::Client::new(&base).unwrap()).await;
+
+    let api = Api::new(&base, Some(torrentctl::api::ANONYMOUS)).unwrap();
+    let (_api_tx, api_rx) = watch::channel(api.clone());
+    let mut app = Driver::start(api);
+    let follower = tokio::spawn(runtime::follow_events(api_rx, app.tx.clone()));
+    app.until("a daemon that asks for no sign-in", |m| {
+        matches!(m.session, Session::SignedIn { .. })
+    })
+    .await;
+
+    // Add it, to wait for its files to be chosen.
+    app.key(KeyCode::Char(':'));
+    app.type_text("add");
+    app.key(KeyCode::Enter);
+    app.until("the profiles in the add dialog", |m| {
+        !m.torrents.profiles_loading && !m.torrents.profiles.is_empty()
+    })
+    .await;
+    app.key(KeyCode::Up);
+    app.key(KeyCode::Left);
+    app.key(KeyCode::Down);
+    app.type_text(torrent.to_str().unwrap());
+    app.key(KeyCode::Down);
+    app.key(KeyCode::Right);
+    app.key(KeyCode::Down);
+    app.key(KeyCode::Left);
+    let screen = app.screen();
+    assert!(
+        screen.contains("local file") && screen.contains("yes, choosing files first"),
+        "{screen}"
+    );
+    app.key(KeyCode::Enter);
+    let state = |m: &Model| {
+        let shown = m.torrents.detail.as_ref().and_then(|d| d.download());
+        let listed = m.torrents.list.items.first();
+        shown
+            .or_else(|| listed.and_then(|t| t.download.as_option()))
+            .map(|d| d.state.to_string())
+    };
+    app.until("the download waiting for its files", |m| {
+        m.torrents.add.is_none() && state(m).as_deref() == Some("awaiting_selection")
+    })
+    .await;
+    assert!(
+        app.screen().contains("‖ awaiting_selection"),
+        "{}",
+        app.screen()
+    );
+
+    // Choose the second file alone, and start.
+    app.key(KeyCode::Enter);
+    app.key(KeyCode::Right);
+    app.until("its files", |m| {
+        let files = m.torrents.detail.as_ref().map(|d| &d.files);
+        files.is_some_and(|f| f.complete && !f.loading && f.items.len() == 2)
+    })
+    .await;
+    assert!(app.screen().contains("0 skip"), "{}", app.screen());
+    app.key(KeyCode::Char('j'));
+    app.key(KeyCode::Char('='));
+    app.key(KeyCode::Char('4'));
+    app.until("the choice taken", |m| {
+        m.toasts.iter().any(|(t, _)| t.text.contains("priority 4"))
+    })
+    .await;
+    app.key(KeyCode::Char('s'));
+    app.until("the download started", |m| {
+        state(m).as_deref() == Some("downloading")
+    })
+    .await;
+    app.key(KeyCode::Left);
+    app.until("the bytes it wants", |m| {
+        let torrent = m.torrents.detail.as_ref().and_then(|d| d.torrent.as_ref());
+        torrent
+            .and_then(|t| t.session.as_option())
+            .and_then(|s| s.download_totals.as_option())
+            .is_some_and(|t| t.wanted == 16_384)
+    })
+    .await;
+    let screen = app.screen();
+    assert!(
+        screen.contains("↓ downloading") && screen.contains("0 B of 16.0 KiB"),
+        "{screen}"
+    );
+
+    // Delete it with its files, which needs no `[pool]` here.
+    app.key(KeyCode::Char('D'));
+    assert!(app.screen().contains("directory's"), "{}", app.screen());
+    app.type_text("delete");
+    app.key(KeyCode::Enter);
+    app.until("the download gone", |m| {
+        m.torrents.detail.is_none() && m.torrents.list.complete && m.torrents.list.items.is_empty()
+    })
+    .await;
+    follower.abort();
 }
 
 #[tokio::test]

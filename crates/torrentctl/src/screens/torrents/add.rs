@@ -74,6 +74,47 @@ impl SourceKind {
     }
 }
 
+/// Whether the payload is there to seed, or is to be downloaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Download {
+    #[default]
+    No,
+    /// Every file, at once.
+    All,
+    /// The files chosen, once the operator starts it.
+    Choose,
+}
+
+impl Download {
+    const ALL: [Download; 3] = [Download::No, Download::All, Download::Choose];
+
+    fn label(self) -> &'static str {
+        match self {
+            Download::No => "no",
+            Download::All => "yes",
+            Download::Choose => "yes, choosing files first",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Download::No => "seed what is there",
+            Download::All => "every file, from peers",
+            Download::Choose => "",
+        }
+    }
+
+    fn step(self, forward: bool) -> Self {
+        let at = Self::ALL.iter().position(|d| *d == self).unwrap_or(0);
+        let n = Self::ALL.len();
+        Self::ALL[if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        }]
+    }
+}
+
 /// The dialog's rows, top to bottom.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Field {
@@ -81,11 +122,18 @@ pub enum Field {
     #[default]
     Source,
     Profile,
+    Download,
     SavePath,
 }
 
 impl Field {
-    const ALL: [Field; 4] = [Field::Kind, Field::Source, Field::Profile, Field::SavePath];
+    const ALL: [Field; 5] = [
+        Field::Kind,
+        Field::Source,
+        Field::Profile,
+        Field::Download,
+        Field::SavePath,
+    ];
 
     fn step(self, forward: bool) -> Self {
         let at = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
@@ -103,6 +151,7 @@ impl Field {
 pub struct FieldErrors {
     pub source: Option<String>,
     pub profile: Option<String>,
+    pub download: Option<String>,
     pub save_path: Option<String>,
     /// What belongs to no one field.
     pub general: Option<String>,
@@ -117,6 +166,7 @@ impl FieldErrors {
         match field {
             Field::Kind | Field::Source => self.source = Some(message),
             Field::Profile => self.profile = Some(message),
+            Field::Download => self.download = Some(message),
             Field::SavePath => self.save_path = Some(message),
         }
     }
@@ -131,6 +181,7 @@ pub struct Dialog {
     pub save_path: Input,
     /// The chosen profile; only an `active` one may be chosen.
     pub profile: Option<String>,
+    pub download: Download,
     /// The id of the request in flight, which its [`Msg::Added`] carries
     /// back: a result for any other id belongs to an add this dialog did
     /// not send.
@@ -152,6 +203,7 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub profile: String,
+    pub download: Download,
     pub save_path: Option<String>,
     pub source: Source,
 }
@@ -221,6 +273,12 @@ impl Dialog {
                 self.profile =
                     step_profile(self.profile.as_deref(), active, key.code == KeyCode::Right);
                 self.errors.profile = None;
+                // It was that profile's `download_dir` that was refused.
+                self.errors.download = None;
+            }
+            KeyCode::Left | KeyCode::Right if matches!(self.focus, Field::Download) => {
+                self.download = self.download.step(key.code == KeyCode::Right);
+                self.errors.download = None;
             }
             _ => match self.focus {
                 Field::Source => {
@@ -232,7 +290,7 @@ impl Dialog {
                         .handle_event(&crossterm::event::Event::Key(key));
                     self.errors.save_path = None;
                 }
-                Field::Kind | Field::Profile => {}
+                Field::Kind | Field::Profile | Field::Download => {}
             },
         }
         Outcome::Pending
@@ -287,6 +345,7 @@ impl Dialog {
                 self.errors = FieldErrors::default();
                 Some(Request {
                     profile,
+                    download: self.download,
                     save_path: (!save_path.is_empty()).then_some(save_path),
                     source,
                 })
@@ -326,11 +385,17 @@ impl Dialog {
                     Some("tracker-not-allowed" | "profile-unavailable" | "profile-not-found") => {
                         errors.profile = Some(message);
                     }
+                    Some("downloads-not-allowed" | "download-dir-unavailable") => {
+                        errors.download = Some(message);
+                    }
                     Some("validation-failed") if !pointers.is_empty() => {
                         for (pointer, detail) in pointers {
                             match pointer.as_str() {
                                 "/save_path" => errors.set(Field::SavePath, detail),
                                 "/profile_id" => errors.set(Field::Profile, detail),
+                                "/download" | "/select_files" => {
+                                    errors.set(Field::Download, detail);
+                                }
                                 p if p.starts_with("/source") => errors.set(Field::Source, detail),
                                 _ => {
                                     errors.general = Some(match errors.general.take() {
@@ -419,11 +484,12 @@ pub async fn submit(api: Api, request: Request) -> Result<types::Torrent, AddFai
             }))
         }
     };
+    let set = |yes: bool| crate::api::absent_if_none(yes.then_some(true));
     let body = types::AddTorrentRequest {
         profile_id: request.profile,
         save_path: crate::api::absent_if_none(request.save_path),
-        download: crate::api::Nullable::Absent,
-        select_files: crate::api::Nullable::Absent,
+        download: set(request.download != Download::No),
+        select_files: set(request.download == Download::Choose),
         source,
     };
     let call = api.client.add_torrent(body);
@@ -492,7 +558,7 @@ pub fn view(
     area: Rect,
     theme: &Theme,
 ) {
-    let rect = centered(area, 76, 14);
+    let rect = centered(area, 76, 15);
     frame.render_widget(Clear, rect);
     let title = if dialog.submitting.is_some() {
         format!(" Add a torrent {} ", spinner(tick))
@@ -511,7 +577,7 @@ pub fn view(
             .clamp(1, 2),
         None => 0,
     };
-    let [kind_row, _, source_row, source_err, profile_row, profile_err, save_row, save_err, general, hints] =
+    let [kind_row, _, source_row, source_err, profile_row, profile_err, down_row, down_err, save_row, save_err, general, hints] =
         Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -519,6 +585,8 @@ pub fn view(
             Constraint::Length(rows_for(&dialog.errors.source)),
             Constraint::Length(1),
             Constraint::Length(rows_for(&dialog.errors.profile)),
+            Constraint::Length(1),
+            Constraint::Length(rows_for(&dialog.errors.download)),
             Constraint::Length(1),
             Constraint::Length(rows_for(&dialog.errors.save_path)),
             Constraint::Fill(1),
@@ -623,12 +691,30 @@ pub fn view(
     );
     error(&dialog.errors.profile, profile_err, frame);
 
-    label(Field::SavePath, "save path", save_row, frame);
+    label(Field::Download, "download", down_row, frame);
     frame.render_widget(
-        Paragraph::new(input(
-            &dialog.save_path,
-            "empty: the daemon's default_save_path",
-        )),
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("‹ {} ›", dialog.download.label()),
+                theme.fg(Tone::Accent).bold(),
+            ),
+            Span::styled(
+                format!("  {}", dialog.download.hint()),
+                theme.fg(Tone::Muted),
+            ),
+        ])),
+        split(down_row).1,
+    );
+    error(&dialog.errors.download, down_err, frame);
+
+    label(Field::SavePath, "save path", save_row, frame);
+    let save_hint = if dialog.download == Download::No {
+        "empty: the daemon's default_save_path"
+    } else {
+        "empty: the profile's download_dir"
+    };
+    frame.render_widget(
+        Paragraph::new(input(&dialog.save_path, save_hint)),
         split(save_row).1,
     );
     error(&dialog.errors.save_path, save_err, frame);
@@ -659,7 +745,7 @@ pub fn view(
     let cursor = match dialog.focus {
         Field::Source => Some((source_row, &dialog.source)),
         Field::SavePath => Some((save_row, &dialog.save_path)),
-        Field::Kind | Field::Profile => None,
+        Field::Kind | Field::Profile | Field::Download => None,
     };
     if let (Some((row, input)), false) = (cursor, dialog.submitting.is_some()) {
         let col = input
@@ -692,6 +778,7 @@ mod wire_tests {
         std::fs::write(&path, bytes).unwrap();
         let request = Request {
             profile: "acct_a".into(),
+            download: Download::No,
             save_path: Some(save_path.into()),
             source: Source::LocalFile(path),
         };
@@ -740,6 +827,30 @@ mod wire_tests {
                 .unwrap(),
             bytes
         );
+    }
+
+    #[tokio::test]
+    async fn the_download_choice_is_what_the_daemon_is_asked_for() {
+        for (download, sent) in [
+            (Download::No, (None, None)),
+            (Download::All, (Some(true), None)),
+            (Download::Choose, (Some(true), Some(true))),
+        ] {
+            let (url, server) = serve_once("201 Created", torrent_json()).await;
+            let api = Api::new(&url, Some("tdp_wire")).unwrap();
+            let request = Request {
+                profile: "acct_a".into(),
+                download,
+                save_path: None,
+                source: Source::Magnet("magnet:?xt=urn:btih:abc".into()),
+            };
+            assert!(submit(api, request).await.is_ok());
+            let request = server.await.unwrap();
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let member = |name: &str| body.get(name).map(|v| v.as_bool().unwrap());
+            assert_eq!((member("download"), member("select_files")), sent, "{body}");
+        }
     }
 
     #[tokio::test]

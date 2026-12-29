@@ -302,11 +302,18 @@ pub(super) fn list(state: &State, ctx: &Ctx<'_>, frame: &mut Frame, area: Rect) 
     let wide = width >= 150;
     let show_profile = width >= 60;
     let show_peers = width >= 70;
-    let show_uploaded = width >= 76;
-    let show_down = width >= 110;
+    let bar = width >= 110;
+    // With a download listed, what it takes in matters more than what the
+    // torrents have sent, where there is room for only one of them.
+    let downloading = rows
+        .iter()
+        .any(|i| state.list.items[*i].download.as_option().is_some());
+    let show_down = bar || (downloading && width >= 76);
+    let show_uploaded = width >= 76 && (bar || !downloading);
 
     let mut widths = vec![
-        Constraint::Length(12),
+        // As long as `downloading`, or as the longest state there is.
+        Constraint::Length(if wide { 20 } else { 13 }),
         Constraint::Length(if wide { 40 } else { 12 }),
     ];
     let mut head = vec![Line::from("state"), Line::from("infohash")];
@@ -315,7 +322,7 @@ pub(super) fn list(state: &State, ctx: &Ctx<'_>, frame: &mut Frame, area: Rect) 
         head.push(Line::from("profile"));
     }
     // Wide enough, progress is a bar as well as a number.
-    widths.push(Constraint::Length(if show_down { 17 } else { 6 }));
+    widths.push(Constraint::Length(if bar { 17 } else { 6 }));
     head.push(Line::from("done").right_aligned());
     widths.push(Constraint::Length(12));
     head.push(Line::from("↑ rate").right_aligned());
@@ -344,14 +351,19 @@ pub(super) fn list(state: &State, ctx: &Ctx<'_>, frame: &mut Frame, area: Rect) 
             fmt::short_hash(&t.infohash)
         };
         let mut cells = vec![
-            Line::from(state_span(theme, &t.phase.to_string())),
+            // A download's phase is `incomplete` until it has every file,
+            // which says nothing of how it fares.
+            Line::from(match t.download.as_option() {
+                Some(d) => state_span(theme, &d.state.to_string()),
+                None => state_span(theme, &t.phase.to_string()),
+            }),
             Line::from(Span::styled(hash.to_owned(), theme.fg(Tone::Accent))),
         ];
         if show_profile {
             cells.push(Line::from(t.profile_id.clone()));
         }
         let percent = fmt::percent(t.progress).replace(".0%", "%");
-        cells.push(if show_down {
+        cells.push(if bar {
             let filled = (t.progress.clamp(0.0, 1.0) * 10.0).round() as usize;
             let tone = if t.progress >= 1.0 {
                 Tone::Good
@@ -366,16 +378,18 @@ pub(super) fn list(state: &State, ctx: &Ctx<'_>, frame: &mut Frame, area: Rect) 
         } else {
             Line::from(percent).right_aligned()
         });
-        let up_tone = if t.upload_rate > 0 {
-            Tone::Good
-        } else {
-            Tone::Muted
-        };
+        let moving = |yes: bool| theme.fg(if yes { Tone::Good } else { Tone::Muted });
         cells.push(
-            Line::from(Span::styled(fmt::rate(t.upload_rate), theme.fg(up_tone))).right_aligned(),
+            Line::from(Span::styled(
+                fmt::rate(t.upload_rate),
+                moving(t.upload_rate > 0),
+            ))
+            .right_aligned(),
         );
         if show_down {
-            cells.push(Line::from(Span::styled(fmt::rate(t.download_rate), muted)).right_aligned());
+            // A seed takes in only what the protocol itself needs.
+            let down = moving(t.download_rate > 0 && t.download.as_option().is_some());
+            cells.push(Line::from(Span::styled(fmt::rate(t.download_rate), down)).right_aligned());
         }
         if show_peers {
             cells.push(Line::from(fmt::count(t.num_peers)).right_aligned());

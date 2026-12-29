@@ -139,15 +139,16 @@ pub fn badge(state: &str) -> (&'static str, Tone) {
         "seeding" | "active" | "working" | "ready" | "adopted" | "done" | "applied" => {
             ("●", Tone::Good)
         }
+        "downloading" => ("↓", Tone::Good),
         "checking" | "awaiting_metadata" | "updating" | "applying" | "in_progress" | "partial"
-        | "matched" | "shared" => ("◐", Tone::Warn),
-        "paused" | "offline" | "draft" | "pending" | "skipped" | "not_contacted" => {
-            ("‖", Tone::Warn)
-        }
+        | "matched" | "shared" | "adding" | "finishing" => ("◐", Tone::Warn),
+        "paused" | "offline" | "draft" | "pending" | "skipped" | "not_contacted"
+        | "awaiting_selection" => ("‖", Tone::Warn),
         // `incomplete`: pieces are missing and a seeder never fetches them,
-        // so it stays there until an operator supplies the payload.
+        // so it stays there until an operator supplies the payload. A
+        // download is shown by its own state instead of this phase.
         "disk_error" | "errored" | "error" | "failed" | "vpn_down" | "drifted" | "overlap"
-        | "incomplete" => ("✖", Tone::Bad),
+        | "incomplete" | "stopped" => ("✖", Tone::Bad),
         "missing" | "cancelled" | "removed" => ("○", Tone::Muted),
         _ => ("·", Tone::Muted),
     }
@@ -175,11 +176,23 @@ mod tests {
             "vpn_down",
             "error",
             "incomplete",
+            "stopped",
         ] {
             let (symbol, tone) = badge(state);
             assert_eq!(tone, Tone::Bad, "{state}");
             assert_eq!(symbol, "✖");
             assert!(mono.fg(tone).add_modifier.contains(Modifier::BOLD));
         }
+    }
+
+    #[test]
+    fn a_download_is_bad_only_when_it_is_stopped() {
+        for state in crate::api::types::DownloadState::ALL {
+            let name = state.to_string();
+            let (symbol, tone) = badge(&name);
+            assert_ne!(symbol, "·", "{name} has a badge of its own");
+            assert_eq!(tone == Tone::Bad, name == "stopped", "{name}");
+        }
+        assert_eq!(badge("downloading"), ("↓", Tone::Good));
     }
 }

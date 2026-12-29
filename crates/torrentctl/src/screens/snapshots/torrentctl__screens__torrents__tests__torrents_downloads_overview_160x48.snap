@@ -1,0 +1,52 @@
+---
+source: crates/torrentctl/src/screens/torrents/tests.rs
+expression: screen
+---
+╭ debian-13.1.0-amd64-netinst.iso · 01a1b2c3d4e5 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Overview │ Files │ Trackers │ Actions                                                                                                                        │
+│                                                                                                                                                              │
+│        infohash  01a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4               session                                                                              │
+│         profile  acct_a                                                    name  debian-13.1.0-amd64-netinst.iso                                             │
+│        download  ↓ downloading                                             size  756.0 MiB                                                                   │
+│        progress  25.0%                                                   wanted  189.0 MiB of 756.0 MiB                                                      │
+│     upload rate  —                                                   downloaded  190.0 MiB, now 2.9 MiB/s                                                    │
+│   download rate  3.0 MiB/s                                          thrown away  1.0 MiB bad, 16.0 KiB redundant                                             │
+│        uploaded  5.0 GiB                                              save path  /srv/downloads/acct_a                                                       │
+│payload uploaded  4.7 GiB                                           upload limit  none of its own                                                             │
+│           peers  3                                                        added  2026-09-01 08:30 UTC (20d 5h ago)                                           │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+╰ ←/→ tab  Esc back  p/r pause/resume  l limit ────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

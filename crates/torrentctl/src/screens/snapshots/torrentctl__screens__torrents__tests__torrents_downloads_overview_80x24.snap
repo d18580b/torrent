@@ -1,0 +1,28 @@
+---
+source: crates/torrentctl/src/screens/torrents/tests.rs
+expression: screen
+---
+╭ debian-13.1.0-amd64-netinst.iso · 01a1b2c3d4e5 ──────────────────────────────╮
+│ Overview │ Files │ Trackers │ Actions                                        │
+│                                                                              │
+│        infohash  01a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4                    │
+│         profile  acct_a                                                      │
+│        download  ↓ downloading                                               │
+│        progress  25.0%                                                       │
+│     upload rate  —                                                           │
+│   download rate  3.0 MiB/s                                                   │
+│        uploaded  5.0 GiB                                                     │
+│payload uploaded  4.7 GiB                                                     │
+│           peers  3                                                           │
+│                                                                              │
+│         session                                                              │
+│            name  debian-13.1.0-amd64-netinst.iso                             │
+│            size  756.0 MiB                                                   │
+│          wanted  189.0 MiB of 756.0 MiB                                      │
+│      downloaded  190.0 MiB, now 2.9 MiB/s                                    │
+│     thrown away  1.0 MiB bad, 16.0 KiB redundant                             │
+│       save path  /srv/downloads/acct_a                                       │
+│    upload limit  none of its own                                             │
+│           added  2026-09-01 08:30 UTC (20d 5h ago)                           │
+│                                                                              │
+╰ ←/→ tab  Esc back  p/r pause/resume  l limit ────────────────────────────────╯

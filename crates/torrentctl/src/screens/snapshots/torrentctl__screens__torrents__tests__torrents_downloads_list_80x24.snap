@@ -1,0 +1,28 @@
+---
+source: crates/torrentctl/src/screens/torrents/tests.rs
+expression: screen
+---
+╭ torrents ────────────────────────────────────────────────────────────────────╮
+│6 shown · 6 loaded · all loaded   profile all  phase all                      │
+│  state         infohash     profile      done       ↑ rate       ↓ rate peers│
+│› ↓ downloading 01a1b2c3d4e5 acct_a        25%            —    3.0 MiB/s     3│
+│  ✖ stopped     02a1b2c3d4e5 acct_a        25%            —            —     6│
+│  ‖ awaiting_se 03a1b2c3d4e5 acct_a        25%            —            —     9│
+│  ◐ awaiting_me 04a1b2c3d4e5 acct_a        25%            —            —    12│
+│  ✖ incomplete  05a1b2c3d4e5 acct_a       100%            —            —    15│
+│  ● seeding     06a1b2c3d4e5 acct_a       100%    9.0 MiB/s            —    18│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯

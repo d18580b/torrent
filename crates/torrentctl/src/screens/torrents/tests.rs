@@ -1,5 +1,7 @@
 //! The torrents screen's reducer, keys, add dialog and views.
 
+mod downloads;
+
 use serde_json::json;
 
 use super::*;
@@ -1121,7 +1123,7 @@ fn the_actions_tab_runs_the_selected_entry() {
         assert_eq!(state.detail.as_ref().unwrap().tab, detail::Tab::Actions);
         let msg = on_key(&state, testing::key(KeyCode::Enter)).unwrap();
         assert_eq!(update(&mut state, msg, ctx).len(), 1, "pause");
-        for _ in 0..4 {
+        for _ in 0..5 {
             update(&mut state, Msg::Move(Motion::Down), ctx);
         }
         update(&mut state, Msg::RunEntry, ctx);
@@ -1201,6 +1203,8 @@ fn the_add_dialog_checks_its_fields() {
             Some("acct_a")
         );
 
+        update(&mut state, Msg::AddKey(testing::key(KeyCode::Down)), ctx);
+        assert_eq!(state.add.as_ref().unwrap().focus, add::Field::Download);
         update(&mut state, Msg::AddKey(testing::key(KeyCode::Down)), ctx);
         keys(&mut state, ctx, "relative/dir");
         update(&mut state, Msg::AddKey(testing::key(KeyCode::Enter)), ctx);
@@ -1412,6 +1416,7 @@ fn a_local_torrent_over_64_mib_is_refused_before_sending() {
         .unwrap();
     let request = add::Request {
         profile: "acct_a".into(),
+        download: add::Download::No,
         save_path: None,
         source: add::Source::LocalFile(path),
     };
