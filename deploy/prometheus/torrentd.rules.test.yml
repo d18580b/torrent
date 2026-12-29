@@ -1695,7 +1695,7 @@ tests:
               severity: critical
               profile_id: acct_a
             exp_annotations:
-              summary: "A torrent in profile acct_a was out of upload mode, or carried a flag that lifts it, without being a download; the daemon put it back, and the journal names it"
+              summary: "In profile acct_a, a torrent that is no download was out of upload mode, or a torrent carried a flag that can lift it; the daemon put it back, and the journal names it"
       - eval_time: 30m
         alertname: TorrentdUploadModeReasserted
         exp_alerts: []
@@ -1716,7 +1716,7 @@ tests:
               severity: critical
               profile_id: acct_a
             exp_annotations:
-              summary: "A torrent in profile acct_a was out of upload mode, or carried a flag that lifts it, without being a download; the daemon put it back, and the journal names it"
+              summary: "In profile acct_a, a torrent that is no download was out of upload mode, or a torrent carried a flag that can lift it; the daemon put it back, and the journal names it"
 
   # The disk is unmounted at 5m and back at 20m. The downloads it stopped are
   # its own alert's to report, not TorrentdDownloadsStopped's.

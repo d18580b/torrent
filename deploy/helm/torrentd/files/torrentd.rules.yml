@@ -528,7 +528,7 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "A torrent in profile {{ $labels.profile_id }} was out of upload mode, or carried a flag that lifts it, without being a download; the daemon put it back, and the journal names it"
+          summary: "In profile {{ $labels.profile_id }}, a torrent that is no download was out of upload mode, or a torrent carried a flag that can lift it; the daemon put it back, and the journal names it"
 
       - alert: TorrentdDownloadDirMissing
         expr: torrentd_download_dir_held{reason="dir_missing"} == 1
