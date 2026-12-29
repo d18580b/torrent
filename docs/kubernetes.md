@@ -105,7 +105,8 @@ StatefulSet's `volumeClaimTemplates` (`persistence.*`).
 ### Storage: payload volumes
 
 `payloadVolumes` in the values: each an `existingClaim` or a `hostPath`,
-holding `default_save_path` and any `[pool] roots`.
+holding `default_save_path`, any `[pool] roots`, and any profile's
+`download_dir`, which needs more ([below](#storage-download-volumes)).
 
 - **Required:**
   - Readable by uid 1000, and writable by it where it holds
@@ -128,6 +129,46 @@ holding `default_save_path` and any `[pool] roots`.
 - **Read-only use** (`allow_mutations = false`, the default) works on any
   filesystem: a library on a read-only NFS claim is scanned, matched and
   seeded from.
+
+### Storage: download volumes
+
+The daemon is seed-only unless a profile names a `download_dir`, and then only
+a torrent added with `"download": true` downloads; an adopted one never does
+([running.md §5](running.md#what-a-profile-is-refused-for) describes the three
+keys). A deployment with no `download_dir` needs nothing here.
+
+- **Required:**
+  - The `download_dir` at or under a `payloadVolumes` mountPath. The image root
+    is read-only, and the chart does not check this key as it does
+    `default_save_path`: elsewhere the directory counts as missing, and the
+    profile seeds but does not download.
+  - Apart from `default_save_path` (`/data/torrents` unless you set it), every
+    pool root, the state volume, and every other profile's `download_dir`. The
+    boot refuses an overlap, seen through mounts too, so nested `hostPath`
+    entries do not get round it. Sibling directories of one volume are fine.
+  - **Permissions:** readable and writable by uid or gid 1000, the daemon's.
+    On a claim whose driver applies `fsGroup`, the chart's
+    `fsGroup: 1000` sees to that. On a `hostPath`, or a volume type that
+    ignores `fsGroup` (NFS among them), do it yourself:
+    `install -d -o 1000 -g 1000 DIR` on the node or the server.
+  - **The mount marker:** an empty regular file named
+    `.torrentd-download-dir` in each `download_dir`, which you create once and
+    the daemon never does. The profile downloads only while it is there
+    ([Values: a profile that downloads](#values-a-profile-that-downloads) has
+    the commands).
+  - More free space than `download_free_space_reserve`, 5 GiB by default. With
+    less, downloads stop as `disk_error`, so a claim of 5Gi or less never
+    downloads until you lower the reserve. The figure is the filesystem's: a
+    provisioner that makes claims directories of the node's disk (k3s's
+    local-path) shows the whole disk's free space, whatever the claim's size.
+- **`hostPath`:** the marker matters most here. A node whose disk is not
+  mounted gives the pod the empty mount point, on the node's root disk; with no
+  marker in it nothing is downloaded there. Keep that mount point owned by root
+  and not writable by uid 1000. A disk mounted after the pod started does not
+  appear in it, so mount the disk, then delete the pod.
+- **Recommended:** a volume of its own, so that a full download disk stops
+  nothing else, and the marker's alert, `TorrentdDownloadDirMissing`, from the
+  chart's `PrometheusRule`.
 
 ### Network
 
@@ -444,6 +485,57 @@ A `natpmp` profile renews its port while the pod runs, and a 60 s lease
 outlasts a gateway or tunnel silent for 29 s
 ([operations.md, *The NAT-PMP lease margin*](operations.md#the-nat-pmp-lease-margin)).
 A pod paused or starved of CPU for longer than that loses the mapping.
+
+#### Values: a profile that downloads
+
+Either set of values above with a `download_dir` on the profile that is to
+download, and a volume for it. A `vpn` profile takes the same keys, and its
+fence stops downloads as it stops seeding. Shown for the host-only one:
+
+```yaml
+config:
+  settings:
+    profile:
+      - id: public
+        network: host
+        listen_interfaces: "0.0.0.0:6881"
+        dht: true
+        download_dir: /data/downloads/public
+        download_free_space_reserve: 21474836480   # 20 GiB; the default is 5 GiB
+payloadVolumes:
+  - name: torrents
+    mountPath: /data/torrents
+    existingClaim: torrents
+  - name: downloads
+    mountPath: /data/downloads
+    existingClaim: downloads
+```
+
+The directory is one below the mountPath, so that another profile's can sit
+beside it. Create it and its marker once, in the running pod, which has the
+claim mounted and runs as uid 1000:
+
+```bash
+kubectl -n torrentd exec torrentd-0 -- mkdir -p /data/downloads/public
+kubectl -n torrentd exec torrentd-0 -- touch /data/downloads/public/.torrentd-download-dir
+```
+
+On a `hostPath`, create both on the node instead, after checking with
+`findmnt` that the disk is mounted. The daemon looks every two seconds, so a
+new directory needs no restart: `torrentd_download_dir_held{reason="dir_missing"}`
+drops to `0`, and an add with `"download": true`
+([api/README.md](api/README.md#downloading)) is accepted. Until then it
+answers `409 download-dir-unavailable`.
+
+- **None of the download keys is reloadable.** Adding a volume changes the pod,
+  so Helm replaces it; a change to the keys alone waits for
+  `kubectl -n torrentd rollout restart statefulset torrentd`.
+- **A pod that starts with the marker missing does not load the profile's
+  existing downloads.** Their records are kept: put the volume right, then
+  restart the pod.
+- **A finished download stays in `download_dir` and seeds from there.** Moving
+  it into the library is a manual step
+  ([operations.md](operations.md#moving-a-finished-download-into-the-library)).
 
 ### Observability wiring
 
