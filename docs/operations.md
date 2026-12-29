@@ -103,8 +103,8 @@ Copy the `-wal` and `-shm` files along with their databases if they are
 present. Do not delete them: a `-wal` can still hold committed data that has
 not yet been folded into its database.
 
-Neither method backs up payload, which lives under `default_save_path` and the
-`[pool] roots`. Back that up on its own terms, if at all: most of it can be
+Neither method backs up payload, which lives under `default_save_path`, the
+`[pool] roots` and each profile's `download_dir`. Back that up on its own terms, if at all: most of it can be
 re-downloaded, and what cannot is what your own backups are for.
 
 ### Retiring a torrent

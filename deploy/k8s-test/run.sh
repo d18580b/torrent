@@ -54,7 +54,8 @@
 # (values/host.yaml), and `vpn`, a WireGuard profile behind the kill switch
 # (values/vpn.yaml) whose peer is the wg-peer pod. The test peer `seed` seeds
 # to is leech.py, run here and reaching seed's peer port through `kubectl
-# port-forward`: torrentd never downloads, so it cannot be one. Fails when:
+# port-forward`: neither release's profile names a download_dir, so neither
+# daemon can be one. Fails when:
 #   - a torrentd pod's startup probe never passes, it is not Ready, it has
 #     restarted, or its liveness or readiness probe has failed;
 #   - a scrape of /metrics from the monitoring namespace with the metrics

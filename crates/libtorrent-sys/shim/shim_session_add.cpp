@@ -557,11 +557,12 @@ namespace {
 
 // Drop every web seed the params would give the torrent: a .torrent's
 // `url-list` and `httpseeds`, a magnet's `ws=`, a resume file's `url-list` and
-// `httpseeds`. A seeding-only daemon downloads nothing from them, yet
+// `httpseeds`. A torrent in upload mode downloads nothing from them, yet
 // libtorrent resolves a web seed's host on every retry while the torrent is
 // not finished — before upload mode refuses the connection — and that lookup
 // is a name under none of the profile's `allowed_tracker_domains`, so it
-// leaves by the host's resolver rather than the profile's tunnel.
+// leaves by the host's resolver rather than the profile's tunnel. An opted-in
+// download's lookup would leave the same way, so it has only its peers.
 // `override_web_seeds` keeps torrent::torrent() from reloading the metadata's
 // own list. Applied after any flags assignment, which would otherwise reset it.
 void drop_web_seeds(lt::add_torrent_params& atp)

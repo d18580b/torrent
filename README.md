@@ -17,9 +17,16 @@ which torrents point at data that moved or vanished.
       (`mise run bench -- pool-scan`, `pool-match`, `pool-adopt-preview` on
       an 8-core desktop over NVMe; CI holds a tenth of that size to
       `crates/torrentd-bench/budgets.toml`)
-- [x] **Never downloads payload.** Every add carries libtorrent's `upload_mode`
-      — "will not make any piece requests" — so the guarantee survives magnets,
-      hash failures and rechecks. Magnet *metadata* still arrives.
+- [x] **Seed-only unless a profile opts in.** Every torrent not added to
+      download carries libtorrent's `upload_mode` — "will not make any piece
+      requests" — so the guarantee survives magnets, hash failures and
+      rechecks. Magnet *metadata* still arrives. A torrent adopted from the
+      pool never downloads, in any profile.
+- [x] **Downloads, per profile**, into the `download_dir` the profile names and
+      nowhere else, and only a torrent added with `"download": true`. Once
+      complete it only seeds. A marker file you create in the directory keeps
+      an unmounted disk from being filled in its place
+      ([docs/running.md §5](docs/running.md#5-configuration))
 - [x] **Moves and deletes files inside the directories you give it**, planned,
       journaled and re-checked at apply time. Off unless you turn it on.
 - [x] **Profiles**: one libtorrent session each, with its own network posture,
@@ -39,9 +46,6 @@ which torrents point at data that moved or vanished.
       the API document: torrents, profiles, the pool and its plans, updated live
 - [x] **A Grafana dashboard and Prometheus alert rules** shipped in `deploy/`,
       each alert with a `promtool` fixture
-- [ ] **Downloading torrents.** Deliberately absent today; every piece of the
-      machinery exists except the policy, and enabling it is a decision about
-      what this daemon is, not a missing feature
 - [ ] **A web client.** Deferred ([#40](https://github.com/d18580b/torrent/issues/40))
 - [ ] **Sequential streaming, RSS, torrent creation, auto-discovery,
       multi-instance coordination.** Not planned. You tell it what to load.
@@ -274,7 +278,8 @@ heading in [`docs/api/problems.md`](docs/api/problems.md).
 managed roots, with a 64 MiB cap, no
 symlink followed at the last component, and errors that do not disclose
 whether a path exists. `save_path` must be inside `default_save_path` or a
-managed root, so an add cannot point libtorrent at any other directory the
+managed root, or, for a torrent added to download, inside its profile's
+`download_dir`, so an add cannot point libtorrent at any other directory the
 daemon can write. Either path is refused outright if it carries a `..`
 component or a leading `.`, and containment is judged with symlinks resolved.
 

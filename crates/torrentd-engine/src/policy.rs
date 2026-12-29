@@ -12,11 +12,13 @@ use libtorrent_safe::TrackerVerdict;
 
 use crate::profile::ProfileConfig;
 
-/// Flags carried by every add, on every path, in every mode.
+/// Flags carried by every add without the download opt-in, on every path, in
+/// every mode. An opted-in add ([`crate::downloads`]) starts from the same
+/// builders, and its own rules decide when it leaves upload mode.
 ///
-/// `UPLOAD_MODE` is the enforcement behind "torrentd never downloads payload".
-/// It is not decoration on top of `SEED_MODE`, because `SEED_MODE` does not
-/// hold:
+/// `UPLOAD_MODE` is the enforcement behind "a torrent not added with
+/// `download` never downloads payload". It is not decoration on top of
+/// `SEED_MODE`, because `SEED_MODE` does not hold:
 ///
 /// * libtorrent documents it as **a no-op for a torrent added without
 ///   metadata**, so a magnet add is not covered by it at all, and it cannot be
@@ -30,8 +32,8 @@ use crate::profile::ProfileConfig;
 /// data can carry it: a `.fastresume` written by qBittorrent or Deluge has
 /// `auto_managed=1`, and libtorrent then lifts upload mode after
 /// `optimistic_disk_retry`. So [`forbidden`] is cleared on every path that
-/// starts from resume data, and the shim clears it, and sets `UPLOAD_MODE`,
-/// on every add whatever the caller passes.
+/// starts from resume data, and the shim clears it on every add, and sets
+/// `UPLOAD_MODE` on every one without the opt-in, whatever the caller passes.
 ///
 /// Magnet *metadata* is not a piece request, so metadata still arrives: the
 /// daemon can still learn what a magnet describes, which is the one thing it

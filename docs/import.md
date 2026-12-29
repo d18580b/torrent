@@ -261,8 +261,9 @@ Before trusting the counts:
   and it hides payload.
 - **`partial` or `missing` you did not expect.** Payload outside every root,
   a file renamed in the old client (Deluge, Transmission, rTorrent), or a
-  torrent the old client never finished. torrentd never downloads, so a
-  `partial` torrent is not adopted.
+  torrent the old client never finished. An adopted torrent never downloads,
+  not even in a profile with a `download_dir`, so a `partial` one is not
+  adopted.
 - **Symlinks under a root.** The scan does not follow them, so nothing a
   symlink points at is indexed, whether a file or a directory, and a torrent
   over it reads `partial` or `missing`. Each one counts in `errors`, as
@@ -479,7 +480,7 @@ which case it is that error's message:
 | Reason starts with | Meaning | What to do |
 | --- | --- | --- |
 | `already adopted` | The index records it adopted | It is in a session already, or left one since the last scan (a daemon rescan, `POST /v1/pool/scan`, demotes an adopted torrent no session holds and that neither the assignment registry nor the verify queue gives to a profile; the CLI `pool scan` runs without a session and keeps every `adopted` verdict). To move it to another profile, `DELETE /v1/torrents/{infohash}` without `delete_files` first, which resets the entry ([Retiring a torrent](operations.md#retiring-a-torrent)). If that `DELETE` answered while a scan held the index and the daemon stopped before the scan ended, the reset was lost; `DELETE` now answers `404`, and the next daemon start clears it instead, logging `the pool index named an owner for this torrent that no registry assignment, session or verify-queue item backs` |
-| `payload is incomplete` | `partial` | Put the missing files under a root and rescan. torrentd will not download them |
+| `payload is incomplete` | `partial` | Put the missing files under a root and rescan. An adopted torrent never downloads, so torrentd does not fetch them |
 | `no payload found under any managed root` | `missing` | Add the root it lives under, or move it under one, and rescan |
 | `another torrent claims some of the same files` | `overlap` | Remove one of the two `.torrent` files from the library, rescan |
 | `payload could not be checked for changes since the scan` | The drift check before the adopt (§4) found its root unreadable or unmounted, a disk under the root unmounted, or a file it could not stat; the log names which | Mount the disk or fix the permission, then adopt again |

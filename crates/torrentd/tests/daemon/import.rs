@@ -50,8 +50,8 @@ fn post_within(addr: &str, path: &str, body: &str, timeout: Duration) -> (u16, S
 /// queue's checks only, so it ends at the verified torrents' number. Each
 /// adopted torrent's session holds it at the base the pool matched, and the
 /// resume data libtorrent writes at the graceful stop records it in upload
-/// mode — the daemon never downloads — and in seed mode for the fast path
-/// alone.
+/// mode — an adopted torrent never downloads — and in seed mode for the fast
+/// path alone.
 #[test]
 #[ignore = "spawns the real daemon + libtorrent; run with --ignored"]
 fn a_bt_backup_directory_imports_fast_path_and_verify_mixed() {

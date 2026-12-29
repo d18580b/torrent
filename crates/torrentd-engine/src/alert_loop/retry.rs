@@ -86,8 +86,9 @@ pub(super) fn execute_due_retries(
         // request that fails (vendor/libtorrent/src/peer_connection.cpp,
         // `on_disk_read_complete`) rejects the request, posts the alert and
         // carries on seeding; a write failure of the disk-full / read-only
-        // kind only sets upload mode, which every torrent here already
-        // carries (`policy::no_download`); ENOMEM only disconnects the peer.
+        // kind only sets upload mode, which every torrent but an opted-in
+        // download already carries (`policy::no_download`); ENOMEM only
+        // disconnects the peer.
         // The status updates keep such a torrent in `DiskError`, and nothing
         // libtorrent reports says whether its files are readable again, so
         // the retry re-checks it. A check that fails takes the error-paused

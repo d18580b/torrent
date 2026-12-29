@@ -1950,7 +1950,10 @@ A `.torrent` added this way, or found in a profile's `torrent_dir` at boot
 with no resume file beside it, is hashed before it seeds. A payload that is
 absent, truncated or still being copied ends `incomplete`, never announced as
 complete, and stays there, since a torrent added this way never downloads. Put
-the payload in place, then `POST /v1/torrents/{infohash}/recheck`.
+the payload in place, then `POST /v1/torrents/{infohash}/recheck`. To fetch the
+payload from peers instead, the profile must name a `download_dir` (§5) and the
+add must carry `"download": true`
+([api/README.md](api/README.md#downloading)).
 
 That first check waits its turn. The daemon bounds hash checks at
 `[pool] max_concurrent_verify` (`4` without `[pool]`) at once, adoptions,
