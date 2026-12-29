@@ -237,6 +237,38 @@ async fn resume_data_filed_under_another_infohash_is_counted_and_not_loaded() {
     assert_eq!(tally.load_failures[&w.p].resume_add, 1);
 }
 
+/// Where the profile restricts its trackers, a resume file or a `.torrent`
+/// that cannot be parsed is refused by the tracker guard, before its add would
+/// refuse the same bytes, and is counted by the scan that found it. What the
+/// guard refuses for its trackers is no load failure.
+#[tokio::test]
+async fn a_file_the_tracker_guard_cannot_parse_is_counted_as_a_load_failure() {
+    let mut w = World::new(Gate::Open);
+    let mut config = (*w.profiles.config(&w.p).unwrap()).clone();
+    config.allowed_tracker_domains = vec!["tracker.example".to_owned()];
+    w.profiles = ProfileRegistry::new(vec![crate::profile_registry::ProfileEntry::new(
+        config,
+        w.engine.clone(),
+        None,
+        None,
+        0,
+    )]);
+    let (resume, torrent) = (InfoHash([8; 20]), InfoHash([9; 20]));
+    w.resume.write(&w.p, &resume, b"not bencode").unwrap();
+    w.torrents.write(&w.p, &torrent, b"not bencode").unwrap();
+
+    let tally = w.scan().await;
+    let failures = tally.load_failures[&w.p];
+    assert_eq!((failures.resume_add, failures.torrent_dir_add), (1, 1));
+    // Refused by the guard, so nothing reached the session or a claim.
+    assert!(w.engine.calls().iter().all(|c| !matches!(
+        c,
+        RecordedCall::AddTorrent(_) | RecordedCall::AddTorrentDownload(_)
+    )));
+    assert_eq!(w.registry.lookup(&resume), None);
+    assert_eq!(w.registry.lookup(&torrent), None);
+}
+
 /// What the torrent directory's listing could not read is counted once,
 /// though the magnets' listing walks the same directory.
 #[tokio::test]
