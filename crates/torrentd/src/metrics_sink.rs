@@ -182,13 +182,38 @@ pub const CATALOGUE: &[Series] = catalogue! {
     "torrent_add_errors_total" Counter Profile Zero => "Adds libtorrent rejected after accepting the call.";
     "torrents_finished_total" Counter Profile Zero => "Torrents that finished downloading.";
     "upload_mode_reasserts_total" Counter Profile Zero =>
-        "Status updates that showed a torrent out of upload mode or carrying a flag that can \
-         lift it; each one re-asserts upload mode on the torrent. Any rise means the \
-         no-download invariant lapsed on a live torrent.";
+        "Status updates that showed a torrent that is no download out of upload mode, or any \
+         torrent carrying a flag that can lift it; each one puts the torrent back. A download \
+         out of upload mode to fetch its payload is not counted. Any rise means that a live \
+         torrent could take payload nobody asked it to.";
     "torrent_errors_total" Counter Profile Zero => "Torrents that entered libtorrent's error state.";
     "disk_errors_total" Counter Profile ("op": &[]) OnFirstEvent =>
         "File errors, by libtorrent operation; the torrent enters the disk-error phase.";
-    "hash_failures_total" Counter Profile Zero => "Pieces that failed their hash check.";
+    "hash_failures_total" Counter Profile Zero =>
+        "Pieces taken from peers that failed their hash check; libtorrent discards each and \
+         fetches it again. A check of the payload on disk counts none.";
+    // engine: downloads
+    "downloads" Gauge Profile ("state": torrentd_engine::downloads::DOWNLOAD_STATES) Zero =>
+        "Torrents added to download that have not completed, by what each is doing, as \
+         `download.state` in the API names it; stopped is one its disk, its directory or an \
+         error keeps from going on. Recounted every 30 seconds.";
+    "downloads_stalled" Gauge Profile Zero =>
+        "Downloads that are downloading or awaiting_metadata and have got no further for 30 \
+         minutes: no peer has what they lack, or none can be reached. None while the profile \
+         is offline. Recounted every 30 seconds.";
+    "downloads_completed_total" Counter Profile Zero =>
+        "Downloads that got every file they were to have, wrote it durably, and seed from then on.";
+    "download_dir_free_bytes" Gauge Profile Owner("live profiles with a download_dir") =>
+        "Bytes the daemon may still write to the filesystem of the profile's download_dir, as \
+         checked every 2 seconds; NaN while the directory is missing or not marked.";
+    "download_dir_reserve_bytes" Gauge Profile Owner("live profiles with a download_dir") =>
+        "The profile's download_free_space_reserve: with less free than this, its downloads stop.";
+    "download_dir_held" Gauge Profile ("reason": crate::download_dir::HELD_REASONS)
+        Owner("live profiles with a download_dir") =>
+        "1 while the state of the profile's download_dir stops its downloads, by why: \
+         dir_missing where it is missing or not marked, as when its disk is not mounted, \
+         low_space where less than the reserve is free, until a tenth more than it is. The \
+         profile goes on seeding.";
     "torrents_checked_total" Counter Profile Zero => "Forced rechecks that completed.";
     "storage_moves_total" Counter Profile Zero => "Storage moves that completed.";
     "storage_move_failures_total" Counter Profile Zero =>
@@ -296,6 +321,9 @@ pub const CATALOGUE: &[Series] = catalogue! {
     "boot_torrent_errors" Gauge Profile Owner("always") =>
         "torrent_errors_total as of the first scrape, which already holds what the boot \
          counted; fixed for the life of the process.";
+    "boot_upload_mode_reasserts" Gauge Profile Owner("always") =>
+        "upload_mode_reasserts_total as of the first scrape, which already holds what the boot \
+         counted; fixed for the life of the process.";
     "boot_resume_write_errors" Gauge Profile Owner("always") =>
         "resume_write_errors_total as of the first scrape, which already holds what the boot \
          counted; fixed for the life of the process.";
@@ -369,6 +397,12 @@ pub const CATALOGUE: &[Series] = catalogue! {
     // libtorrent session stats
     "libtorrent_net_sent_payload_bytes_total" Counter Profile OnFirstEvent => "libtorrent net.sent_payload_bytes.";
     "libtorrent_net_sent_bytes_total" Counter Profile OnFirstEvent => "libtorrent net.sent_bytes.";
+    "libtorrent_net_recv_payload_bytes_total" Counter Profile OnFirstEvent =>
+        "libtorrent net.recv_payload_bytes: payload taken from peers.";
+    "libtorrent_net_recv_failed_bytes_total" Counter Profile OnFirstEvent =>
+        "libtorrent net.recv_failed_bytes: payload thrown away because its piece failed its hash check.";
+    "libtorrent_net_recv_redundant_bytes_total" Counter Profile OnFirstEvent =>
+        "libtorrent net.recv_redundant_bytes: payload thrown away because it was there already.";
     "libtorrent_peers_connected" Gauge Profile OnFirstEvent => "libtorrent peer.num_peers_connected.";
     "libtorrent_peers_up_unchoked" Gauge Profile OnFirstEvent => "libtorrent peer.num_peers_up_unchoked.";
     "libtorrent_disk_queued_jobs" Gauge Profile OnFirstEvent => "libtorrent disk.queued_disk_jobs.";
@@ -690,7 +724,8 @@ pub struct BootCount {
 /// alert loop starts before the first scrape and counts overflows, alerts it
 /// could not translate, and session alerts from the scans' backlog, and the stores and their
 /// directory fsyncs are written by both. The same backlog holds the adds
-/// libtorrent rejected, the torrents that entered its error state, the file
+/// libtorrent rejected, the torrents that entered its error state, those
+/// their first status showed out of upload mode, the file
 /// errors it raised, the resume saves it failed or could not be asked for and
 /// the resume data it produced that could not be written, and the trackers'
 /// first answers. The torrent-dir scan copies the pool library's .torrent
@@ -768,6 +803,11 @@ pub const BOOT_COUNTS: &[BootCount] = &[
     BootCount {
         counter: "torrent_errors_total",
         gauge: "boot_torrent_errors",
+        only: None,
+    },
+    BootCount {
+        counter: "upload_mode_reasserts_total",
+        gauge: "boot_upload_mode_reasserts",
         only: None,
     },
     BootCount {

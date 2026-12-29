@@ -191,7 +191,13 @@ pub(super) fn run_shutdown(
     // batch is a handful of flushes.
     resume.flush();
     torrents.flush();
-    crate::downloads::settle_completed(source.as_ref(), state, resume.as_ref(), torrents.as_ref());
+    crate::downloads::settle_completed(
+        source.as_ref(),
+        state,
+        resume.as_ref(),
+        torrents.as_ref(),
+        metrics.as_ref(),
+    );
 
     let outstanding = state.pending_resume_count();
     if outstanding > 0 {

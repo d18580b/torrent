@@ -922,7 +922,8 @@ pub async fn boot(
         .iter()
         .any(|e| e.config.downloads.is_some())
     {
-        let unanswered = crate::download_dir::open_at_boot(&profile_registry, &state).await;
+        let unanswered =
+            crate::download_dir::open_at_boot(&profile_registry, &state, &*metrics).await;
         boot_progress.advance();
         spawn_supervised(
             "download_dir_monitor",
@@ -930,6 +931,7 @@ pub async fn boot(
             crate::download_dir::run(
                 profile_registry.clone(),
                 state.clone(),
+                metrics.clone(),
                 fencing.subscribe(),
                 unanswered,
             ),

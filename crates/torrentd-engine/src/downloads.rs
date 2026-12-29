@@ -50,6 +50,7 @@
 //! profile that has none, or whose download directory is missing.
 
 mod gate;
+mod watch;
 
 use std::sync::OnceLock;
 
@@ -67,11 +68,16 @@ use thiserror::Error;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
+pub use watch::Doing;
+pub(crate) use watch::Watch;
+pub use watch::DOWNLOAD_STATES;
+pub use watch::STALLED_AFTER;
 
 use crate::engine::EngineError;
 use crate::engine::TorrentEngine;
 use crate::handlers::metadata::file_priorities;
 use crate::handlers::HandlerCtx;
+use crate::metrics::MetricsSink;
 use crate::profile::ProfileId;
 use crate::resume_store::Payload;
 use crate::resume_store::ResumeStore;
@@ -991,12 +997,13 @@ fn settle_choice(
 
 /// Record every started download whose choice of files has reached the disk
 /// ([`settle_choice`]), and end every completed one whose resume data has:
-/// remove its record, then its opt-in. Nothing opts it in again.
+/// remove its record, then its opt-in, and count it. Nothing opts it in again.
 pub(crate) fn settle_completed(
     source: &dyn AlertSource,
     state: &StateMap,
     resume: &dyn ResumeStore,
     torrents: &dyn TorrentStore,
+    metrics: &dyn MetricsSink,
 ) {
     for d in state.downloads() {
         settle_choice(&d, state, resume, torrents);
@@ -1028,6 +1035,10 @@ pub(crate) fn settle_completed(
         }
         state.forget_download(&h.infohash);
         end_opt_in(engine.as_ref(), h);
+        metrics.inc_counter(
+            "downloads_completed_total",
+            &[("profile_id", profile.as_str())],
+        );
         info!(
             target: "torrentd_engine::downloads",
             profile_id = %profile,

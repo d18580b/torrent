@@ -471,6 +471,14 @@ fn a_download_runs_only_while_its_download_dir_holds_the_marker() {
         std::fs::write(torrents.join(format!("{ih}.{ext}")), bytes).unwrap();
     }
     let up = || metric(addr, "torrentd_task_up{task=\"download_dir_monitor\"}");
+    let held = |reason: &str| {
+        let labels = format!("profile_id=\"{PROFILE}\",reason=\"{reason}\"");
+        metric(addr, &format!("torrentd_download_dir_held{{{labels}}}"))
+    };
+    let free = || {
+        let series = format!("torrentd_download_dir_free_bytes{{profile_id=\"{PROFILE}\"}}");
+        metric(addr, &series)
+    };
 
     let log = DaemonLog::new(p);
     let daemon = Running(
@@ -485,6 +493,11 @@ fn a_download_runs_only_while_its_download_dir_holds_the_marker() {
     wait_healthy(addr);
     assert_eq!(torrent_phase(addr, &ih), None, "not loaded");
     assert_eq!(up(), 1.0);
+    assert_eq!((held("dir_missing"), held("low_space")), (1.0, 0.0));
+    assert!(
+        free().is_nan(),
+        "nothing is known of a disk that is not there"
+    );
     let said = std::fs::read_to_string(&log.0).unwrap();
     assert!(
         said.contains("is not the directory marked for it")
@@ -519,9 +532,12 @@ fn a_download_runs_only_while_its_download_dir_holds_the_marker() {
         });
     };
     told("its downloads may run", 1);
+    assert_eq!((held("dir_missing"), held("low_space")), (0.0, 0.0));
+    assert!(free() > 0.0);
     std::fs::remove_file(&marker).unwrap();
     // Once by the first boot, and now.
     told("is not the directory marked for it", 2);
+    assert_eq!(held("dir_missing"), 1.0);
     std::fs::write(&marker, b"").unwrap();
     told("its downloads may run", 2);
     assert!(torrent_phase(addr, &ih).is_some(), "still loaded");

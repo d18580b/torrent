@@ -499,6 +499,7 @@ fn the_first_render_exports_what_the_boot_counted_and_later_ones_leave_it() {
     sink.export_dir_fsync_errors(fsyncs);
     sink.inc_counter("torrent_add_errors_total", &p);
     sink.add_counter("torrent_errors_total", 3, &p);
+    sink.add_counter("upload_mode_reasserts_total", 6, &p);
     sink.add_counter("resume_write_errors_total", 2, &p);
     let tracker = |k| [("profile_id", "a"), ("kind", k)];
     sink.add_counter("tracker_alerts_total", 4, &tracker("warning"));
@@ -573,6 +574,8 @@ fn the_first_render_exports_what_the_boot_counted_and_later_ones_leave_it() {
         ("boot_torrent_add_errors", b.to_string(), "0"),
         ("boot_torrent_errors", a.to_string(), "3"),
         ("boot_torrent_errors", b.to_string(), "0"),
+        ("boot_upload_mode_reasserts", a.to_string(), "6"),
+        ("boot_upload_mode_reasserts", b.to_string(), "0"),
         ("boot_resume_write_errors", a.to_string(), "2"),
         ("boot_resume_write_errors", b.to_string(), "0"),
         ("boot_tracker_alerts", session("a", "warning"), "4"),

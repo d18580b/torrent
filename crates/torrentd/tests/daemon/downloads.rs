@@ -198,6 +198,23 @@ fn a_magnet_downloads_the_files_chosen_and_is_removed_with_them_alone() {
         "{totals}"
     );
 
+    // It took its payload out of upload mode, and that is no breach.
+    let series = |name: &str| {
+        metric(
+            addr,
+            &format!("torrentd_{name}{{profile_id=\"{PROFILE}\"}}"),
+        )
+    };
+    assert_eq!(series("downloads_completed_total"), 1.0);
+    assert_eq!(series("upload_mode_reasserts_total"), 0.0);
+    assert_eq!(series("boot_upload_mode_reasserts"), 0.0);
+    // Its completion came with the session's statistics, so these are there.
+    let (_, text) = http(addr, "GET", "/metrics", None);
+    for what in ["payload", "failed", "redundant"] {
+        let name = format!("torrentd_libtorrent_net_recv_{what}_bytes_total{{");
+        assert!(text.contains(&name), "{name}: {text}");
+    }
+
     let theirs = downloads.join("theirs");
     std::fs::write(&theirs, b"theirs").unwrap();
     let query = format!("{one}?delete_files=true&confirm={ih}");
