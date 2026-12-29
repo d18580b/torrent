@@ -213,7 +213,7 @@ cannot find for itself (mise.toml's mutants section says why). Results land in
 | `mise run mutants <crate> [--file <glob>]... [-- <flags>]` | one crate, or the files in it each `--file` glob matches; flags after `--` go to cargo-mutants (`-- --list`, `-- --iterate`) |
 | `mise run mutants-diff [base]` | the Rust lines changed since `base` (default `origin/master`), uncommitted edits included |
 | `mise run mutants-shard <k/n>` | shard `k` (from 0) of `n` of every mutant in the workspace, less the suites' files |
-| `mise run mutants-suite <suite> [-- <flags>]` | the files one ignored suite constrains, with its ignored tests included: `lifecycle`, `daemon`, `torrentctl`, `netns` or `tunnel`, each needing what its `test-` task needs (`tunnel` needs what `test-netns` needs) |
+| `mise run mutants-suite <suite> [-- <flags>]` | the files one ignored suite constrains, with its ignored tests included: `lifecycle`, `daemon`, `torrentctl`, `netns`, `tunnel` or `fault-injection`, each needing what its `test-` task needs (`tunnel` needs what `test-netns` needs) |
 
 The files `mutants-suite` covers (mise.toml's `TORRENTD_MUTANTS_*` lists) are left
 out of `mutants-diff` and `mutants-shard`, whose runs cannot reach their decisive
@@ -221,7 +221,7 @@ tests. In the `Mutants` workflow a missed mutant never fails a check, and an
 unfinished nightly run always does: on a pull request it runs `mutants-diff`
 against the base for as many mutants as fit in 12 minutes, inside a 28-minute job
 that always ends green (a native-cache miss skips the run rather than fetching the
-submodules), and nightly it runs `mutants-shard` in 40 shards and `mutants-suite`
+submodules), and nightly it runs `mutants-shard` in 80 shards and `mutants-suite`
 beside them, each of which fails if it times out or cargo-mutants stops part-way.
 Each job uploads its `mutants.out` as an artifact, and each nightly one lists its
 survivors in its summary.

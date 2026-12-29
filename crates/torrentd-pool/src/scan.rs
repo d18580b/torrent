@@ -620,6 +620,50 @@ pub(crate) fn permissions_do_not_bind(case: &str) {
     eprintln!("skipped: permissions do not bind for this user, so {case} cannot be built");
 }
 
+/// The message of each event at `level` that `f` logs on this thread.
+///
+/// Two dispatchers live while it runs, so that a callsite another test's
+/// thread reaches first is not cached as wanted by nobody (torrentd-engine's
+/// `testing::with_subscriber` says how).
+#[cfg(test)]
+pub(crate) fn logged(level: tracing::Level, f: impl FnOnce()) -> Vec<String> {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    struct Messages(tracing::Level, Arc<Mutex<Vec<String>>>);
+    struct Message<'a>(&'a mut Vec<String>);
+    impl tracing::field::Visit for Message<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.push(format!("{value:?}"));
+            }
+        }
+    }
+    impl tracing::Subscriber for Messages {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == self.0 {
+                event.record(&mut Message(&mut self.1.lock().unwrap()));
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let messages = Arc::default();
+    let _pin = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    tracing::subscriber::with_default(Messages(level, Arc::clone(&messages)), f);
+    let logged = messages.lock().unwrap().clone();
+    logged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,6 +790,29 @@ mod tests {
             stats.errors_by_kind,
             std::collections::BTreeMap::from([("parse", 1)])
         );
+    }
+
+    /// A torrent leaving the index is what an operator looks for when one has
+    /// gone from the pool, so the scan that drops it says so, and only that one.
+    #[test]
+    fn a_scan_says_when_it_drops_a_torrent_from_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("a.torrent");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pad_file.torrent");
+        std::fs::copy(fixture, &torrent).unwrap();
+        let mut store = PoolStore::open_in_memory().unwrap();
+        let mut dropped = || {
+            logged(tracing::Level::INFO, || {
+                scan_library(&mut store, dir.path(), &Default::default()).unwrap();
+            })
+            .iter()
+            .filter(|m| m.contains("dropped from the index"))
+            .count()
+        };
+        assert_eq!(dropped(), 0, "indexed, and nothing dropped");
+        std::fs::remove_file(&torrent).unwrap();
+        assert_eq!(dropped(), 1);
+        assert_eq!(dropped(), 0, "already gone");
     }
 
     /// `is_unlistable` relies on walkdir yielding a directory it cannot list

@@ -117,11 +117,14 @@ RUSTFLAGS = "-D warnings"
 # - torrentctl: the generated client, against a real daemon.
 # - netns: the kill switch and WireGuard, against a real kernel.
 # - tunnel: routes and preflight, whose callers run over a real tunnel.
+# - fault-injection: the alert drill's faults, which only a build with that
+#   feature compiles, so in any other every mutant of them survives unbuilt.
 TORRENTD_MUTANTS_LIFECYCLE = "crates/libtorrent-safe/src/*.rs crates/torrentd-engine/src/real.rs"
 TORRENTD_MUTANTS_DAEMON = "crates/torrentd/src/main.rs crates/torrentd/src/signals.rs crates/torrentd/src/startup/mod.rs"
 TORRENTD_MUTANTS_TORRENTCTL = "crates/torrentctl/src/api.rs crates/torrentctl/src/main.rs"
 TORRENTD_MUTANTS_NETNS = "crates/torrentd/src/vpn/killswitch.rs crates/torrentd/src/vpn/wireguard.rs"
 TORRENTD_MUTANTS_TUNNEL = "crates/torrentd/src/vpn/preflight.rs crates/torrentd/src/vpn/route.rs"
+TORRENTD_MUTANTS_FAULT_INJECTION = "crates/torrentd/src/http/fault_injection.rs"
 
 # The fuzz crate is a workspace of its own (Cargo.toml excludes it), so it is
 # formatted by its own manifest.
@@ -951,7 +954,7 @@ fi
 set -f
 set --
 for f in $TORRENTD_MUTANTS_LIFECYCLE $TORRENTD_MUTANTS_DAEMON $TORRENTD_MUTANTS_TORRENTCTL \
-  $TORRENTD_MUTANTS_NETNS $TORRENTD_MUTANTS_TUNNEL; do
+  $TORRENTD_MUTANTS_NETNS $TORRENTD_MUTANTS_TUNNEL $TORRENTD_MUTANTS_FAULT_INJECTION; do
   set -- "$@" --exclude "$f"
 done
 # The pull-request job gives this 12 minutes, so a mutant that hangs the
@@ -969,14 +972,14 @@ mise run mutants-run -- --workspace --in-diff "$PWD/target/mutants.diff" \
 [tasks.mutants-shard]
 description = "One shard (k/n, k from 0) of cargo-mutants over the whole workspace, less the suites' files"
 usage = '''
-arg "<shard>" help="k/n: shard k, counted from 0, of n, e.g. 0/40"
+arg "<shard>" help="k/n: shard k, counted from 0, of n, e.g. 0/80"
 '''
 run = '''
 set -eu
 set -f
 set --
 for f in $TORRENTD_MUTANTS_LIFECYCLE $TORRENTD_MUTANTS_DAEMON $TORRENTD_MUTANTS_TORRENTCTL \
-  $TORRENTD_MUTANTS_NETNS $TORRENTD_MUTANTS_TUNNEL; do
+  $TORRENTD_MUTANTS_NETNS $TORRENTD_MUTANTS_TUNNEL $TORRENTD_MUTANTS_FAULT_INJECTION; do
   set -- "$@" --exclude "$f"
 done
 status=0
@@ -996,7 +999,7 @@ mise run mutants-verdict "$status"
 description = "cargo-mutants over the files one ignored suite constrains, with that suite's tests"
 usage = '''
 arg "<suite>" help="The suite" {
-  choices "lifecycle" "daemon" "torrentctl" "netns" "tunnel"
+  choices "lifecycle" "daemon" "torrentctl" "netns" "tunnel" "fault-injection"
 }
 arg "[flags]" var=#true required=#false help="Further cargo-mutants flags, after --, e.g. --shard 0/2"
 '''
@@ -1053,6 +1056,12 @@ case "$usage_suite" in
     # The mutants build in a copy of the tree, which has no target/.
     mise run netns-tools
     export TORRENTD_NETNS_TOOLS="$PWD/target/netns-tools/bin"
+    ;;
+  fault-injection)
+    files=$TORRENTD_MUTANTS_FAULT_INJECTION
+    set -- "$@" --test-package torrentd --features fault-injection
+    cargo_args='--bin torrentd'
+    test_args='http::'
     ;;
 esac
 for f in $files; do

@@ -657,10 +657,14 @@ pub const CATALOGUE: &[Series] = catalogue! {
 /// The commit this binary was built from, as `build_info`'s `revision`:
 /// `TORRENTD_REVISION` in the build's environment, `unknown` where that was
 /// unset or empty.
-pub const BUILD_REVISION: &str = match option_env!("TORRENTD_REVISION") {
-    Some(revision) if !revision.is_empty() => revision,
-    _ => "unknown",
-};
+pub const BUILD_REVISION: &str = revision_or_unknown(option_env!("TORRENTD_REVISION"));
+
+const fn revision_or_unknown(built_from: Option<&'static str>) -> &'static str {
+    match built_from {
+        Some(revision) if !revision.is_empty() => revision,
+        _ => "unknown",
+    }
+}
 
 /// The cargo features beyond the default this binary was built with, as
 /// `build_info`'s `features`: comma-separated, and empty for every build but

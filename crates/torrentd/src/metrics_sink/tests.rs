@@ -1,5 +1,7 @@
 //! The catalogue against its readers, and what the sink exports.
 
+mod process_values;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 

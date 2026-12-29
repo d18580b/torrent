@@ -631,12 +631,24 @@ pub struct MemoryTorrentStore {
     trackers: DashMap<(ProfileId, InfoHash), Vec<Vec<String>>>,
     /// Each recorded download.
     downloads: DashMap<(ProfileId, InfoHash), DownloadRecord>,
+    unreadable: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl MemoryTorrentStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many entries of its directory every listing says it could not
+    /// read, from now on.
+    pub fn set_unreadable(&self, n: u64) {
+        self.unreadable
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn unreadable(&self) -> u64 {
+        self.unreadable.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn len(&self) -> usize {
@@ -657,7 +669,7 @@ impl TorrentStore for MemoryTorrentStore {
                 .filter(|e| e.key().0 == *profile)
                 .map(|e| (e.key().1, e.value().clone()))
                 .collect(),
-            unreadable: 0,
+            unreadable: self.unreadable(),
         })
     }
 
@@ -669,7 +681,7 @@ impl TorrentStore for MemoryTorrentStore {
                 .filter(|e| e.key().0 == *profile)
                 .map(|e| e.key().1)
                 .collect(),
-            unreadable: 0,
+            unreadable: self.unreadable(),
         })
     }
 
@@ -846,7 +858,7 @@ impl TorrentStore for MemoryTorrentStore {
                 .filter(|e| e.key().0 == *profile)
                 .map(|e| e.key().1)
                 .collect(),
-            unreadable: 0,
+            unreadable: self.unreadable(),
         })
     }
 }
@@ -1158,6 +1170,17 @@ mod tests {
             .exists());
         assert!(store.load_all(&ProfileId::new("p")).unwrap().is_empty());
         assert_eq!(store.load_all(&a).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_memory_store_reads_back_what_was_written_and_nothing_else() {
+        let store = MemoryTorrentStore::new();
+        let p = ProfileId::new("p");
+        let ih = InfoHash([0x01u8; 20]);
+        assert_eq!(store.read(&p, &ih).unwrap(), None);
+        store.write(&p, &ih, b"t").unwrap();
+        assert_eq!(store.read(&p, &ih).unwrap().as_deref(), Some(&b"t"[..]));
+        assert_eq!(store.read(&ProfileId::new("q"), &ih).unwrap(), None);
     }
 
     /// Both facts a download record holds outlast a change of the other, and

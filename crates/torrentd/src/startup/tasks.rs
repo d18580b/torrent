@@ -180,6 +180,44 @@ mod tests {
     use crate::metrics_sink::tests::daemon_sources;
     use crate::metrics_sink::tests::literal;
 
+    /// A task that panicked reads as one, not as one the shutdown stopped.
+    #[tokio::test]
+    async fn a_supervised_task_that_panics_is_logged_as_one_and_reads_down() {
+        let log = crate::tracing_init::Buf::default();
+        let (_reload, subscriber) =
+            crate::tracing_init::for_tests(crate::config::LogLevel::Info, log.clone());
+        let _guard = torrentd_engine::testing::set_subscriber(subscriber);
+        let metrics = Arc::new(PromSink::new());
+        let up = || {
+            let text = String::from_utf8(metrics.render()).unwrap();
+            text.contains("torrentd_task_up{task=\"vpn_monitor\"} 1\n")
+        };
+        for (panics, told) in [
+            (true, "background task panicked"),
+            (false, "background task stopped"),
+        ] {
+            let stop = spawn_supervised("vpn_monitor", metrics.clone(), async move {
+                if panics {
+                    panic!("down");
+                }
+                std::future::pending().await
+            });
+            assert!(up());
+            if !panics {
+                stop.abort();
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while up() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the gauge drops");
+            assert!(log.text().contains(told), "{}", log.text());
+        }
+        assert_eq!(log.text().matches("background task stopped").count(), 1);
+    }
+
     /// Every task or thread started in the daemon's source outside the
     /// supervisor (`tasks::spawn` or `tasks::spawn_in`, the `tokio::spawn`
     /// they wrap, a `JoinSet`, or a thread from `thread::spawn` or

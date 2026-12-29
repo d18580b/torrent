@@ -107,9 +107,14 @@ impl World {
 
     /// File resume data for `ih`.
     fn file_resume(&self, ih: &InfoHash) {
+        self.file_resume_naming(ih, ih);
+    }
+
+    /// File resume data under `ih` that names the torrent `named`.
+    fn file_resume_naming(&self, ih: &InfoHash, named: &InfoHash) {
         let mut data =
             b"d11:file-format22:libtorrent resume file12:file-versioni1e9:info-hash20:".to_vec();
-        data.extend_from_slice(&ih.0);
+        data.extend_from_slice(&named.0);
         data.extend_from_slice(b"e");
         self.resume.write(&self.p, ih, &data).unwrap();
     }
@@ -125,6 +130,11 @@ impl World {
 
     /// Run both scans, with `between` run between the two.
     async fn scan_with(&self, between: impl FnOnce()) -> ScanTally {
+        self.scan_over(&self.torrents, between).await
+    }
+
+    /// [`World::scan_with`] over `torrents` rather than the world's own.
+    async fn scan_over(&self, torrents: &dyn TorrentStore, between: impl FnOnce()) -> ScanTally {
         let cfg = cfg_with(self.dir.path(), &[]);
         let source = ProfileSource::new(vec![(
             self.p.clone(),
@@ -142,7 +152,7 @@ impl World {
             source: &source,
             profile_registry: &self.profiles,
             resume_store: &self.resume,
-            torrent_store: &self.torrents,
+            torrent_store: torrents,
             registry: &self.registry,
             metrics: &metrics,
             state: &self.state,
@@ -194,7 +204,80 @@ async fn every_boot_add_reads_the_recorded_intent() {
             assert_eq!(w.state.download(&w.p, h).is_some(), i % 2 == 0, "{i}");
         }
         assert!(tally.refused_downloads.is_empty());
+        assert_eq!(tally.loaded_by_profile[&w.p], w.filed.len());
     }
+}
+
+/// Each torrent the session refuses is counted under the scan that offered
+/// it, beside the ones it took.
+#[tokio::test]
+async fn an_add_the_session_refuses_is_counted_by_the_scan_that_made_it() {
+    let refuse = |w: &World| {
+        let refused = torrentd_engine::EngineError::Shutdown;
+        w.engine.inject_error("add_torrent", refused);
+    };
+    let w = World::new(Gate::Open);
+    refuse(&w);
+    let tally = w.scan_with(|| refuse(&w)).await;
+    let failures = tally.load_failures[&w.p];
+    assert_eq!((failures.resume_add, failures.torrent_dir_add), (1, 1));
+    assert_eq!(tally.loaded_by_profile[&w.p], w.filed.len() - 2);
+}
+
+/// Resume data its session would key by another infohash than the one it is
+/// filed under is not loaded, and is counted.
+#[tokio::test]
+async fn resume_data_filed_under_another_infohash_is_counted_and_not_loaded() {
+    let w = World::new(Gate::Open);
+    let (filed, named) = (InfoHash([8; 20]), InfoHash([9; 20]));
+    w.file_resume_naming(&filed, &named);
+    let tally = w.scan().await;
+    assert!(!tally.loaded.contains(&filed) && !tally.loaded.contains(&named));
+    assert_eq!(w.registry.lookup(&filed), None);
+    assert_eq!(tally.load_failures[&w.p].resume_add, 1);
+}
+
+/// Where the profile restricts its trackers, a resume file or a `.torrent`
+/// that cannot be parsed is refused by the tracker guard, before its add would
+/// refuse the same bytes, and is counted by the scan that found it. What the
+/// guard refuses for its trackers is no load failure.
+#[tokio::test]
+async fn a_file_the_tracker_guard_cannot_parse_is_counted_as_a_load_failure() {
+    let mut w = World::new(Gate::Open);
+    let mut config = (*w.profiles.config(&w.p).unwrap()).clone();
+    config.allowed_tracker_domains = vec!["tracker.example".to_owned()];
+    w.profiles = ProfileRegistry::new(vec![crate::profile_registry::ProfileEntry::new(
+        config,
+        w.engine.clone(),
+        None,
+        None,
+        0,
+    )]);
+    let (resume, torrent) = (InfoHash([8; 20]), InfoHash([9; 20]));
+    w.resume.write(&w.p, &resume, b"not bencode").unwrap();
+    w.torrents.write(&w.p, &torrent, b"not bencode").unwrap();
+
+    let tally = w.scan().await;
+    let failures = tally.load_failures[&w.p];
+    assert_eq!((failures.resume_add, failures.torrent_dir_add), (1, 1));
+    // Refused by the guard, so nothing reached the session or a claim.
+    assert!(w.engine.calls().iter().all(|c| !matches!(
+        c,
+        RecordedCall::AddTorrent(_) | RecordedCall::AddTorrentDownload(_)
+    )));
+    assert_eq!(w.registry.lookup(&resume), None);
+    assert_eq!(w.registry.lookup(&torrent), None);
+}
+
+/// What the torrent directory's listing could not read is counted once,
+/// though the magnets' listing walks the same directory.
+#[tokio::test]
+async fn entries_the_listing_could_not_read_are_counted() {
+    let w = World::new(Gate::Open);
+    let torrents = torrentd_engine::MemoryTorrentStore::new();
+    torrents.set_unreadable(2);
+    let tally = w.scan_over(&torrents, || {}).await;
+    assert_eq!(tally.load_failures[&w.p].torrent_file, 2);
 }
 
 /// Issue #827: a recorded download with nowhere to write is not loaded by any

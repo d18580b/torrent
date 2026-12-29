@@ -1223,6 +1223,58 @@ fn the_add_dialog_checks_its_fields() {
     });
 }
 
+/// The arrows choose a profile only in its field: in a text field they move
+/// the cursor, and the profile the operator chose stands.
+#[test]
+fn arrows_choose_a_profile_only_in_its_field() {
+    let mut state = loaded(1..8, None);
+    testing::with_ctx(None, |ctx| {
+        dialog(&mut state, ctx);
+        let add = state.add.as_mut().unwrap();
+        add.profile = Some("acct_a".into());
+        add.focus = add::Field::SavePath;
+        keys(&mut state, ctx, "/srv");
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Left] {
+            update(&mut state, Msg::AddKey(testing::key(code)), ctx);
+        }
+        let add = state.add.as_ref().unwrap();
+        assert_eq!(add.profile.as_deref(), Some("acct_a"));
+        assert_eq!(add.save_path.cursor(), 3);
+
+        // In its own field they step through the active ones, both ways.
+        state.add.as_mut().unwrap().focus = add::Field::Profile;
+        for want in ["acct_c", "acct_a"] {
+            update(&mut state, Msg::AddKey(testing::key(KeyCode::Left)), ctx);
+            assert_eq!(state.add.as_ref().unwrap().profile.as_deref(), Some(want));
+        }
+    });
+}
+
+/// The terminal's cursor follows what is typed, in each text field.
+#[test]
+fn the_cursor_sits_after_the_text_being_typed() {
+    let shown =
+        |state: &State| testing::cursor(100, 30, |ctx, frame, area| view(state, ctx, frame, area));
+    let mut state = loaded(1..8, None);
+    testing::with_ctx(None, |ctx| {
+        dialog(&mut state, ctx);
+        for focus in [add::Field::Source, add::Field::SavePath] {
+            state.add.as_mut().unwrap().focus = focus;
+            keys(&mut state, ctx, "abc");
+            assert_eq!(shown(&state).1, "c");
+        }
+    });
+
+    let mut state = opened(true);
+    testing::with_ctx(None, |ctx| {
+        let msg = on_key(&state, testing::key(KeyCode::Char('l'))).unwrap();
+        update(&mut state, msg, ctx);
+        let limit = state.detail.as_mut().unwrap().limit.as_mut().unwrap();
+        limit.input = Input::new("20971".into());
+    });
+    assert_eq!(shown(&state).1, "1");
+}
+
 #[test]
 fn no_active_profile_is_said_in_the_dialog() {
     let mut state = State::default();
