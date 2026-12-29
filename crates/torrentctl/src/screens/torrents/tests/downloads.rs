@@ -144,7 +144,10 @@ fn a_downloads_files_are_deleted_without_pool_mutations() {
             state.confirm,
             Some((_, Pending::Act(Action::RemoveFiles, _)))
         ));
-        assert!(screen(state, 80, 24).contains("directory's"));
+        // Its files may have been moved into the pool since.
+        let screen = screen(state, 80, 24);
+        assert!(screen.contains("download_dir"), "{screen}");
+        assert!(screen.contains("or pool"), "{screen}");
     }
 
     let mut seed = open(summary(1, "acct_a", "seeding"), 0);

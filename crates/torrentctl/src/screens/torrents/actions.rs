@@ -107,17 +107,13 @@ pub(super) fn act(state: &mut State, action: Action, ctx: &Ctx<'_>) -> Vec<Effec
             ))]
         }
         Action::RemoveFiles => {
-            let trash = if downloaded {
-                "its download directory's"
-            } else {
-                "the pool's"
-            };
             state.confirm = Some((
                 Confirm::new(
                     "Remove torrent and delete files",
                     format!(
-                        "Remove {what} and move its payload to {trash} trash? The daemon \
-                         forgets it; the files can be restored from .torrentd-trash."
+                        "Remove {what} and move its payload to the trash? The daemon forgets \
+                         it; the files can be restored from .torrentd-trash in the download_dir \
+                         or pool root they are in."
                     ),
                 )
                 .typed("delete"),
