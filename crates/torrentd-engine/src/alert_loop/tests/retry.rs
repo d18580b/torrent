@@ -72,6 +72,7 @@ fn retry_a_stopped_torrent_under(
             save_path: save_path.into(),
             flags: TorrentFlags::empty(),
         },
+        crate::downloads::Start::AtOnce,
     )
     .unwrap();
     engine.set_torrent_details(

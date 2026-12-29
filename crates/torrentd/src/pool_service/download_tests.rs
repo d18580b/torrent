@@ -144,7 +144,16 @@ pub(crate) fn download(
         flags: torrentd_engine::TorrentFlags::empty(),
     };
     let store = MemoryTorrentStore::new();
-    let h = downloads::add(engine, state, &store, profile, ih, params).unwrap();
+    let h = downloads::add(
+        engine,
+        state,
+        &store,
+        profile,
+        ih,
+        params,
+        downloads::Start::AtOnce,
+    )
+    .unwrap();
     engine.set_torrent_details(
         h,
         libtorrent_safe::TorrentDetails {

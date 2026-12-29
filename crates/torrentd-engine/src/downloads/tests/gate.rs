@@ -29,7 +29,7 @@ fn a_profile_that_does_not_download_is_refused_one() {
     let mock = MockEngine::new();
     let (state, torrents) = (StateMap::new(), MemoryTorrentStore::new());
     let (ih, params) = magnet(1);
-    let r = add(&mock, &state, &torrents, &p(), ih, params);
+    let r = add(&mock, &state, &torrents, &p(), ih, params, Start::AtOnce);
     assert!(matches!(r, Err(AddDownloadError::Off)), "{r:?}");
     assert!(!torrents.is_download(&p(), &ih).unwrap());
 
@@ -53,7 +53,15 @@ fn a_missing_directory_refuses_an_add_and_a_short_one_makes_it_wait() {
     let w = World::new();
     w.gate(Gate::Held(Hold::DirMissing));
     let (ih, params) = magnet(1);
-    let r = add(&*w.mock, &w.state, &w.torrents, &p(), ih, params);
+    let r = add(
+        &*w.mock,
+        &w.state,
+        &w.torrents,
+        &p(),
+        ih,
+        params,
+        Start::AtOnce,
+    );
     assert!(matches!(r, Err(AddDownloadError::DirMissing)), "{r:?}");
     w.torrents.record_download(&p(), &ih).unwrap();
     let (_, params) = magnet(1);

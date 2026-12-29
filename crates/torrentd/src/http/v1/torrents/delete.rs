@@ -31,8 +31,9 @@ use crate::http::v1::Torrents;
 #[derive(Schema, QueryParams)]
 pub struct DeleteTorrentQuery {
     /// Also move the payload into the trash of the managed root it lies in
-    /// (`<root>/.torrentd-trash/torrent-<infohash>-<unix seconds>/`). Needs
-    /// `[pool] allow_mutations` and `confirm`; `false` when absent.
+    /// (`<root>/.torrentd-trash/torrent-<infohash>-<unix seconds>/`), or of
+    /// its profile's `download_dir` where it lies there. Needs `confirm`, and
+    /// outside a `download_dir` `[pool] allow_mutations`; `false` when absent.
     pub delete_files: Option<bool>,
     /// With `delete_files=true`: this torrent's infohash, repeated, to confirm
     /// that its payload is the one to delete. Ignored otherwise.
@@ -43,7 +44,8 @@ pub struct DeleteTorrentQuery {
 #[derive(Debug, thiserror::Error, ApiError)]
 #[problem(base = crate::http::security::PROBLEM_BASE)]
 pub enum DeleteTorrentError {
-    /// `delete_files=true` without `[pool] allow_mutations`.
+    /// `delete_files=true` without `[pool] allow_mutations`, for a torrent
+    /// that is not in its profile's `download_dir`.
     #[error("deleting payload requires a [pool] section with `allow_mutations = true`")]
     #[problem(status = 403, title = "Mutations are disabled")]
     MutationsDisabled,
@@ -96,7 +98,8 @@ pub enum DeleteTorrentError {
     #[error(transparent)]
     #[problem(transparent)]
     ProfileUnavailable(#[from] ProfileUnavailable),
-    /// The session or a store could not complete the removal; `detail`
+    /// The session or a store could not complete the removal, or a download's
+    /// files could not all be moved to the trash; `detail`
     /// says which half and whether to retry.
     #[error(transparent)]
     #[problem(transparent)]
@@ -123,6 +126,17 @@ pub enum DeleteTorrentError {
 /// those files are what the next boot loads it from. A torrent still being
 /// added is `409 torrent-adding`; retry once it lists a phase other than
 /// `unknown`.
+///
+/// A torrent in its profile's `download_dir`, whether its download is in
+/// progress or has completed, needs no `allow_mutations` and no scan for
+/// `delete_files=true`: its files, those it has only part of included, and
+/// what libtorrent keeps beside them of skipped ones, go to
+/// `<download_dir>/.torrentd-trash/` once its session is done writing them,
+/// and the directories that leaves empty are removed. Nothing else in the
+/// directory is touched. It is refused, changing nothing, while another
+/// torrent has one of those files or cannot be compared, or one is not a plain
+/// file inside the directory. Without `delete_files` all of it stays where it
+/// is, and adding the torrent there again goes on from it.
 #[kynos::delete("/torrents/{infohash}", tag = Torrents)]
 pub async fn delete_torrent(
     _caller: Scoped<Bearer, Write>,
@@ -132,6 +146,14 @@ pub async fn delete_torrent(
 ) -> Result<NoContent, DeleteTorrentError> {
     let ih = p.infohash.get();
     let delete_files = q.delete_files.unwrap_or(false);
+    // What the daemon downloaded is its own to take away: no pool decides it.
+    let download_dir = if delete_files {
+        let s = Arc::clone(&s);
+        blocking(move || crate::download_files::in_download_dir(&s, &ih)).await
+    } else {
+        None
+    };
+    let from_pool = delete_files && download_dir.is_none();
     // Erasing payload is a pool mutation wherever it is spelled. This used to
     // reach `delete_files` with no plan, no confirmation and no overlap check
     // — a single request with a larger blast radius than everything the
@@ -141,7 +163,7 @@ pub async fn delete_torrent(
     // reason about what the payload is, which makes an unreviewable delete
     // less defensible rather than more; allowing it there would leave the
     // operation wide open on exactly the deployments with the least context.
-    if delete_files && s.pool.as_ref().is_none_or(|p| !p.allow_mutations()) {
+    if from_pool && s.pool.as_ref().is_none_or(|p| !p.allow_mutations()) {
         return Err(DeleteTorrentError::MutationsDisabled);
     }
     // One flag is too little to stand between a request and a payload: the
@@ -160,7 +182,7 @@ pub async fn delete_torrent(
     // The planner refuses to delete a file two torrents claim, and this is the
     // same deletion spelled differently: libtorrent removes every file in this
     // torrent's list, including the ones a cross-seeded torrent is serving.
-    if delete_files {
+    if from_pool {
         if let Some(pool) = s.pool.as_ref() {
             let hex = ih.to_hex();
             // Off the reader: the claims are the last committed index's, and
@@ -228,10 +250,14 @@ pub async fn delete_torrent(
             blocking(move || {
                 // Proven before the torrent leaves its session, so a refusal
                 // changes nothing and the torrent goes on seeding.
-                let payload = if delete_files {
-                    Some(payload_to_trash(&settler, &engine, &ih, st.handle)?)
-                } else {
-                    None
+                let payload = match &download_dir {
+                    _ if !delete_files => None,
+                    None => Some(Payload::Pool(payload_to_trash(
+                        &settler, &engine, &ih, st.handle,
+                    )?)),
+                    Some(dir) => Some(Payload::Download(download_to_trash(
+                        &settler, &engine, dir, &profile, st.handle,
+                    )?)),
                 };
                 // Written before the torrent leaves its session, so the
                 // delete is durable from the moment it is acted on: a crash,
@@ -283,7 +309,30 @@ pub async fn delete_torrent(
                     return report_unfinished_cleanup(&ih, resurrects);
                 };
                 let bucket = format!("torrent-{}-{}", ih.to_hex(), unix_now());
-                let outcome = crate::pool_trash::trash_torrent_payload(&payload, &bucket);
+                let outcome = match &payload {
+                    Payload::Pool(p) => crate::pool_trash::trash_torrent_payload(p, &bucket),
+                    Payload::Download(p) => {
+                        let within = crate::download_files::SETTLE;
+                        if !crate::download_files::settled(
+                            &settler.state,
+                            &profile,
+                            st.handle,
+                            within,
+                        ) {
+                            clear_assignment(&settler, &ih, &profile, false)?;
+                            return Err(Internal::detailed(format!(
+                                "torrent {ih} was removed from its session and its assignment \
+                                 cleared, but the session did not finish with its files within \
+                                 {} seconds, so none was moved to the trash: they are where they \
+                                 were, in {}",
+                                within.as_secs(),
+                                p.dir().display(),
+                            ))
+                            .into());
+                        }
+                        p.trash(&bucket)
+                    }
+                };
                 // The session no longer holds it, so the assignment is
                 // cleared whatever the move did: left in place it would answer
                 // every later delete `409 torrent-adding`.
@@ -340,6 +389,48 @@ pub async fn delete_torrent(
         None => return Err(DeleteTorrentError::TorrentAdding),
     }
     Ok(NoContent)
+}
+
+/// What `delete_files` moves to the trash once the torrent is out of its
+/// session.
+enum Payload {
+    /// Under a managed root, and in the pool index.
+    Pool(crate::pool_trash::TorrentPayload),
+    /// In its profile's `download_dir`.
+    Download(crate::download_files::DownloadPayload),
+}
+
+impl Payload {
+    fn file_count(&self) -> usize {
+        match self {
+            Self::Pool(p) => p.file_count(),
+            Self::Download(p) => p.file_count(),
+        }
+    }
+}
+
+/// The files `delete_files` would move to the trash for the torrent `h` of
+/// `profile`, which is in its `download_dir`, or why it may not.
+fn download_to_trash(
+    s: &AppState,
+    engine: &Arc<dyn TorrentEngine>,
+    download_dir: &FsPath,
+    profile: &ProfileId,
+    h: TorrentHandle,
+) -> Result<crate::download_files::DownloadPayload, DeleteTorrentError> {
+    use crate::download_files::Untrashable;
+    let retry = "Nothing was changed; the torrent is still in its session. Retry without \
+                 `delete_files` to remove the torrent alone.";
+    crate::download_files::prove_trashable(s, engine.as_ref(), download_dir, profile, h).map_err(
+        |e| match e {
+            Untrashable::Shared(why) => DeleteTorrentError::PayloadShared {
+                detail: format!("{why}. {retry}"),
+            },
+            Untrashable::Unproven(why) => DeleteTorrentError::PayloadUntrashable {
+                detail: format!("{why}. {retry}"),
+            },
+        },
+    )
 }
 
 /// The files `delete_files` would move to the trash for the torrent `h`,

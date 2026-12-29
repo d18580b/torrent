@@ -2,6 +2,7 @@
 //!
 //! The dict comes from whichever peer served the magnet's metadata. This file
 //! needs nothing but `std`, so the fuzz crate (`fuzz/`) compiles it by path.
+//! `metadata.rs` reads resume data with the same splitters.
 
 /// Whether the bencoded info dict `info` marks its torrent private, read as
 /// libtorrent reads it: a top-level `private` key holding a non-zero integer.
@@ -33,7 +34,7 @@ pub(super) fn info_is_private(info: &[u8]) -> Option<bool> {
 
 /// Split a bencoded string (`<len>:<bytes>`) off the front of `buf`: its
 /// bytes, and what follows it.
-fn split_string(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(super) fn split_string(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     let colon = buf.iter().take(21).position(|&b| b == b':')?;
     let digits = &buf[..colon];
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
@@ -47,7 +48,7 @@ fn split_string(buf: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Split one bencoded value off the front of `buf`: the value's bytes, and
 /// what follows it. Nesting is counted, not recursed into.
-fn split_value(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(super) fn split_value(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut at = 0usize;
     let mut depth = 0usize;
     loop {
@@ -74,7 +75,7 @@ fn split_value(buf: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// The integer a bencoded `i<n>e` value holds, or `None` for any other value.
-fn int_value(value: &[u8]) -> Option<i64> {
+pub(super) fn int_value(value: &[u8]) -> Option<i64> {
     let digits = value.strip_prefix(b"i")?.strip_suffix(b"e")?;
     std::str::from_utf8(digits).ok()?.parse().ok()
 }

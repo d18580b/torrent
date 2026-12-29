@@ -298,8 +298,11 @@ impl Session {
         self.add(params, false)
     }
 
-    /// Add a torrent with the download opt-in: it is added out of upload mode
-    /// and seed mode, whatever `params`' flags or resume data say. The other
+    /// Add a torrent with the download opt-in: it is added out of seed mode,
+    /// and out of upload mode too unless `params`' own flags (never its resume
+    /// data) carry [`TorrentFlags::UPLOAD_MODE`]. With that, it is added
+    /// stopped, and with every file skipped that its resume data names no
+    /// priority for, until [`Session::set_download`] starts it. The other
     /// flags every add clears ([`FORBIDDEN_TORRENT_FLAGS`]) are still cleared,
     /// and web seeds are still dropped.
     ///
@@ -1416,10 +1419,7 @@ pub(crate) mod tests {
             let view = views.iter().find(|v| v.handle.id == h.id);
             TorrentFlags::from_bits_truncate(view.expect("the torrent's status").flags)
         };
-        let asked = TorrentFlags::PAUSED
-            | TorrentFlags::UPLOAD_MODE
-            | TorrentFlags::SEED_MODE
-            | FORBIDDEN_TORRENT_FLAGS;
+        let asked = TorrentFlags::PAUSED | TorrentFlags::SEED_MODE | FORBIDDEN_TORRENT_FLAGS;
         let off = TorrentFlags::UPLOAD_MODE | TorrentFlags::SEED_MODE | FORBIDDEN_TORRENT_FLAGS;
         let file = |name: &str| AddParams::File {
             bytes: single_file_torrent(name, 64 * 1024, 16 * 1024),
@@ -1471,6 +1471,19 @@ pub(crate) mod tests {
         let h = s.add_torrent_download(file("e")).expect("add");
         let c = s.download_counters(h).expect("counters");
         assert_eq!(c.total_wanted, 64 * 1024);
+
+        // Asked for in upload mode, it waits with every file skipped, and the
+        // opt-in is there to start it.
+        let mut held = file("f");
+        if let AddParams::File { flags, .. } = &mut held {
+            *flags |= TorrentFlags::UPLOAD_MODE;
+        }
+        let held = s.add_torrent_download(held).expect("add held");
+        assert!(flags(held).contains(TorrentFlags::UPLOAD_MODE));
+        let wanted = s.download_counters(held).expect("counters").total_wanted;
+        assert_eq!(wanted, 0);
+        s.set_download(held, true).expect("start");
+        assert!(!flags(held).intersects(off));
         assert_eq!((c.total_payload_download, c.total_done), (0, 0));
         let gone = TorrentHandle {
             id: 999_999,

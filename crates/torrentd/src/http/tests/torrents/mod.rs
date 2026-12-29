@@ -45,6 +45,7 @@ use crate::registry::AssignmentRegistry;
 mod actions;
 mod add;
 mod delete;
+mod downloads;
 mod files;
 mod list;
 mod trackers;
@@ -52,6 +53,7 @@ mod trackers;
 use actions::controls;
 use add::adding;
 use delete::deleting;
+use downloads::downloads;
 use files::files;
 use list::listing;
 use list::reading;
@@ -211,6 +213,7 @@ pub(crate) async fn scenarios(cov: &Arc<Coverage>) {
     trackers(&h, &engines).await;
     deleting(&h, &engines).await;
     h.assert_conformance();
+    downloads(cov).await;
 
     // `delete_files` on a sessionless profile, with mutations allowed so the
     // guard in front of it is not what refuses.
@@ -536,6 +539,7 @@ async fn auth_and_malformed_paths(h: &Harness) {
         ("POST", format!("/v1/torrents/{ih}/resume"), true, None),
         ("POST", format!("/v1/torrents/{ih}/recheck"), true, None),
         ("POST", format!("/v1/torrents/{ih}/reannounce"), true, None),
+        ("POST", format!("/v1/torrents/{ih}/start"), true, None),
         (
             "PUT",
             format!("/v1/torrents/{ih}/upload-limit"),

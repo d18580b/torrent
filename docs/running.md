@@ -857,9 +857,9 @@ changes the *top-level* limit is withheld from any profile that sets its own.
 
 **`[[profile]] download_dir`** (optional, an absolute path) lets a profile
 download, into that directory and nowhere else. **A profile that omits it
-never downloads**: every torrent it holds stays in upload mode. The HTTP API
-has no way to add a download yet, so for now the key governs only the
-downloads a profile's `torrent_dir` already records. None of the three keys is
+never downloads**: every torrent it holds stays in upload mode. A torrent
+downloads only where its add asks for it, with `"download": true`
+([api/README.md](api/README.md#downloading)). None of the three keys is
 reloadable.
 
 ```toml

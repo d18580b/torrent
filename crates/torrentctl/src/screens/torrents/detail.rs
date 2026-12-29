@@ -381,6 +381,7 @@ fn overview(
             num_peers: t.num_peers,
             is_finished: t.is_finished,
             is_seeding: t.is_seeding,
+            download: t.download.clone(),
         },
         (None, Some(s)) => s.clone(),
         (None, None) => {

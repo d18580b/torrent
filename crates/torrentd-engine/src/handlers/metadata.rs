@@ -24,6 +24,9 @@ use crate::handlers::HandlerCtx;
 mod info_dict;
 
 use info_dict::info_is_private;
+use info_dict::int_value;
+use info_dict::split_string;
+use info_dict::split_value;
 
 pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>, lift: TorrentFlags) {
     let Alert::MetadataReceived { hdr, info_section } = alert else {
@@ -78,6 +81,16 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>, lift: TorrentFlags) {
     }
 
     lift_discovery_guards(ctx, ih, hdr.handle, info_section, lift);
+
+    // A download's files are known, and skipped or not, from here on. Only its
+    // resume data says which.
+    let is_download = ctx
+        .state
+        .get(&ih)
+        .is_some_and(|st| ctx.state.download(&ctx.profile_id, st.handle).is_some());
+    if is_download {
+        ctx.state.queue_resume_save_now(ih);
+    }
 }
 
 /// Clear `lift` on the magnet `ih` names when `info` shows it public, and
@@ -153,6 +166,28 @@ fn lift_discovery_guards(
             error.cause = %e,
             "could not lift a public magnet's discovery guards; DHT, PEX and LSD stay disabled",
         ),
+    }
+}
+
+/// The priorities the resume data `data` names for a torrent's files, by file
+/// index, or `None` where it names none or cannot be read. Walks the top level
+/// alone, as [`info_is_private`] does.
+pub(crate) fn file_priorities(data: &[u8]) -> Option<Vec<i64>> {
+    let mut rest = data.strip_prefix(b"d")?;
+    loop {
+        let (key, after_key) = split_string(rest)?;
+        let (value, after_value) = split_value(after_key)?;
+        if key == b"file_priority" {
+            let mut items = value.strip_prefix(b"l")?.strip_suffix(b"e")?;
+            let mut priorities = Vec::new();
+            while !items.is_empty() {
+                let (item, after) = split_value(items)?;
+                priorities.push(int_value(item)?);
+                items = after;
+            }
+            return Some(priorities);
+        }
+        rest = after_value;
     }
 }
 

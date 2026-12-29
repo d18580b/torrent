@@ -296,23 +296,33 @@ void enforce_no_download(lt::torrent_flags_t& f) {
 }
 
 // What an lt_add_torrent_*_download add applies instead, equally last: the
-// same flags off, and upload_mode and seed_mode off with them. Neither the
-// caller's bits nor the resume data can put any of them back.
+// same flags off, and upload_mode and seed_mode off with them. The resume data
+// can put none of them back, and the caller only the first: `hold`, its
+// LT_TF_UPLOAD_MODE, adds the torrent stopped with every file skipped, so not
+// one block is asked for before lt_torrent_set_download starts it. Resume data
+// that names file priorities keeps them: default_dont_download speaks for the
+// files nothing else does.
 //
 // duplicate_is_error, because without it an add of a torrent the session
 // already holds succeeds and hands that torrent back: the opt-in would be
 // recorded against a torrent whose own add never asked for it.
-void allow_download(lt::torrent_flags_t& f) {
+void allow_download(lt::torrent_flags_t& f, bool hold) {
     f &= ~(forbidden_torrent_flags
            | lt::torrent_flags::upload_mode
            | lt::torrent_flags::seed_mode);
     f |= lt::torrent_flags::duplicate_is_error;
+    if (hold) {
+        f |= lt::torrent_flags::upload_mode
+           | lt::torrent_flags::default_dont_download;
+    }
 }
 
 // The only two flag policies an add can end with. `download` comes from which
 // entry point was called, never from a flag bit or the resume data.
-void apply_download_policy(lt::torrent_flags_t& f, bool download) {
-    if (download) allow_download(f);
+void apply_download_policy(lt::torrent_flags_t& f, std::uint32_t caller_flags,
+                           bool download)
+{
+    if (download) allow_download(f, (caller_flags & LT_TF_UPLOAD_MODE) != 0);
     else enforce_no_download(f);
 }
 
@@ -322,7 +332,7 @@ lt::torrent_flags_t build_torrent_flags(std::uint32_t caller_flags, bool downloa
     lt::torrent_flags_t f = lt::torrent_flags::update_subscribe
                           | lt::torrent_flags::duplicate_is_error
                           | translate_torrent_flags(caller_flags);
-    apply_download_policy(f, download);
+    apply_download_policy(f, caller_flags, download);
     return f;
 }
 
@@ -566,7 +576,11 @@ void apply_add_params_common(lt::add_torrent_params& atp,
                              std::uint32_t flags, bool download)
 {
     if (save_path && *save_path) atp.save_path = save_path;
+    // A magnet's `so=` names the files it wants, and leaves this flag to say
+    // the rest are not: dropped, a download would fetch them all.
+    auto const select_only = atp.flags & lt::torrent_flags::default_dont_download;
     atp.flags = build_torrent_flags(flags, download);
+    if (download) atp.flags |= select_only;
     drop_web_seeds(atp);
 }
 
@@ -736,7 +750,11 @@ lt_handle add_torrent_resume(lt_session* s,
     // .fastresume carrying auto_managed=1 would otherwise have libtorrent lift
     // upload mode after optimistic_disk_retry, and our own resume saves would
     // then persist the bit for every later restart.
-    apply_download_policy(atp.flags, download);
+    apply_download_policy(atp.flags, flags_set, download);
+    // Priorities with no metadata are a magnet's `so=`: the files it does not
+    // name are not wanted, as when it was first added.
+    if (download && !atp.ti && !atp.file_priorities.empty())
+        atp.flags |= lt::torrent_flags::default_dont_download;
 
     lt::torrent_handle h = s->ses.add_torrent(std::move(atp), ec);
     if (ec) { set_err(err_out, err_len, ec.message()); return 0; }

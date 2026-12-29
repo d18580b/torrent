@@ -33,7 +33,7 @@ const INFOHASH_PARAM: &str = concat!("info", "_hash");
 
 /// An announce as a tracker received it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Announce {
+pub(super) struct Announce {
     at: Instant,
     /// The request path, without its query. Empty over UDP.
     path: String,
@@ -46,7 +46,7 @@ struct Announce {
 }
 
 /// What a scripted HTTP tracker does with one announce.
-enum Answer {
+pub(super) enum Answer {
     /// Answer `200` with this body.
     Body(Vec<u8>),
     /// Answer as [`Answer::Body`], this long after the request.
@@ -78,13 +78,13 @@ struct Shared {
 }
 
 /// A scripted HTTP tracker on loopback, stopped when dropped.
-struct Tracker {
+pub(super) struct Tracker {
     port: u16,
     shared: Arc<Shared>,
 }
 
 impl Tracker {
-    fn new(script: impl Fn(&Announce) -> Answer + Send + Sync + 'static) -> Self {
+    pub(super) fn new(script: impl Fn(&Announce) -> Answer + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the tracker");
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Shared {
@@ -113,7 +113,7 @@ impl Tracker {
         Self::new(|_| Answer::Body(ok_reply()))
     }
 
-    fn url(&self) -> String {
+    pub(super) fn url(&self) -> String {
         format!("http://127.0.0.1:{}/announce", self.port)
     }
 

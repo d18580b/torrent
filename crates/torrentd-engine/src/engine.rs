@@ -62,7 +62,8 @@ pub enum EngineError {
 ///     `state_update_alert` and `session_stats_alert` respectively.
 pub trait TorrentEngine: Send + Sync + std::fmt::Debug {
     fn add_torrent(&self, params: AddParams) -> Result<TorrentHandle, EngineError>;
-    /// Add a torrent with the download opt-in, out of upload mode. Only
+    /// Add a torrent with the download opt-in: out of upload mode, or, where
+    /// `params`' own flags carry it, stopped and with every file skipped. Only
     /// [`crate::downloads`] calls this: it keeps the record of the opt-in
     /// that the alert loop and the next boot read, and a torrent added here
     /// without one is put back into upload mode by its first status.
