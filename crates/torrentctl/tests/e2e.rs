@@ -846,7 +846,7 @@ async fn app_against_daemon_adds_chooses_starts_and_deletes_a_download() {
 
     // Delete it with its files, which needs no `[pool]` here.
     app.key(KeyCode::Char('D'));
-    assert!(app.screen().contains("directory's"), "{}", app.screen());
+    assert!(app.screen().contains("download_dir"), "{}", app.screen());
     app.type_text("delete");
     app.key(KeyCode::Enter);
     app.until("the download gone", |m| {
