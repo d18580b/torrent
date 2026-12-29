@@ -206,7 +206,7 @@
       "id": 13,
       "type": "timeseries",
       "title": "Hash failures",
-      "description": "Pieces that failed their hash check: data on disk that does not match the torrent.",
+      "description": "Downloaded pieces that failed their hash check, each thrown away and fetched again (TorrentdDownloadHashFailures).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 26 },
       "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
@@ -216,11 +216,100 @@
       ]
     },
     {
+      "id": 37,
+      "type": "row",
+      "title": "Downloads",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 34 },
+      "panels": []
+    },
+    {
+      "id": 38,
+      "type": "timeseries",
+      "title": "Downloads by state",
+      "description": "Downloads that have not completed, by what each is doing. stopped is one its disk, its directory or an error keeps from going on (TorrentdDownloadsStopped).",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 35 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "torrentd_downloads{instance=~\"$instance\", profile_id=~\"$profile_id\"} > 0", "legendFormat": "{{profile_id}} {{state}}" }
+      ]
+    },
+    {
+      "id": 39,
+      "type": "timeseries",
+      "title": "Download payload rate",
+      "description": "Payload taken from peers, against what was thrown away of it: in pieces that failed their hash check, or there already.",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 35 },
+      "fieldConfig": { "defaults": { "unit": "Bps", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "rate(torrentd_libtorrent_net_recv_payload_bytes_total{instance=~\"$instance\", profile_id=~\"$profile_id\"}[$__rate_interval])", "legendFormat": "{{profile_id}} received" },
+        { "refId": "B", "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "rate(torrentd_libtorrent_net_recv_failed_bytes_total{instance=~\"$instance\", profile_id=~\"$profile_id\"}[$__rate_interval])", "legendFormat": "{{profile_id}} failed" },
+        { "refId": "C", "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "rate(torrentd_libtorrent_net_recv_redundant_bytes_total{instance=~\"$instance\", profile_id=~\"$profile_id\"}[$__rate_interval])", "legendFormat": "{{profile_id}} redundant" }
+      ]
+    },
+    {
+      "id": 40,
+      "type": "timeseries",
+      "title": "Stalled downloads",
+      "description": "Downloads that have got no further for 30 minutes: no peer has what they lack, or none can be reached (TorrentdDownloadsStalled).",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 35 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "torrentd_downloads_stalled{instance=~\"$instance\", profile_id=~\"$profile_id\"}", "legendFormat": "{{profile_id}}" }
+      ]
+    },
+    {
+      "id": 41,
+      "type": "timeseries",
+      "title": "Free space for downloads",
+      "description": "Free on the filesystem of each download_dir, against the reserve its downloads stop at (TorrentdDownloadSpaceLow). A gap is a directory that is missing or not marked (TorrentdDownloadDirMissing).",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 43 },
+      "fieldConfig": { "defaults": { "unit": "bytes", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "torrentd_download_dir_free_bytes{instance=~\"$instance\", profile_id=~\"$profile_id\"}", "legendFormat": "{{profile_id}} free" },
+        { "refId": "B", "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "torrentd_download_dir_reserve_bytes{instance=~\"$instance\", profile_id=~\"$profile_id\"}", "legendFormat": "{{profile_id}} reserve" }
+      ]
+    },
+    {
+      "id": 42,
+      "type": "timeseries",
+      "title": "Downloads completed",
+      "description": "Downloads that got every file they were to have, and seed from then on.",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 43 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "increase(torrentd_downloads_completed_total{instance=~\"$instance\", profile_id=~\"$profile_id\"}[$__rate_interval])", "legendFormat": "{{profile_id}}" }
+      ]
+    },
+    {
+      "id": 43,
+      "type": "timeseries",
+      "title": "Upload mode re-asserted",
+      "description": "Torrents found able to take payload nobody asked them to, and put back. A download fetching its payload counts nothing here; any rise is a breach (TorrentdUploadModeReasserted).",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 43 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "increase(torrentd_upload_mode_reasserts_total{instance=~\"$instance\", profile_id=~\"$profile_id\"}[$__rate_interval])", "legendFormat": "{{profile_id}}" }
+      ]
+    },
+    {
       "id": 14,
       "type": "row",
       "title": "Durability",
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 34 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 51 },
       "panels": []
     },
     {
@@ -229,7 +318,7 @@
       "title": "Resume writes and write errors",
       "description": "Resume files written, against resume data that could not be written. Any write error means a restart loses that torrent's progress and re-hashes it (TorrentdResumeWriteErrors).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 35 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 52 },
       "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -243,7 +332,7 @@
       "title": "Alert queue overflows",
       "description": "Times libtorrent's alert queue overflowed and dropped alerts. Dropped alerts mean the daemon's view of its own torrents is incomplete (TorrentdAlertQueueOverflow).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 35 },
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 52 },
       "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -256,7 +345,7 @@
       "title": "Resumes left unsaved by the last shutdown",
       "description": "Resume saves the previous run's shutdown drain left unsaved; those torrents restarted from older state (TorrentdShutdownLeftResumeUnsaved).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 35 },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 52 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -274,7 +363,7 @@
       "type": "row",
       "title": "VPN",
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 43 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 60 },
       "panels": []
     },
     {
@@ -283,7 +372,7 @@
       "title": "Tunnel up",
       "description": "1 while the profile's tunnel is healthy; 0 once fenced, or if it never came up. A fenced profile seeds nothing until it is set online on a healthy tunnel (PATCH /v1/profiles/{id} state=online, no restart); one that never came up needs a restart (TorrentdVpnTunnelDown). vpn profiles only.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 44 },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 61 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1, "decimals": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "none" } },
       "targets": [
@@ -296,7 +385,7 @@
       "title": "WireGuard handshake age",
       "description": "Age of the last WireGuard handshake. The monitor fences the profile once it exceeds vpn_handshake_max_age_secs (default 180s).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 44 },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 61 },
       "fieldConfig": { "defaults": { "unit": "s", "min": 0 }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -309,7 +398,7 @@
       "title": "VPN probes running",
       "description": "1 while each probe runs. Handshake: 0 when the WireGuard handshake probe cannot run (wg missing or unprivileged), which leaves only IP presence checked (TorrentdHandshakeProbeUnavailable). Route: 0 when the route probe cannot run, or is not asked because the address probe cannot, which leaves the tunnel's routing unchecked (TorrentdRouteProbeUnavailable).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 44 },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 61 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1, "decimals": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "none" } },
       "targets": [
@@ -323,7 +412,7 @@
       "title": "Port forward up",
       "description": "1 while the NAT-PMP lease is held and the session is bound to it (TorrentdPortForwardDown). natpmp profiles only.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 52 },
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 69 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1, "decimals": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "none" } },
       "targets": [
@@ -336,7 +425,7 @@
       "title": "Forwarded port",
       "description": "The port the session listens on. A step is the gateway handing out a new port, which the daemon follows with a reannounce.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 52 },
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 69 },
       "fieldConfig": { "defaults": { "unit": "none", "decimals": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "none" } },
       "targets": [
@@ -349,7 +438,7 @@
       "title": "Torrents paused by a fence",
       "description": "Torrents the VPN monitor paused when it fenced the profile.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 52 },
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 69 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -362,7 +451,7 @@
       "title": "Kill switch",
       "description": "Whether the daemon holds the nftables kill switch installed. Off is the default; TorrentdKillSwitchOff notes it when every profile is vpn-backed, and TorrentdKillSwitchGone fires if an installed table disappears or no longer matches the rendered ruleset.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 52 },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 69 },
       "fieldConfig": {
         "defaults": {
           "mappings": [ { "type": "value", "options": { "0": { "text": "off", "color": "orange", "index": 0 }, "1": { "text": "on", "color": "green", "index": 1 } } } ],
@@ -381,7 +470,7 @@
       "title": "Fences by reason",
       "description": "Times the VPN monitor fenced a profile: its tunnel address was lost or changed, or its WireGuard handshake went stale.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 60 },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 77 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0 }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -394,7 +483,7 @@
       "title": "Port-forward failures by stage",
       "description": "NAT-PMP attempts that failed: renew when the gateway did not answer or refused the lease (provider side, TorrentdPortForwardRenewFailed), rebind when the session was not confirmed listening on the port it forwards: a new port it could not be rebound to, a lost listener that could not be reopened, or sockets that could not be read (local side, TorrentdPortForwardRebindFailed). natpmp profiles only.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 68 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 85 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0 }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -407,7 +496,7 @@
       "title": "Kill switch table",
       "description": "Installed is the daemon's own record that it holds the nftables kill switch; present is whether the last check found the table and found it matching the rendered ruleset. Installed without present is TorrentdKillSwitchGone: egress may no longer be confined to the tunnels. Probe errors are checks that could not run at all: nft could not list the tables or the kill switch's table as JSON, its output could not be read, or the check task itself panicked or was cancelled (TorrentdKillSwitchUnverifiable). Present is exported only with the kill switch on.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 68 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 85 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "none" } },
       "targets": [
@@ -421,7 +510,7 @@
       "type": "row",
       "title": "Pool",
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 76 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 93 },
       "panels": []
     },
     {
@@ -430,7 +519,7 @@
       "title": "Verify queue",
       "description": "Adoptions waiting to verify and re-hashes POST /v1/pool/verifications or POST /v1/torrents/{infohash}/recheck queued, and both running now, together bounded by [pool] max_concurrent_verify. A queue that holds work while nothing finishes is TorrentdPoolVerifyStuck. Exported only with [pool] configured.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 77 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 94 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0 }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "none" } },
       "targets": [
@@ -444,7 +533,7 @@
       "title": "Verifications finished",
       "description": "Adopted torrents that verified and are seeding, and those whose verification failed or was dropped (TorrentdPoolVerifyFailed).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 77 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 94 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0 }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "none" } },
       "targets": [
@@ -458,7 +547,7 @@
       "title": "Pool scan errors by kind",
       "description": "Entries a pool scan skipped: walk and stat errors, non-UTF-8 paths, unreadable or unparseable .torrent files and .fastresume sidecars (TorrentdPoolScanErrors).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 85 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 102 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0 }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -471,7 +560,7 @@
       "title": "Pool plan failures by kind",
       "description": "Pool plans that stopped: a step failed, the index stopped accounting for what is loaded, re-driving an interrupted plan failed, or the boot re-drive gave up waiting for the loaded torrents to reach the state map and left interrupted plans applying (TorrentdPoolPlanFailed).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 85 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 102 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0 }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -483,7 +572,7 @@
       "type": "row",
       "title": "Process",
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 93 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 110 },
       "panels": []
     },
     {
@@ -492,7 +581,7 @@
       "title": "Version",
       "description": "The build each instance runs: version, the commit it was built from (unknown where the build did not set TORRENTD_REVISION), and the extra cargo features it was built with, which only the alert drill's build has (torrentd_build_info).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 94 },
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 111 },
       "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
       "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "none", "graphMode": "none", "textMode": "name", "justifyMode": "auto", "orientation": "horizontal" },
       "targets": [
@@ -505,7 +594,7 @@
       "title": "Uptime",
       "description": "Time since each instance's process started. A short uptime that keeps resetting is a crash loop (TorrentdRestarted).",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 94 },
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 111 },
       "fieldConfig": { "defaults": { "unit": "s", "decimals": 0, "thresholds": { "mode": "absolute", "steps": [{ "color": "orange", "value": null }, { "color": "green", "value": 3600 }] } }, "overrides": [] },
       "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto", "justifyMode": "auto", "orientation": "auto" },
       "targets": [

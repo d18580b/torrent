@@ -1,0 +1,52 @@
+---
+source: crates/torrentctl/src/screens/torrents/tests.rs
+expression: screen
+---
+╭ torrents ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│6 shown · 6 loaded · all loaded   profile all  phase all                                                                                                      │
+│  state                infohash                                 profile                             done       ↑ rate       ↓ rate peers   uploaded    payload│
+│› ↓ downloading        01a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4 acct_a                 ███░░░░░░░    25%            —    3.0 MiB/s     3    5.0 GiB    4.7 GiB│
+│  ✖ stopped            02a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4 acct_a                 ███░░░░░░░    25%            —            —     6   10.0 GiB    9.3 GiB│
+│  ‖ awaiting_selection 03a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4 acct_a                 ███░░░░░░░    25%            —            —     9   15.0 GiB   14.0 GiB│
+│  ◐ awaiting_metadata  04a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4 acct_a                 ███░░░░░░░    25%            —            —    12   20.0 GiB   18.6 GiB│
+│  ✖ incomplete         05a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4 acct_a                 ██████████   100%            —            —    15   25.0 GiB   23.3 GiB│
+│  ● seeding            06a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4 acct_a                 ██████████   100%    9.0 MiB/s            —    18   30.0 GiB   27.9 GiB│
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

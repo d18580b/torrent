@@ -49,6 +49,21 @@ pub const SESSION_METRICS: &[(&str, &str, StatKind)] = &[
     ),
     ("net_sent_bytes_total", "net.sent_bytes", StatKind::Counter),
     (
+        "net_recv_payload_bytes_total",
+        "net.recv_payload_bytes",
+        StatKind::Counter,
+    ),
+    (
+        "net_recv_failed_bytes_total",
+        "net.recv_failed_bytes",
+        StatKind::Counter,
+    ),
+    (
+        "net_recv_redundant_bytes_total",
+        "net.recv_redundant_bytes",
+        StatKind::Counter,
+    ),
+    (
         "peers_connected",
         "peer.num_peers_connected",
         StatKind::Gauge,

@@ -1,5 +1,5 @@
 ---
-source: crates/torrentctl/src/screens/torrents.rs
+source: crates/torrentctl/src/screens/torrents/tests.rs
 expression: screen
 ---
 ╭ debian-13.1.0-amd64-netinst.iso · 01a1b2c3d4e5 ──────────────────────────────╮
@@ -11,15 +11,15 @@ expression: screen
 │        progress  100.0%                                                      │
 │     up╭ Remove torrent and delete files ─────────────────────────────╮       │
 │   down│Remove debian-13.1.0-amd64-netinst.iso (01a1b2c3d4e5) and move│       │
-│       │its payload to the pool's trash? The daemon forgets it; the   │       │
-│payload│files can be restored from .torrentd-trash.                   │       │
+│       │its payload to the trash? The daemon forgets it; the files can│       │
+│payload│be restored from .torrentd-trash in the download_dir or pool  │       │
+│       │root they are in.                                             │       │
 │       │                                                              │       │
 │       │Type delete to confirm:                                       │       │
 │       │› del                                                         │       │
 │       │Enter confirm  Esc cancel                                     │       │
 │       │                                                              │       │
 │       ╰──────────────────────────────────────────────────────────────╯       │
-│            size  756.0 MiB                                                   │
 │       save path  /srv/seed/acct_a                                            │
 │    upload limit  2.0 MiB/s                                                   │
 │           added  2026-09-01 08:30 UTC (20d 5h ago)                           │

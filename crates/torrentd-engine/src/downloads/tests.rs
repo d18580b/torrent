@@ -24,6 +24,7 @@ use crate::torrent_store::FsTorrentStore;
 use crate::torrent_store::MemoryTorrentStore;
 
 mod gate;
+mod watch;
 
 const SIZE: u64 = 4096;
 
@@ -159,7 +160,28 @@ impl World {
         flags: TorrentFlags,
         is_finished: bool,
     ) {
-        let s = TorrentStatusView {
+        self.apply(Self::view(h, state, flags, is_finished));
+    }
+
+    /// libtorrent has paused `h` with an error.
+    fn status_error_paused(&self, h: TorrentHandle) {
+        self.apply(TorrentStatusView {
+            has_error: true,
+            ..Self::view(h, 3, TorrentFlags::PAUSED, false)
+        });
+    }
+
+    fn apply(&self, s: TorrentStatusView) {
+        handlers::state_update::apply(&s, &self.ctx());
+    }
+
+    fn view(
+        h: TorrentHandle,
+        state: u32,
+        flags: TorrentFlags,
+        is_finished: bool,
+    ) -> TorrentStatusView {
+        TorrentStatusView {
             handle: h,
             state,
             flags: flags.bits(),
@@ -176,8 +198,7 @@ impl World {
             is_finished,
             is_seeding: state == 5,
             has_error: false,
-        };
-        handlers::state_update::apply(&s, &self.ctx());
+        }
     }
 
     fn hdr(h: TorrentHandle, kind: AlertKind) -> AlertHeader {
@@ -223,7 +244,13 @@ impl World {
 
     fn settle(&self) {
         let source = ProfileSource::new(vec![(p(), Arc::clone(&self.engine))]);
-        settle_completed(&source, &self.state, &self.resume, &self.torrents);
+        settle_completed(
+            &source,
+            &self.state,
+            &self.resume,
+            &self.torrents,
+            &self.metrics,
+        );
     }
 
     fn recorded(&self, h: TorrentHandle) -> bool {
@@ -570,8 +597,12 @@ fn completion_waits_for_the_disk_and_then_ends_the_opt_in_for_good() {
 
     w.save_answered(h);
     assert!(w.saved(h));
+    assert_eq!(w.metrics.count_for("downloads_completed_total"), 0);
     w.settle();
     assert!(!w.recorded(h) && w.download(h).is_none());
+    w.settle();
+    assert_eq!(w.metrics.count_for("downloads_completed_total"), 1);
+    assert_eq!(w.metrics.count_for("upload_mode_reasserts_total"), 0);
     assert!(
         w.mock.set_download(h, true).is_err(),
         "nothing lifts upload mode again",
@@ -732,9 +763,9 @@ fn a_completion_waits_for_the_batch_writer() {
     on_queued_writes(0, &w.ctx());
     note_saved(&h.infohash, b"de", &w.ctx());
     let source = ProfileSource::new(vec![(p(), Arc::clone(&w.engine))]);
-    settle_completed(&source, &w.state, &Pending(true), &w.torrents);
+    settle_completed(&source, &w.state, &Pending(true), &w.torrents, &w.metrics);
     assert!(w.recorded(h));
-    settle_completed(&source, &w.state, &Pending(false), &w.torrents);
+    settle_completed(&source, &w.state, &Pending(false), &w.torrents, &w.metrics);
     assert!(!w.recorded(h));
 }
 

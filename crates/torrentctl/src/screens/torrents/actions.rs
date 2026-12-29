@@ -19,6 +19,8 @@ use crate::ui::widgets::Confirm;
 pub enum Action {
     Pause,
     Resume,
+    /// Start a download that waits for its files to be chosen.
+    Start,
     Recheck,
     Reannounce,
     Remove,
@@ -33,6 +35,7 @@ impl Action {
         match self {
             Action::Pause => "pausing",
             Action::Resume => "resuming",
+            Action::Start => "starting the download of",
             Action::Recheck => "rechecking",
             Action::Reannounce => "reannouncing",
             Action::Remove => "removing",
@@ -70,10 +73,15 @@ pub(super) fn act(state: &mut State, action: Action, ctx: &Ctx<'_>) -> Vec<Effec
         _ => {}
     }
     let target = match &state.detail {
-        Some(detail) => Some((detail.hash.clone(), detail.name().map(str::to_owned))),
-        None => selected_summary(state).map(|s| (s.infohash.clone(), None)),
+        Some(detail) => Some((
+            detail.hash.clone(),
+            detail.name().map(str::to_owned),
+            detail.downloaded(),
+        )),
+        None => selected_summary(state)
+            .map(|s| (s.infohash.clone(), None, s.download.as_option().is_some())),
     };
-    let Some((hash, name)) = target else {
+    let Some((hash, name, downloaded)) = target else {
         return Vec::new();
     };
     let what = match name {
@@ -91,17 +99,21 @@ pub(super) fn act(state: &mut State, action: Action, ctx: &Ctx<'_>) -> Vec<Effec
             ));
             Vec::new()
         }
-        Action::RemoveFiles if !ctx.pool_mutations_allowed() => vec![Effect::toast(Toast::info(
-            "deleting files needs [pool] allow_mutations in the daemon's config; `d` removes and \
-             keeps them",
-        ))],
+        // The daemon trashes what lies in a `download_dir` without it.
+        Action::RemoveFiles if !downloaded && !ctx.pool_mutations_allowed() => {
+            vec![Effect::toast(Toast::info(
+                "deleting files needs [pool] allow_mutations in the daemon's config, except a \
+                 download's (open a finished one first); `d` removes and keeps them",
+            ))]
+        }
         Action::RemoveFiles => {
             state.confirm = Some((
                 Confirm::new(
                     "Remove torrent and delete files",
                     format!(
-                        "Remove {what} and move its payload to the pool's trash? The daemon \
-                         forgets it; the files can be restored from .torrentd-trash."
+                        "Remove {what} and move its payload to the trash? The daemon forgets \
+                         it; the files can be restored from .torrentd-trash in the download_dir \
+                         or pool root they are in."
                     ),
                 )
                 .typed("delete"),
@@ -123,6 +135,7 @@ pub(super) fn perform(api: &Api, action: Action, hash: String) -> Effect {
         let result = match action {
             Action::Pause => crate::api::call(client.pause_torrent(h)).await,
             Action::Resume => crate::api::call(client.resume_torrent(h)).await,
+            Action::Start => crate::api::call(client.start_torrent(h)).await,
             Action::Recheck => crate::api::call(client.recheck_torrent(h)).await,
             Action::Reannounce => crate::api::call(client.reannounce_torrent(h)).await,
             Action::Remove => crate::api::call(client.delete_torrent(h, None)).await,

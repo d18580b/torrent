@@ -510,7 +510,33 @@ async fn a_download_says_what_it_is_doing_and_why_it_is_not() {
                 "{phase:?}"
             );
         }
+        // Paused by libtorrent, with its error, and not by the operator.
+        w.h.state.state.update(&ih, |st| st.has_error = true);
+        assert_eq!(
+            w.summary(ih).await["download"],
+            json!({"state": "stopped", "reason": reason})
+        );
     }
+
+    // An error that stops no write as such, of a file and of the torrent.
+    let ih = w.downloading(&many_files("v", &["a"]), &["v/a"]).await;
+    let error_paused = json!({"state": "stopped", "reason": "error"});
+    w.track(ih, P::Paused);
+    w.h.state.state.update(&ih, |st| st.has_error = true);
+    assert_eq!(w.summary(ih).await["download"], error_paused);
+    w.track(ih, P::Downloading);
+    w.on_alert(&Alert::FileError {
+        hdr: w.hdr(ih, AlertKind::FileError),
+        error_code: libc::EIO,
+        filename: "v/a".into(),
+        operation: "file_write".into(),
+        message: String::new(),
+    });
+    w.h.state.state.update(&ih, |st| st.phase = P::Paused);
+    assert_eq!(
+        w.summary(ih).await["download"],
+        json!({"state": "stopped", "reason": "disk_error"})
+    );
 }
 
 #[tokio::test]

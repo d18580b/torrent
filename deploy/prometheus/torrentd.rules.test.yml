@@ -1668,6 +1668,193 @@ tests:
         alertname: TorrentdDiskRetryGivenUp
         exp_alerts: []
 
+  # ---- downloads --------------------------------------------------------
+  # acct_a downloads from the start, which counts nothing. At 10m a torrent
+  # that is no download is found out of upload mode: a real breach, and it
+  # fires with the download still running. acct_b only downloads.
+  - interval: 1m
+    input_series:
+      - series: 'torrentd_downloads{profile_id="acct_a", state="downloading"}'
+        values: '3x40'
+      - series: 'torrentd_upload_mode_reasserts_total{profile_id="acct_a"}'
+        values: '0x9 1x30'
+      - series: 'torrentd_boot_upload_mode_reasserts{profile_id="acct_a"}'
+        values: '0x40'
+      - series: 'torrentd_downloads{profile_id="acct_b", state="downloading"}'
+        values: '3x40'
+      - series: 'torrentd_upload_mode_reasserts_total{profile_id="acct_b"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: TorrentdUploadModeReasserted
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: TorrentdUploadModeReasserted
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              profile_id: acct_a
+            exp_annotations:
+              summary: "In profile acct_a, a torrent that is no download was out of upload mode, or a torrent carried a flag that can lift it; the daemon put it back, and the journal names it"
+      - eval_time: 30m
+        alertname: TorrentdUploadModeReasserted
+        exp_alerts: []
+
+  # A breach the boot counted before the first scrape: 2 at the first sample,
+  # flat. The boot gauge fires it for the life of the process.
+  - interval: 1m
+    input_series:
+      - series: 'torrentd_upload_mode_reasserts_total{profile_id="acct_a"}'
+        values: '2x40'
+      - series: 'torrentd_boot_upload_mode_reasserts{profile_id="acct_a"}'
+        values: '2x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: TorrentdUploadModeReasserted
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              profile_id: acct_a
+            exp_annotations:
+              summary: "In profile acct_a, a torrent that is no download was out of upload mode, or a torrent carried a flag that can lift it; the daemon put it back, and the journal names it"
+
+  # The disk is unmounted at 5m and back at 20m. The downloads it stopped are
+  # its own alert's to report, not TorrentdDownloadsStopped's.
+  - interval: 1m
+    input_series:
+      - series: 'torrentd_download_dir_held{profile_id="acct_a", reason="dir_missing"}'
+        values: '0x4 1x14 0x20'
+      - series: 'torrentd_download_dir_held{profile_id="acct_a", reason="low_space"}'
+        values: '0x40'
+      - series: 'torrentd_downloads{profile_id="acct_a", state="stopped"}'
+        values: '0x4 2x14 0x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: TorrentdDownloadDirMissing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: TorrentdDownloadDirMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              profile_id: acct_a
+              reason: dir_missing
+            exp_annotations:
+              summary: "The download_dir of profile acct_a is missing or not marked, so its downloads are stopped; mount its disk (it goes on seeding)"
+      - eval_time: 15m
+        alertname: TorrentdDownloadSpaceLow
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: TorrentdDownloadsStopped
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: TorrentdDownloadDirMissing
+        exp_alerts: []
+
+  # Less free than the reserve from 5m on, with downloads waiting for it.
+  - interval: 1m
+    input_series:
+      - series: 'torrentd_download_dir_held{profile_id="acct_a", reason="low_space"}'
+        values: '0x4 1x40'
+      - series: 'torrentd_download_dir_held{profile_id="acct_a", reason="dir_missing"}'
+        values: '0x44'
+      - series: 'torrentd_downloads{profile_id="acct_a", state="stopped"}'
+        values: '0x4 2x40'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: TorrentdDownloadSpaceLow
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: TorrentdDownloadSpaceLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              profile_id: acct_a
+              reason: low_space
+            exp_annotations:
+              summary: "The disk of profile acct_a's download_dir has less free than download_free_space_reserve, so its downloads are stopped until there is a tenth more than that (it goes on seeding)"
+      - eval_time: 30m
+        alertname: TorrentdDownloadDirMissing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: TorrentdDownloadsStopped
+        exp_alerts: []
+
+  # Two downloads stopped by a refused write, with nothing wrong with the
+  # directory. The retry starts them again at 10m, to fail within the minute,
+  # and for good at 30m. acct_b's own directory is held, which says nothing
+  # about acct_a's.
+  - interval: 1m
+    input_series:
+      - series: 'torrentd_downloads{profile_id="acct_a", state="stopped"}'
+        values: '0 0 2x7 0 2x19 0x20'
+      - series: 'torrentd_download_dir_held{profile_id="acct_a", reason="low_space"}'
+        values: '0x50'
+      - series: 'torrentd_download_dir_held{profile_id="acct_b", reason="low_space"}'
+        values: '1x50'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: TorrentdDownloadsStopped
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: TorrentdDownloadsStopped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              profile_id: acct_a
+              state: stopped
+            exp_annotations:
+              summary: "2 downloads in profile acct_a have been stopped by a failed write or an error for 15 minutes; `download.reason` in the API, and torrentctl, say why for each"
+      - eval_time: 40m
+        alertname: TorrentdDownloadsStopped
+        exp_alerts: []
+
+  # One download no peer sends anything to, until 10m. acct_b has none.
+  - interval: 1m
+    input_series:
+      - series: 'torrentd_downloads_stalled{profile_id="acct_a"}'
+        values: '0 0 1x7 0x10'
+      - series: 'torrentd_downloads_stalled{profile_id="acct_b"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TorrentdDownloadsStalled
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TorrentdDownloadsStalled
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              profile_id: acct_a
+            exp_annotations:
+              summary: "1 downloads in profile acct_a have got no further for 30 minutes: no peer has what they lack, or none can be reached"
+      - eval_time: 12m
+        alertname: TorrentdDownloadsStalled
+        exp_alerts: []
+
+  # acct_a takes a bad piece a minute, acct_b three in the hour.
+  - interval: 1m
+    input_series:
+      - series: 'torrentd_hash_failures_total{profile_id="acct_a"}'
+        values: '0+1x30 30x90'
+      - series: 'torrentd_hash_failures_total{profile_id="acct_b"}'
+        values: '0 1 2 3x120'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: TorrentdDownloadHashFailures
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: TorrentdDownloadHashFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              profile_id: acct_a
+            exp_annotations:
+              summary: "More than 10 pieces downloaded in profile acct_a in the last hour failed their hash check; its peers are sending bad data, or this host's memory is corrupting it"
+      - eval_time: 115m
+        alertname: TorrentdDownloadHashFailures
+        exp_alerts: []
+
   # ---- boot and persistence ---------------------------------------------
   - interval: 1m
     input_series:
@@ -2394,6 +2581,20 @@ tests:
         values: '0x20'
       - series: 'torrentd_boot_torrent_load_failures{profile_id="acct_a", source="resume_add"}'
         values: '0x20'
+      - series: 'torrentd_upload_mode_reasserts_total{profile_id="acct_a"}'
+        values: '0x20'
+      - series: 'torrentd_boot_upload_mode_reasserts{profile_id="acct_a"}'
+        values: '0x20'
+      - series: 'torrentd_downloads{profile_id="acct_a", state="stopped"}'
+        values: '0x20'
+      - series: 'torrentd_downloads_stalled{profile_id="acct_a"}'
+        values: '0x20'
+      - series: 'torrentd_download_dir_held{profile_id="acct_a", reason="dir_missing"}'
+        values: '0x20'
+      - series: 'torrentd_download_dir_held{profile_id="acct_a", reason="low_space"}'
+        values: '0x20'
+      - series: 'torrentd_hash_failures_total{profile_id="acct_a"}'
+        values: '0x20'
     alert_rule_test:
       - eval_time: 20m
         alertname: TorrentdDown
@@ -2433,4 +2634,22 @@ tests:
         exp_alerts: []
       - eval_time: 20m
         alertname: TorrentdBootLoadFailures
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: TorrentdUploadModeReasserted
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: TorrentdDownloadDirMissing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: TorrentdDownloadSpaceLow
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: TorrentdDownloadsStopped
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: TorrentdDownloadsStalled
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: TorrentdDownloadHashFailures
         exp_alerts: []

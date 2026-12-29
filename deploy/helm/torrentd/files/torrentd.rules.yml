@@ -516,6 +516,69 @@ groups:
         annotations:
           summary: "{{ $value }} torrents in profile {{ $labels.profile_id }} are down on a disk error the daemon no longer retries; repair the storage, then recheck and resume those the journal names as having outlasted every check that are still in phase disk_error (the phase alone also lists torrents still being retried, and the journal alone torrents since recovered or removed)"
 
+      # ---- downloads ---------------------------------------------------
+      - alert: TorrentdUploadModeReasserted
+        # A torrent found where it could take payload nobody asked it to. A
+        # download out of upload mode to fetch its payload is not one: the
+        # daemon counts only a torrent that is no download, or has completed,
+        # and a flag no torrent may carry.
+        expr: >
+          increase(torrentd_upload_mode_reasserts_total[15m]) > 0
+          or torrentd_boot_upload_mode_reasserts > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "In profile {{ $labels.profile_id }}, a torrent that is no download was out of upload mode, or a torrent carried a flag that can lift it; the daemon put it back, and the journal names it"
+
+      - alert: TorrentdDownloadDirMissing
+        expr: torrentd_download_dir_held{reason="dir_missing"} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The download_dir of profile {{ $labels.profile_id }} is missing or not marked, so its downloads are stopped; mount its disk (it goes on seeding)"
+
+      - alert: TorrentdDownloadSpaceLow
+        expr: torrentd_download_dir_held{reason="low_space"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The disk of profile {{ $labels.profile_id }}'s download_dir has less free than download_free_space_reserve, so its downloads are stopped until there is a tenth more than that (it goes on seeding)"
+
+      - alert: TorrentdDownloadsStopped
+        # What the two rules above do not name: a full disk under a reserve of
+        # 0, a used-up quota, a refused write, a file or torrent error. The
+        # retry starts such a download again for a moment each time, which the
+        # maximum over 5 minutes rides out.
+        expr: |
+          max_over_time(torrentd_downloads{state="stopped"}[5m]) > 0
+            unless on (instance, job, profile_id) torrentd_download_dir_held == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} downloads in profile {{ $labels.profile_id }} have been stopped by a failed write or an error for 15 minutes; `download.reason` in the API, and torrentctl, say why for each"
+
+      - alert: TorrentdDownloadsStalled
+        # The series itself waits 30 minutes. Often no more than a torrent
+        # whose seeds are gone, which nothing on this host is wrong with.
+        expr: torrentd_downloads_stalled > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $value }} downloads in profile {{ $labels.profile_id }} have got no further for 30 minutes: no peer has what they lack, or none can be reached"
+
+      - alert: TorrentdDownloadHashFailures
+        # A few bad pieces are routine: libtorrent discards each and bans the
+        # peers that send them. It reads no boot gauge: the few a boot could
+        # count before the first scrape do not decide an hour's total.
+        expr: increase(torrentd_hash_failures_total[1h]) > 10
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 10 pieces downloaded in profile {{ $labels.profile_id }} in the last hour failed their hash check; its peers are sending bad data, or this host's memory is corrupting it"
+
       # ---- boot and persistence ----------------------------------------
       - alert: TorrentdBootLoadFailures
         expr: torrentd_boot_torrent_load_failures > 0

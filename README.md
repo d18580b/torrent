@@ -309,7 +309,8 @@ that needs one answers `409 profile-unavailable` naming the failure reason.
   them all, and open one for its files (with priorities), trackers and upload
   limit.
 - **Adding.** Add a torrent from a magnet, a path on the server, or a local
-  `.torrent` file.
+  `.torrent` file: to seed what is there, or to download it, every file or
+  those you choose before you start it.
 - **Profiles.** See each profile's tunnel and port-forward health, with a
   fenced profile distinguished from one that never came up.
 - **The pool.** Browse and scan it, check for drift, verify, adopt with a

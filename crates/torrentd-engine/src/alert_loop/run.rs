@@ -110,6 +110,8 @@ pub(super) fn run(
     let mut tracker_failures = TrackerFailureLog::default();
     // What each profile's translation failure count was when last published.
     let mut translate_errors = TranslateErrors::default();
+    // How long each download has gone without getting any further.
+    let mut download_watch = downloads::Watch::default();
 
     loop {
         // 0) Liveness stamp. Written at the top of every iteration so a loop
@@ -317,12 +319,14 @@ pub(super) fn run(
                 &state,
                 resume.as_ref(),
                 torrents.as_ref(),
+                metrics.as_ref(),
             );
             last_post_updates = now;
         }
         if now.saturating_duration_since(last_post_stats) >= POST_STATS_INTERVAL {
             source.post_stats_all();
             publish_given_up_retries(&source, &state, &metrics);
+            download_watch.publish(&source, &state, &metrics, now);
             last_post_stats = now;
         }
         if now.saturating_duration_since(last_resume_save) >= RESUME_SAVE_INTERVAL {

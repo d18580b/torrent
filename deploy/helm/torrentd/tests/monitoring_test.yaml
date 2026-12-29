@@ -54,6 +54,16 @@ tests:
               severity: critical
             annotations:
               summary: "torrentd on {{ $labels.instance }} is not answering scrapes"
+      - contains:
+          path: spec.groups[0].rules
+          content:
+            alert: TorrentdDownloadDirMissing
+            expr: torrentd_download_dir_held{reason="dir_missing"} == 1
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "The download_dir of profile {{ $labels.profile_id }} is missing or not marked, so its downloads are stopped; mount its disk (it goes on seeding)"
 
   - it: ships the dashboard with the Grafana sidecar label
     values: [values/kill-switch.yaml]
@@ -67,6 +77,9 @@ tests:
       - matchRegex:
           path: data["torrentd.json"]
           pattern: '"uid": "torrentd"'
+      - matchRegex:
+          path: data["torrentd.json"]
+          pattern: 'torrentd_downloads_stalled'
 
   - it: renders no monitoring objects by default
     values: [values/host-only.yaml]

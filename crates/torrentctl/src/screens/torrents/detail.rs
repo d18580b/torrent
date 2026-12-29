@@ -79,13 +79,18 @@ pub enum Entry {
 }
 
 /// The actions tab, in order, with their keys.
-pub const ENTRIES: [(Entry, &str, &str); 7] = [
+pub const ENTRIES: [(Entry, &str, &str); 8] = [
     (
         Entry::Act(Action::Pause),
         "p",
         "pause: stop announcing and serving peers",
     ),
     (Entry::Act(Action::Resume), "r", "resume"),
+    (
+        Entry::Act(Action::Start),
+        "s",
+        "start a download that waits for its files to be chosen",
+    ),
     (
         Entry::Act(Action::Recheck),
         "c",
@@ -159,6 +164,48 @@ impl Detail {
             .as_ref()
             .and_then(|t| t.session.as_option())
             .and_then(|s| s.name.as_option().map(String::as_str))
+    }
+
+    /// What it is doing as a download, where it is one that has not
+    /// completed.
+    pub fn download(&self) -> Option<&types::TorrentSummaryDownload> {
+        match (&self.torrent, &self.summary) {
+            (Some(t), _) => t.download.as_option(),
+            (None, Some(s)) => s.download.as_option(),
+            (None, None) => None,
+        }
+    }
+
+    /// The bytes its session counts for a download, or for what was one.
+    fn totals(&self) -> Option<&types::TorrentSessionDownloadTotals> {
+        self.torrent
+            .as_ref()
+            .and_then(|t| t.session.as_option())
+            .and_then(|s| s.download_totals.as_option())
+    }
+
+    /// Whether its payload came from peers, or is to.
+    pub fn downloaded(&self) -> bool {
+        self.download().is_some() || self.totals().is_some_and(|t| t.downloaded > 0)
+    }
+}
+
+/// What a download that waits for its files needs, by the Files tab's keys.
+const CHOOSE_FILES: &str = "choose its files with + or =, then s starts it";
+
+/// Why a download is not downloading, in an operator's words. At most 46
+/// characters, which is what its row holds.
+pub(super) fn reason_text(reason: types::TorrentDownloadReason) -> &'static str {
+    use types::TorrentDownloadReason as R;
+    match reason {
+        R::DiskFull => "the disk is full",
+        R::QuotaExceeded => "the disk quota is used up",
+        R::WriteRefused => "a write was refused; it is tried again",
+        R::LowSpace => "less disk space is free than the reserve",
+        R::DirMissing => "its download_dir is missing or not marked",
+        R::DiskError => "a file could not be read or written",
+        R::Error => "libtorrent set an error; the journal has it",
+        R::ProfileUnavailable => "its profile is fenced or offline",
     }
 }
 
@@ -393,14 +440,34 @@ fn overview(
             return;
         }
     };
-    let left = vec![
+    let mut left = vec![
         kv(theme, "infohash", Span::raw(summary.infohash.clone())),
         kv(theme, "profile", Span::raw(summary.profile_id.clone())),
-        kv(
+    ];
+    let download = summary.download.as_option();
+    match download {
+        // Its phase is `incomplete` until it completes, whatever it does.
+        Some(d) => {
+            left.push(kv(
+                theme,
+                "download",
+                state_span(theme, &d.state.to_string()),
+            ));
+            if let Some(reason) = d.reason.as_option() {
+                let text = Span::styled(reason_text(*reason), theme.fg(Tone::Warn));
+                left.push(kv(theme, "because", text));
+            } else if d.state == types::DownloadState::AwaitingSelection {
+                let text = Span::styled(CHOOSE_FILES, theme.fg(Tone::Warn));
+                left.push(kv(theme, "next", text));
+            }
+        }
+        None => left.push(kv(
             theme,
             "phase",
             state_span(theme, &summary.phase.to_string()),
-        ),
+        )),
+    }
+    left.extend([
         kv(theme, "progress", Span::raw(fmt::percent(summary.progress))),
         kv(
             theme,
@@ -423,9 +490,13 @@ fn overview(
             Span::raw(fmt::bytes(summary.total_payload_uploaded)),
         ),
         kv(theme, "peers", Span::raw(fmt::count(summary.num_peers))),
-        kv(theme, "finished", Span::raw(yes_no(summary.is_finished))),
-        kv(theme, "seeding", Span::raw(yes_no(summary.is_seeding))),
-    ];
+    ]);
+    if download.is_none() {
+        left.extend([
+            kv(theme, "finished", Span::raw(yes_no(summary.is_finished))),
+            kv(theme, "seeding", Span::raw(yes_no(summary.is_seeding))),
+        ]);
+    }
     let mut right = vec![Line::from(Span::styled(
         format!("{:>16}", "session"),
         theme.title(),
@@ -457,6 +528,39 @@ fn overview(
                     .map(fmt::bytes)
                     .map_or_else(unknown, Span::raw),
             ));
+            if let Some(totals) = detail.totals() {
+                if download.is_some() {
+                    let wanted = if totals.wanted == 0 {
+                        Span::styled("no file chosen", theme.fg(Tone::Muted))
+                    } else {
+                        Span::raw(format!(
+                            "{} of {}",
+                            fmt::bytes(totals.wanted_done),
+                            fmt::bytes(totals.wanted)
+                        ))
+                    };
+                    right.push(kv(theme, "wanted", wanted));
+                }
+                if detail.downloaded() {
+                    let mut taken = fmt::bytes(totals.downloaded);
+                    if totals.payload_rate > 0 {
+                        taken.push_str(&format!(", now {}", fmt::rate(totals.payload_rate)));
+                    }
+                    right.push(kv(theme, "downloaded", Span::raw(taken)));
+                }
+                if download.is_some() {
+                    // Bad data from peers, and what came twice.
+                    right.push(kv(
+                        theme,
+                        "thrown away",
+                        Span::raw(format!(
+                            "{} bad, {} redundant",
+                            fmt::bytes(totals.failed),
+                            fmt::bytes(totals.redundant)
+                        )),
+                    ));
+                }
+            }
             right.push(kv(theme, "save path", Span::raw(session.save_path.clone())));
             right.push(kv(
                 theme,
@@ -523,6 +627,15 @@ fn files(detail: &Detail, theme: &Theme, tick: u64, frame: &mut Frame, area: Rec
     }
     if let Some(e) = &files.error {
         line.push(Span::styled(format!("  ✖ {e}"), theme.fg(Tone::Bad)));
+    }
+    if detail
+        .download()
+        .is_some_and(|d| d.state == types::DownloadState::AwaitingSelection)
+    {
+        line.push(Span::styled(
+            format!("  ‖ {CHOOSE_FILES}"),
+            theme.fg(Tone::Warn),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(line)), status);
     if files.items.is_empty() {
@@ -699,7 +812,8 @@ fn actions(detail: &Detail, theme: &Theme, mutations: bool, frame: &mut Frame, a
     let mut lines = Vec::new();
     for (i, (entry, key, text)) in ENTRIES.iter().enumerate() {
         let selected = i == detail.action_selected;
-        let disabled = matches!(entry, Entry::Act(Action::RemoveFiles)) && !mutations;
+        let disabled =
+            matches!(entry, Entry::Act(Action::RemoveFiles)) && !mutations && !detail.downloaded();
         let marker = if selected { "› " } else { "  " };
         let mut spans = vec![
             Span::raw(marker),
@@ -779,8 +893,8 @@ pub(super) fn load_detail(detail: &mut Detail, ctx: &Ctx<'_>) -> Vec<Effect> {
 /// Files tab, and only a list that fits one request. A longer list would take
 /// a request per thousand files on every change, and files do not change
 /// while a torrent seeds (a priority edit updates its row in place). Such a
-/// list is left as it is; reopening the torrent reloads it, in as many
-/// requests as it needs.
+/// list is left as it is, a download's too, whose overview still shows how far
+/// it is; reopening the torrent reloads it, in as many requests as it needs.
 pub(super) fn rereads_files(detail: &Detail) -> bool {
     detail.tab == Tab::Files && detail.files.items.len() <= caps::PAGE_MAX
 }

@@ -4,8 +4,8 @@ use kynos::prelude::*;
 use libtorrent_safe::DownloadCounters;
 use libtorrent_safe::InfoHash;
 use serde::Serialize;
+use torrentd_engine::downloads::Doing;
 use torrentd_engine::downloads::Download;
-use torrentd_engine::downloads::DownloadStage;
 use torrentd_engine::downloads::Gate;
 use torrentd_engine::downloads::Hold;
 use torrentd_engine::downloads::WriteStop;
@@ -159,6 +159,21 @@ pub enum DownloadState {
     Finishing,
 }
 
+impl From<Doing> for DownloadState {
+    fn from(doing: Doing) -> Self {
+        match doing {
+            Doing::Adding => Self::Adding,
+            Doing::AwaitingMetadata => Self::AwaitingMetadata,
+            Doing::AwaitingSelection => Self::AwaitingSelection,
+            Doing::Checking => Self::Checking,
+            Doing::Downloading => Self::Downloading,
+            Doing::Stopped => Self::Stopped,
+            Doing::Paused => Self::Paused,
+            Doing::Finishing => Self::Finishing,
+        }
+    }
+}
+
 /// What keeps a download from downloading. A client should show a value it
 /// does not know as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Schema, Serialize)]
@@ -190,50 +205,39 @@ impl TorrentDownload {
     /// What `d`, a download of `profile` whose last state is `st`, is doing.
     fn of(s: &AppState, profile: &ProfileId, d: &Download, st: Option<&TorrentState>) -> Self {
         use torrentd_engine::TorrentPhase as P;
-        let because = |state, reason| Self {
-            state,
-            reason: Some(reason),
-        };
-        let just = |state| Self {
-            state,
-            reason: None,
-        };
+        let gate = s.state.download_gate(profile);
+        let doing = Doing::of(d, st, gate);
         let write_stop = d.stopped.map(|stop| match stop {
             WriteStop::NoSpace => DownloadReason::DiskFull,
             WriteStop::Quota => DownloadReason::QuotaExceeded,
             WriteStop::Refused => DownloadReason::WriteRefused,
         });
-        let Some(st) = st else {
-            return just(DownloadState::Adding);
-        };
-        match st.reported_phase() {
-            P::Paused => {
+        let reason = match (doing, st.map(TorrentState::reported_phase)) {
+            // Paused by the operator or the fence, or by libtorrent with the
+            // error that stopped it. The disk-error retry is armed for an
+            // error of a file, and not for one of the torrent.
+            (Doing::Paused | Doing::Stopped, Some(P::Paused)) => {
                 let fenced = unfenced_engine(s, profile).is_err();
                 let fenced = fenced.then_some(DownloadReason::ProfileUnavailable);
-                Self {
-                    state: DownloadState::Paused,
-                    reason: fenced.or(write_stop),
-                }
+                let error = (doing == Doing::Stopped).then(|| match st {
+                    Some(st) if st.retry.is_some() => DownloadReason::DiskError,
+                    _ => DownloadReason::Error,
+                });
+                fenced.or(write_stop).or(error)
             }
-            P::Checking => just(DownloadState::Checking),
-            P::Errored => because(DownloadState::Stopped, DownloadReason::Error),
-            P::DiskError => because(
-                DownloadState::Stopped,
-                write_stop.unwrap_or(DownloadReason::DiskError),
-            ),
-            _ if d.stage != DownloadStage::Fetching => just(DownloadState::Finishing),
-            P::AwaitingMetadata => just(DownloadState::AwaitingMetadata),
-            _ if d.selecting => just(DownloadState::AwaitingSelection),
-            _ => match (write_stop, s.state.download_gate(profile)) {
-                (Some(reason), _) => because(DownloadState::Stopped, reason),
-                (None, Gate::Open) => just(DownloadState::Downloading),
-                (None, Gate::Held(Hold::LowSpace)) => {
-                    because(DownloadState::Stopped, DownloadReason::LowSpace)
-                }
-                (None, Gate::Off | Gate::Held(Hold::DirMissing)) => {
-                    because(DownloadState::Stopped, DownloadReason::DirMissing)
-                }
-            },
+            (Doing::Stopped, Some(P::Errored)) => Some(DownloadReason::Error),
+            (Doing::Stopped, Some(P::DiskError)) => {
+                Some(write_stop.unwrap_or(DownloadReason::DiskError))
+            }
+            (Doing::Stopped, _) => Some(write_stop.unwrap_or(match gate {
+                Gate::Held(Hold::LowSpace) => DownloadReason::LowSpace,
+                Gate::Off | Gate::Open | Gate::Held(Hold::DirMissing) => DownloadReason::DirMissing,
+            })),
+            _ => None,
+        };
+        Self {
+            state: doing.into(),
+            reason,
         }
     }
 
@@ -442,5 +446,27 @@ mod tests {
             assert_eq!(json, phase.to_string());
         }
         assert!("Seeding".parse::<TorrentPhase>().is_err());
+    }
+
+    /// The `state` label of `torrentd_downloads` is the API's word for it.
+    #[test]
+    fn the_metrics_name_a_downloads_state_as_the_api_does() {
+        let all = [
+            Doing::Adding,
+            Doing::AwaitingMetadata,
+            Doing::AwaitingSelection,
+            Doing::Checking,
+            Doing::Downloading,
+            Doing::Stopped,
+            Doing::Paused,
+            Doing::Finishing,
+        ];
+        assert_eq!(all.len(), torrentd_engine::downloads::DOWNLOAD_STATES.len());
+        for doing in all {
+            assert_eq!(
+                serde_json::to_value(DownloadState::from(doing)).unwrap(),
+                torrentd_engine::downloads::DOWNLOAD_STATES[doing as usize],
+            );
+        }
     }
 }

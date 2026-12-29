@@ -214,6 +214,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("/", "filter"),
     ("f/F", "profile/phase"),
     ("p/r", "pause/resume"),
+    ("s", "start a download"),
     ("d/D", "remove/+files"),
     ("c/a", "recheck/reannounce"),
     ("P/U", "pause/resume all"),
@@ -273,6 +274,7 @@ pub fn on_key(state: &State, key: KeyEvent) -> Option<Msg> {
     let action = match key.code {
         KeyCode::Char('p') => Some(Action::Pause),
         KeyCode::Char('r') => Some(Action::Resume),
+        KeyCode::Char('s') => Some(Action::Start),
         KeyCode::Char('c') => Some(Action::Recheck),
         KeyCode::Char('a') => Some(Action::Reannounce),
         KeyCode::Char('d') => Some(Action::Remove),
@@ -545,6 +547,7 @@ pub fn update(state: &mut State, msg: Msg, ctx: &Ctx<'_>) -> Vec<Effect> {
             let text = match action {
                 Action::Pause => format!("paused {short}"),
                 Action::Resume => format!("resumed {short}"),
+                Action::Start => format!("{short} may download the files chosen"),
                 Action::Recheck => {
                     format!(
                         "recheck accepted for {short}; it shows `checking` once its check starts, \
@@ -922,11 +925,15 @@ fn added(
                 .as_option()
                 .and_then(|s| s.name.as_option().cloned())
                 .unwrap_or_else(|| "a magnet (name once metadata arrives)".to_owned());
-            let text = format!(
+            let mut text = format!(
                 "added {name} · {} to {}",
                 fmt::short_hash(&torrent.infohash),
                 torrent.profile_id
             );
+            let waits = |d: &add::Dialog| d.download == add::Download::Choose;
+            if current && state.add.as_ref().is_some_and(waits) {
+                text.push_str("; choose its files, then `s` starts it");
+            }
             // The torrent exists either way, so the list reloads; only the
             // add still on screen moves the view to it.
             if current {

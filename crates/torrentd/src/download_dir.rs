@@ -10,7 +10,8 @@
 //! ([`open_at_boot`]), and [`run`] checks each again every [`POLL_INTERVAL`]
 //! until the shutdown closes the sessions. What a check finds is set as the
 //! profile's download gate ([`torrentd_engine::downloads::Gate`]), which stops
-//! the downloads and nothing else: the profile goes on seeding.
+//! the downloads and nothing else: the profile goes on seeding. It is also
+//! what the `download_dir_*` series say.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -27,6 +28,7 @@ use torrentd_engine::downloads::Hold;
 use torrentd_engine::downloads::Intent;
 use torrentd_engine::DownloadConfig;
 use torrentd_engine::InfoHash;
+use torrentd_engine::MetricsSink;
 use torrentd_engine::ProfileConfig;
 use torrentd_engine::ProfileId;
 use torrentd_engine::StateMap;
@@ -59,6 +61,22 @@ type Found = Result<u64, String>;
 
 /// The check itself, replaceable in tests.
 type Probe = Arc<dyn Fn(&Path) -> Found + Send + Sync>;
+
+/// How a directory is checked, and how long that may take.
+#[derive(Clone)]
+struct Check {
+    probe: Probe,
+    timeout: Duration,
+}
+
+impl Check {
+    fn new() -> Self {
+        Self {
+            probe: Arc::new(probe),
+            timeout: PROBE_TIMEOUT,
+        }
+    }
+}
 
 /// Check `dir` now. The marker and the free space are both read through one
 /// open directory, so both describe the same filesystem.
@@ -129,11 +147,48 @@ fn decide(before: Gate, found: &Found, reserve: u64) -> Gate {
     }
 }
 
-/// Set `entry`'s gate by what a check found, and log it where it changed.
-fn settle(entry: &ProfileEntry, downloads: &DownloadConfig, state: &StateMap, found: &Found) {
+/// The `reason` values of `download_dir_held`.
+pub(crate) const HELD_REASONS: &[&str] = &["dir_missing", "low_space"];
+
+/// Export what a check found, and the `gate` it called for.
+fn publish(
+    profile: &ProfileId,
+    reserve: u64,
+    gate: Gate,
+    found: &Found,
+    metrics: &dyn MetricsSink,
+) {
+    let id = ("profile_id", profile.as_str());
+    // Not a 0, which would say that the disk is full, nor the last figure,
+    // which would say that it is still there.
+    let free = found.as_ref().map_or(f64::NAN, |free| *free as f64);
+    metrics.set_gauge("download_dir_free_bytes", free, &[id]);
+    metrics.set_gauge("download_dir_reserve_bytes", reserve as f64, &[id]);
+    let held = match gate {
+        Gate::Held(Hold::DirMissing) => Some("dir_missing"),
+        Gate::Held(Hold::LowSpace) => Some("low_space"),
+        Gate::Off | Gate::Open => None,
+    };
+    for &reason in HELD_REASONS {
+        let value = if held == Some(reason) { 1.0 } else { 0.0 };
+        metrics.set_gauge("download_dir_held", value, &[id, ("reason", reason)]);
+    }
+}
+
+/// Set `entry`'s gate by what a check found, export both, and log the gate
+/// where it changed.
+fn settle(
+    entry: &ProfileEntry,
+    downloads: &DownloadConfig,
+    state: &StateMap,
+    metrics: &dyn MetricsSink,
+    found: &Found,
+) {
     let before = state.download_gate(entry.id());
-    let gate = decide(before, found, downloads.free_space_reserve);
+    let reserve = downloads.free_space_reserve;
+    let gate = decide(before, found, reserve);
     set_gate(&*entry.engine, state, entry.id(), gate);
+    publish(entry.id(), reserve, gate, found, metrics);
     if gate == before {
         return;
     }
@@ -174,25 +229,29 @@ pub(crate) type Unanswered = HashMap<ProfileId, tokio::task::JoinHandle<Found>>;
 /// Check every opted-in profile's directory once, before the scans load any
 /// download, and set its gate. A profile that names none keeps the gate it
 /// has, which is off.
-pub(crate) async fn open_at_boot(profiles: &ProfileRegistry, state: &StateMap) -> Unanswered {
-    open_at_boot_with(profiles, state, Arc::new(probe), PROBE_TIMEOUT).await
+pub(crate) async fn open_at_boot(
+    profiles: &ProfileRegistry,
+    state: &StateMap,
+    metrics: &dyn MetricsSink,
+) -> Unanswered {
+    open_at_boot_with(profiles, state, metrics, &Check::new()).await
 }
 
 async fn open_at_boot_with(
     profiles: &ProfileRegistry,
     state: &StateMap,
-    probe: Probe,
-    timeout: Duration,
+    metrics: &dyn MetricsSink,
+    how: &Check,
 ) -> Unanswered {
     let checks = profiles.iter().filter_map(|entry| {
         let downloads = entry.config.downloads.as_ref()?;
-        let mut check = start(&probe, &downloads.dir);
+        let mut check = start(&how.probe, &downloads.dir);
         Some(async move {
-            let (found, unanswered) = match within(timeout, &mut check).await {
+            let (found, unanswered) = match within(how.timeout, &mut check).await {
                 Ok(found) => (found, None),
                 Err(after) => (unanswered(after), Some((entry.id().clone(), check))),
             };
-            settle(entry, downloads, state, &found);
+            settle(entry, downloads, state, metrics, &found);
             unanswered
         })
     });
@@ -229,17 +288,18 @@ fn unanswered(timeout: Duration) -> Found {
 pub(crate) async fn run(
     profiles: Arc<ProfileRegistry>,
     state: Arc<StateMap>,
+    metrics: Arc<dyn MetricsSink>,
     stop: FencingStopped,
     unanswered: Unanswered,
 ) {
     run_with(
         profiles,
         state,
+        metrics,
         stop,
         unanswered,
-        Arc::new(probe),
+        Check::new(),
         POLL_INTERVAL,
-        PROBE_TIMEOUT,
     )
     .await;
 }
@@ -247,24 +307,24 @@ pub(crate) async fn run(
 async fn run_with(
     profiles: Arc<ProfileRegistry>,
     state: Arc<StateMap>,
+    metrics: Arc<dyn MetricsSink>,
     mut stop: FencingStopped,
     mut unanswered: Unanswered,
-    probe: Probe,
+    how: Check,
     interval: Duration,
-    timeout: Duration,
 ) {
     let gate = stop.gate();
     // Each directory on its own: one that hangs holds back no other.
     let watches = profiles.iter().filter_map(|entry| {
         let downloads = entry.config.downloads.as_ref()?;
         let pending = unanswered.remove(entry.id());
-        let (gate, probe, state) = (&gate, &probe, &*state);
+        let (gate, how, state, metrics) = (&gate, &how, &*state, &*metrics);
         Some(async move {
             if let Some(check) = pending {
                 // ignore-result: as in `watch`, its answer is out of date.
                 let _ = check.await;
             }
-            watch(entry, downloads, state, gate, probe, interval, timeout).await;
+            watch(entry, downloads, state, metrics, gate, how, interval).await;
         })
     });
     tokio::select! {
@@ -280,16 +340,16 @@ async fn watch(
     entry: &ProfileEntry,
     downloads: &DownloadConfig,
     state: &StateMap,
+    metrics: &dyn MetricsSink,
     gate: &FencingGate,
-    probe: &Probe,
+    how: &Check,
     interval: Duration,
-    timeout: Duration,
 ) {
-    let settle = |found: &Found| gate.run(|| settle(entry, downloads, state, found));
+    let settle = |found: &Found| gate.run(|| settle(entry, downloads, state, metrics, found));
     loop {
         tokio::time::sleep(interval).await;
-        let mut check = start(probe, &downloads.dir);
-        match within(timeout, &mut check).await {
+        let mut check = start(&how.probe, &downloads.dir);
+        match within(how.timeout, &mut check).await {
             Ok(found) => {
                 settle(&found);
             }
@@ -358,6 +418,7 @@ mod tests {
     use torrentd_engine::AddParams;
     use torrentd_engine::MemoryTorrentStore;
     use torrentd_engine::MockEngine;
+    use torrentd_engine::NoopSink;
     use torrentd_engine::RecordedCall;
     use torrentd_engine::TorrentFlags;
 
@@ -472,6 +533,34 @@ mod tests {
         }
     }
 
+    /// Every check exports what it found, whether or not it changed the gate.
+    #[test]
+    fn a_check_exports_the_free_space_and_what_holds_the_downloads() {
+        let sink = crate::metrics_sink::PromSink::new();
+        let state = StateMap::new();
+        let (entry, _) = entry("p", Some(Path::new("/x")));
+        let downloads = entry.config.downloads.clone().unwrap();
+        for (found, free, missing, low) in [
+            (Ok(5_000), "5000", "0", "0"),
+            (Ok(4_000), "4000", "0", "0"),
+            (Ok(999), "999", "0", "1"),
+            (Err("gone".to_owned()), "NaN", "1", "0"),
+            (Ok(1_100), "1100", "0", "0"),
+        ] {
+            settle(&entry, &downloads, &state, &sink, &found);
+            let text = String::from_utf8(sink.render()).unwrap();
+            for line in [
+                format!("free_bytes{{profile_id=\"p\"}} {free}"),
+                "reserve_bytes{profile_id=\"p\"} 1000".to_owned(),
+                format!("held{{profile_id=\"p\",reason=\"dir_missing\"}} {missing}"),
+                format!("held{{profile_id=\"p\",reason=\"low_space\"}} {low}"),
+            ] {
+                let line = format!("torrentd_download_dir_{line}");
+                assert!(text.lines().any(|l| l == line), "{line}: {text}");
+            }
+        }
+    }
+
     /// Issue #827: the boot opens the gate only of a profile whose directory
     /// is marked, says so where one is not, and creates no marker.
     #[tokio::test]
@@ -488,7 +577,7 @@ mod tests {
             entry("seeds", None).0,
         ]);
         let state = StateMap::new();
-        open_at_boot(&profiles, &state).await;
+        open_at_boot(&profiles, &state, &NoopSink).await;
 
         let gate = |id: &str| state.download_gate(&torrentd_engine::ProfileId::new(id));
         assert_eq!(gate("marked"), Gate::Open);
@@ -528,19 +617,23 @@ mod tests {
         ]));
         let state = Arc::new(StateMap::new());
         let gate = || state.download_gate(&ProfileId::new("p"));
+        let hung = |timeout| Check {
+            probe: hung.clone(),
+            timeout,
+        };
         let bound = Duration::from_millis(20);
-        let unanswered = open_at_boot_with(&profiles, &state, hung.clone(), bound).await;
+        let unanswered = open_at_boot_with(&profiles, &state, &NoopSink, &hung(bound)).await;
         assert_eq!(gate(), Gate::Held(Hold::DirMissing));
 
         let stop = FencingStop::new();
         let monitor = tokio::spawn(run_with(
             profiles.clone(),
             state.clone(),
+            Arc::new(NoopSink),
             stop.subscribe(),
             unanswered,
-            hung,
+            hung(Duration::from_secs(20)),
             Duration::from_millis(1),
-            Duration::from_secs(20),
         ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(started.load(Ordering::SeqCst), 1, "none beside the first");
@@ -575,8 +668,11 @@ mod tests {
         let (entry, engine) = entry("p", Some(dir.path()));
         let profiles = Arc::new(ProfileRegistry::new(vec![entry]));
         let state = Arc::new(StateMap::new());
-        let bound = Duration::from_secs(2);
-        let unanswered = open_at_boot_with(&profiles, &state, probe.clone(), bound).await;
+        let how = Check {
+            probe,
+            timeout: Duration::from_secs(2),
+        };
+        let unanswered = open_at_boot_with(&profiles, &state, &NoopSink, &how).await;
         assert!(unanswered.is_empty());
         add(profiles.iter().next().unwrap(), &state);
         assert!(told(&engine).is_empty());
@@ -585,11 +681,11 @@ mod tests {
         let monitor = tokio::spawn(run_with(
             profiles.clone(),
             state.clone(),
+            Arc::new(NoopSink),
             stop.subscribe(),
             unanswered,
-            probe,
+            how,
             Duration::from_millis(5),
-            bound,
         ));
         let until = |want: Gate| {
             let state = state.clone();
