@@ -341,7 +341,8 @@ A torrent only ever seeds what is on disk unless it was added with
 ([running.md](../running.md)). `save_path` then defaults to that directory, or
 for a magnet to a directory in it named by the infohash, and the add is refused
 as [`download-overlap`](problems.md#download-overlap) where the download would
-write to another torrent's files.
+write to another torrent's files. `download` is decided at the add and never
+changes: a torrent added without it, or adopted from the pool, never downloads.
 
 ```bash
 curl -s localhost:8080/v1/torrents -H "Authorization: Bearer $TOKEN" \

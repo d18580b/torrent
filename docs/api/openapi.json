@@ -14352,7 +14352,7 @@
             "type": "integer",
             "minimum": 0.0,
             "format": "uint64",
-            "description": "Total download rate, in bytes per second. A seeding daemon keeps this\nnear zero."
+            "description": "Total download rate, in bytes per second. Near zero while no torrent\nadded with `download` is fetching its payload."
           },
           "pending_resume_count": {
             "type": "integer",

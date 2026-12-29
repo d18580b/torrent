@@ -134,8 +134,8 @@ pub struct Status {
     pub peers_total: u32,
     /// Total upload rate, in bytes per second.
     pub upload_rate_total: u64,
-    /// Total download rate, in bytes per second. A seeding daemon keeps this
-    /// near zero.
+    /// Total download rate, in bytes per second. Near zero while no torrent
+    /// added with `download` is fetching its payload.
     pub download_rate_total: u64,
     /// Resume-data saves requested and not yet written.
     pub pending_resume_count: u64,

@@ -2,7 +2,10 @@
 
 `torrentd` is a headless torrent seeding daemon for libraries already on disk; how large a
 library it has been measured at is what `mise run bench` reports, against
-[`crates/torrentd-bench/budgets.toml`](./crates/torrentd-bench/budgets.toml). The full architecture and
+[`crates/torrentd-bench/budgets.toml`](./crates/torrentd-bench/budgets.toml). It is seed-only
+unless a profile names a `download_dir`, and even there only a torrent added with
+`"download": true` fetches payload: a change must keep every other torrent, an adopted one
+included, in upload mode. The full architecture and
 non-goals are spelled out in [`README.md`](./README.md) and
 [`docs/running.md`](./docs/running.md). Read them before starting.
 
