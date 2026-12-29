@@ -490,7 +490,9 @@ A pod paused or starved of CPU for longer than that loses the mapping.
 
 Either set of values above with a `download_dir` on the profile that is to
 download, and a volume for it. A `vpn` profile takes the same keys, and its
-fence stops downloads as it stops seeding. Shown for the host-only one:
+fence stops downloads as it stops seeding. Shown for the host-only one. Helm
+replaces a list rather than merging it, so a values file layered over another
+repeats every profile and volume it is to keep, as this one does:
 
 ```yaml
 config:
@@ -506,6 +508,9 @@ payloadVolumes:
   - name: torrents
     mountPath: /data/torrents
     existingClaim: torrents
+  - name: library
+    mountPath: /data/library
+    existingClaim: library
   - name: downloads
     mountPath: /data/downloads
     existingClaim: downloads
