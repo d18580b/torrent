@@ -22,9 +22,18 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
         Alert::TorrentFinished { hdr } => {
             let _enter = ctx.span.enter();
             if let Some(ih) = hdr.infohash {
+                let selecting = ctx
+                    .state
+                    .download_of(&ctx.profile_id, &ih)
+                    .is_some_and(|d| d.selecting);
                 ctx.state.update(&ih, |st| {
                     st.is_finished = true;
-                    st.phase = TorrentPhase::Seeding;
+                    // With every file skipped it wants nothing, and so has it.
+                    st.phase = if selecting {
+                        TorrentPhase::Incomplete
+                    } else {
+                        TorrentPhase::Seeding
+                    };
                     st.phase_since_check = true;
                 });
                 info!(
@@ -55,8 +64,11 @@ pub(crate) fn apply(s: &TorrentStatusView, ctx: &HandlerCtx<'_>) {
         .as_ref()
         .and_then(|d| d.stopped)
         .is_some_and(WriteStop::is_disk_full);
+    let selecting = download.as_ref().is_some_and(|d| d.selecting);
     let gate = ctx.state.download_gate(&ctx.profile_id);
+    let mut wants_again = false;
     ctx.state.update(&s.handle.infohash, |st| {
+        wants_again = st.is_finished && !s.is_finished;
         st.last_alert = now;
         st.upload_rate = s.upload_rate;
         st.download_rate = s.download_rate;
@@ -126,6 +138,8 @@ pub(crate) fn apply(s: &TorrentStatusView, ctx: &HandlerCtx<'_>) {
                 // finished has a piece that was not written.
                 3 if !sticky => downloads::phase(download.as_ref(), gate),
                 4 | 5 if disk_full => TorrentPhase::DiskFull,
+                // Finished only in that every file is skipped for now.
+                4 | 5 if selecting && !sticky => TorrentPhase::Incomplete,
                 4 | 5 if st.phase == TorrentPhase::DiskError => st.phase,
                 4 | 5 => {
                     if s.is_seeding {
@@ -147,7 +161,7 @@ pub(crate) fn apply(s: &TorrentStatusView, ctx: &HandlerCtx<'_>) {
         st.phase_since_check = true;
     });
     match download {
-        Some(d) => downloads::follow_status(s, d, ctx),
+        Some(d) => downloads::follow_status(s, d, wants_again, ctx),
         None => reassert_no_download(s, ctx),
     }
 }

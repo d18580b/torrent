@@ -17,6 +17,7 @@ use std::path::PathBuf;
 #[cfg(any(test, feature = "test-support"))]
 use dashmap::DashMap;
 use libtorrent_safe::InfoHash;
+use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::batch_writer::WriteErrorHook;
@@ -156,6 +157,24 @@ pub trait TorrentStore: Send + Sync + std::fmt::Debug {
     /// download, beside its `.torrent`. The next boot adds it as one.
     fn record_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError>;
 
+    /// Record, as durably, where `(profile, ih)` stands with the choice of its
+    /// files. [`Selection::Pending`] records it as a download too;
+    /// [`Selection::Made`] does nothing where there is no record. What else the
+    /// record says is kept.
+    fn record_selection(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        selection: Selection,
+    ) -> Result<(), TorrentStoreError>;
+
+    /// What [`TorrentStore::record_selection`] last recorded.
+    fn download_selection(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<Selection, TorrentStoreError>;
+
     /// Whether `(profile, ih)` is recorded as a download. An error where that
     /// cannot be told.
     fn is_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<bool, TorrentStoreError>;
@@ -202,6 +221,57 @@ pub trait TorrentStore: Send + Sync + std::fmt::Debug {
     ) -> Result<Option<Vec<u8>>, TorrentStoreError>;
 }
 
+/// Whether a download waits for its files to be chosen.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum Selection {
+    /// It never did.
+    #[default]
+    NotAsked,
+    /// It takes no payload until they are.
+    Pending,
+    /// They were, and it was started. Which, its resume data says: this is
+    /// recorded only once that is on disk.
+    Made,
+}
+
+/// What a download record says beside being there.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct DownloadRecord {
+    /// The payload must be checked before the download completes.
+    check: bool,
+    selection: Selection,
+}
+
+impl DownloadRecord {
+    /// One line for each thing it says, so that a plain download's is empty.
+    fn encode(self) -> Vec<u8> {
+        let mut text = Vec::new();
+        if self.check {
+            text.extend_from_slice(b"check\n");
+        }
+        match self.selection {
+            Selection::NotAsked => {}
+            Selection::Pending => text.extend_from_slice(b"select\n"),
+            Selection::Made => text.extend_from_slice(b"selected\n"),
+        }
+        text
+    }
+
+    /// A line this does not know reads as a check: the one answer that costs
+    /// time and no payload.
+    fn decode(text: &[u8]) -> Self {
+        let mut record = Self::default();
+        for line in text.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            match line {
+                b"select" => record.selection = Selection::Pending,
+                b"selected" => record.selection = Selection::Made,
+                _ => record.check = true,
+            }
+        }
+        record
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum TorrentStoreError {
     #[error(transparent)]
@@ -226,6 +296,8 @@ pub struct FsTorrentStore {
     magnets: PartitionedDir,
     trackers: PartitionedDir,
     downloads: PartitionedDir,
+    /// Held while a download record is read and written back.
+    download_records: Mutex<()>,
 }
 
 impl FsTorrentStore {
@@ -237,6 +309,7 @@ impl FsTorrentStore {
             magnets: PartitionedDir::new(base.clone(), MAGNET_SUFFIX, "magnet"),
             trackers: PartitionedDir::new(base.clone(), TRACKERS_SUFFIX, "trackers"),
             downloads: PartitionedDir::new(base, DOWNLOAD_SUFFIX, "download"),
+            download_records: Mutex::new(()),
         }
     }
 
@@ -277,6 +350,35 @@ impl FsTorrentStore {
     pub fn trackers_path_for(&self, profile: &ProfileId, ih: &InfoHash) -> PathBuf {
         self.trackers.path_for(profile, ih)
     }
+
+    fn download_record(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<DownloadRecord, TorrentStoreError> {
+        let text = self.downloads.read(profile, ih)?;
+        Ok(DownloadRecord::decode(&text.unwrap_or_default()))
+    }
+
+    /// Change the download record of `(profile, ih)`, where there is one.
+    fn change_download(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        change: impl FnOnce(&mut DownloadRecord),
+    ) -> Result<(), TorrentStoreError> {
+        let _one_at_a_time = self.download_records.lock();
+        let Some(text) = self.downloads.read(profile, ih)? else {
+            return Ok(());
+        };
+        let was = DownloadRecord::decode(&text);
+        let mut record = was;
+        change(&mut record);
+        if record != was {
+            self.downloads.write(profile, ih, &record.encode())?;
+        }
+        Ok(())
+    }
 }
 
 /// The save-path sidecar's suffix, beside `<infohash>.torrent`.
@@ -289,12 +391,8 @@ const MAGNET_SUFFIX: &str = ".magnet";
 const TRACKERS_SUFFIX: &str = ".trackers";
 
 /// The download record's suffix, beside `<infohash>.torrent`. That the file is
-/// there is the record. It is empty, or holds [`CHECK_FIRST`].
+/// there is the record; what it holds is a [`DownloadRecord`].
 const DOWNLOAD_SUFFIX: &str = ".download";
-
-/// What a download record holds once the payload must be checked before the
-/// download completes.
-const CHECK_FIRST: &[u8] = b"check\n";
 
 /// The trackers sidecar's text: one announce URL per line, a blank line
 /// between tiers. A URL holding a line break, which no tracker's does, could
@@ -468,10 +566,31 @@ impl TorrentStore for FsTorrentStore {
         profile: &ProfileId,
         ih: &InfoHash,
     ) -> Result<(), TorrentStoreError> {
-        if self.downloads.exists(profile, ih)? {
-            self.downloads.write(profile, ih, CHECK_FIRST)?;
+        self.change_download(profile, ih, |r| r.check = true)
+    }
+
+    fn record_selection(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        selection: Selection,
+    ) -> Result<(), TorrentStoreError> {
+        if selection == Selection::Pending && !self.downloads.exists(profile, ih)? {
+            let record = DownloadRecord {
+                selection,
+                ..DownloadRecord::default()
+            };
+            return Ok(self.downloads.write(profile, ih, &record.encode())?);
         }
-        Ok(())
+        self.change_download(profile, ih, |r| r.selection = selection)
+    }
+
+    fn download_selection(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<Selection, TorrentStoreError> {
+        Ok(self.download_record(profile, ih)?.selection)
     }
 
     fn download_needs_check(
@@ -479,8 +598,7 @@ impl TorrentStore for FsTorrentStore {
         profile: &ProfileId,
         ih: &InfoHash,
     ) -> Result<bool, TorrentStoreError> {
-        let record = self.downloads.read(profile, ih)?;
-        Ok(record.is_some_and(|text| !text.is_empty()))
+        Ok(self.download_record(profile, ih)?.check)
     }
 
     fn clear_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
@@ -511,8 +629,8 @@ pub struct MemoryTorrentStore {
     save_paths: DashMap<(ProfileId, InfoHash), String>,
     magnets: DashMap<(ProfileId, InfoHash), String>,
     trackers: DashMap<(ProfileId, InfoHash), Vec<Vec<String>>>,
-    /// Each recorded download, and whether it needs a check.
-    downloads: DashMap<(ProfileId, InfoHash), bool>,
+    /// Each recorded download.
+    downloads: DashMap<(ProfileId, InfoHash), DownloadRecord>,
     unreadable: std::sync::atomic::AtomicU64,
 }
 
@@ -674,8 +792,33 @@ impl TorrentStore for MemoryTorrentStore {
     }
 
     fn record_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
-        self.downloads.insert((profile.clone(), *ih), false);
+        self.downloads
+            .insert((profile.clone(), *ih), DownloadRecord::default());
         Ok(())
+    }
+
+    fn record_selection(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+        selection: Selection,
+    ) -> Result<(), TorrentStoreError> {
+        let key = (profile.clone(), *ih);
+        if selection == Selection::Pending {
+            self.downloads.entry(key).or_default().selection = selection;
+        } else if let Some(mut record) = self.downloads.get_mut(&key) {
+            record.selection = selection;
+        }
+        Ok(())
+    }
+
+    fn download_selection(
+        &self,
+        profile: &ProfileId,
+        ih: &InfoHash,
+    ) -> Result<Selection, TorrentStoreError> {
+        let record = self.downloads.get(&(profile.clone(), *ih));
+        Ok(record.map(|r| r.selection).unwrap_or_default())
     }
 
     fn is_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<bool, TorrentStoreError> {
@@ -687,8 +830,8 @@ impl TorrentStore for MemoryTorrentStore {
         profile: &ProfileId,
         ih: &InfoHash,
     ) -> Result<(), TorrentStoreError> {
-        if let Some(mut check) = self.downloads.get_mut(&(profile.clone(), *ih)) {
-            *check = true;
+        if let Some(mut record) = self.downloads.get_mut(&(profile.clone(), *ih)) {
+            record.check = true;
         }
         Ok(())
     }
@@ -698,8 +841,8 @@ impl TorrentStore for MemoryTorrentStore {
         profile: &ProfileId,
         ih: &InfoHash,
     ) -> Result<bool, TorrentStoreError> {
-        let check = self.downloads.get(&(profile.clone(), *ih));
-        Ok(check.is_some_and(|check| *check))
+        let record = self.downloads.get(&(profile.clone(), *ih));
+        Ok(record.is_some_and(|r| r.check))
     }
 
     fn clear_download(&self, profile: &ProfileId, ih: &InfoHash) -> Result<(), TorrentStoreError> {
@@ -1038,5 +1181,61 @@ mod tests {
         store.write(&p, &ih, b"t").unwrap();
         assert_eq!(store.read(&p, &ih).unwrap().as_deref(), Some(&b"t"[..]));
         assert_eq!(store.read(&ProfileId::new("q"), &ih).unwrap(), None);
+    }
+
+    /// Both facts a download record holds outlast a change of the other, and
+    /// a record written before it held the second still reads.
+    #[test]
+    fn a_download_record_keeps_its_check_and_its_selection_apart() {
+        let dir = tempdir().unwrap();
+        let fs = FsTorrentStore::new(dir.path());
+        let memory = MemoryTorrentStore::new();
+        let p = ProfileId::new("p");
+        let ih = InfoHash([0x5a; 20]);
+        for store in [&fs as &dyn TorrentStore, &memory] {
+            let read = || {
+                (
+                    store.is_download(&p, &ih).unwrap(),
+                    store.download_needs_check(&p, &ih).unwrap(),
+                    store.download_selection(&p, &ih).unwrap(),
+                )
+            };
+            // No record: nothing to add to.
+            store.record_download_check(&p, &ih).unwrap();
+            store.record_selection(&p, &ih, Selection::Made).unwrap();
+            assert_eq!(read(), (false, false, Selection::NotAsked));
+
+            store.record_selection(&p, &ih, Selection::Pending).unwrap();
+            assert_eq!(read(), (true, false, Selection::Pending));
+            store.record_download_check(&p, &ih).unwrap();
+            assert_eq!(read(), (true, true, Selection::Pending));
+            store.record_selection(&p, &ih, Selection::Made).unwrap();
+            assert_eq!(read(), (true, true, Selection::Made));
+            store.record_selection(&p, &ih, Selection::Pending).unwrap();
+            assert_eq!(read(), (true, true, Selection::Pending));
+
+            store.delete(&p, &ih).unwrap();
+            assert_eq!(read(), (false, false, Selection::NotAsked));
+            store.record_download(&p, &ih).unwrap();
+            assert_eq!(read(), (true, false, Selection::NotAsked));
+        }
+        let path = dir
+            .path()
+            .join("p")
+            .join(format!("{}.download", ih.to_hex()));
+        for (text, check, selection) in [
+            ("check\n", true, Selection::NotAsked),
+            ("select\n", false, Selection::Pending),
+            ("check\nselected\n", true, Selection::Made),
+            ("later\n", true, Selection::NotAsked),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(fs.download_needs_check(&p, &ih).unwrap(), check, "{text:?}");
+            assert_eq!(
+                fs.download_selection(&p, &ih).unwrap(),
+                selection,
+                "{text:?}"
+            );
+        }
     }
 }

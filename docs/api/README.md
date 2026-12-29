@@ -325,13 +325,51 @@ has:
   configuration.
 - **`pool.allow_mutations`**: without it, mutation plans and
   `DELETE /v1/torrents/{infohash}?delete_files=true` answer `403`
-  [`mutations-disabled`](problems.md#mutations-disabled).
+  [`mutations-disabled`](problems.md#mutations-disabled). A torrent in its
+  profile's `download_dir` is the exception.
 
 The alert drill's `fault-injection` build adds `POST /v1/faults`, tagged
 `testing`. No deployment runs that build, and the committed document does not
 include it. Such a binary exits 78 at startup unless `TORRENTD_FAULT_INJECTION=1`
 is set, which only the drill does, and exports
 `torrentd_build_fault_injection 1` while it runs.
+
+## Downloading
+
+A torrent only ever seeds what is on disk unless it was added with
+`"download": true`, on a profile that names a `download_dir`
+([running.md](../running.md)). `save_path` then defaults to that directory, or
+for a magnet to a directory in it named by the infohash, and the add is refused
+as [`download-overlap`](problems.md#download-overlap) where the download would
+write to another torrent's files.
+
+```bash
+curl -s localhost:8080/v1/torrents -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{
+    "profile_id": "public", "download": true, "select_files": true,
+    "source": {"kind": "magnet", "uri": "magnet:?xt=urn:btih:…"}}'
+```
+
+`select_files` has it wait with every file skipped, a magnet fetching only its
+metadata. Once `download.state` is `awaiting_selection`:
+
+1. read `GET /v1/torrents/{infohash}/files`;
+2. give each file to download a priority of 1 to 7 with
+   `PUT /v1/torrents/{infohash}/files/{index}/priority`;
+3. `POST /v1/torrents/{infohash}/start`.
+
+A daemon killed within moments of the start, before the choice is on disk, has
+the download at `awaiting_selection` again: check the priorities and start it
+once more.
+
+**`download`** on a torrent says what it is doing in `state`, and in `reason`
+what keeps it from going on. It is `null` for a torrent that is no download,
+and becomes `null` once a download has completed and only seeds. The older
+`phase` keeps its values, so a client that knows nothing of downloads still
+reads them: a download in progress is `incomplete`, one stopped for want of
+space `disk_error`, and one that completed with some files skipped `idle`, which
+serves what it has. `session.download_totals`, on one torrent, has the bytes
+wanted, there, received, failed and redundant, and stays after completion.
 
 ## Deleting a torrent's payload
 
@@ -355,6 +393,14 @@ itself:
   payload lies outside every managed root (under `default_save_path`, say),
   is refused this way; remove it without `delete_files` and handle its files
   by hand.
+- **A download needs no index.** The files of a torrent in its profile's
+  `download_dir`, half downloaded or complete, are what the daemon wrote. They
+  need no `allow_mutations`, and go to `<download_dir>/.torrentd-trash/` with
+  the `.<infohash>.parts` file libtorrent keeps pieces of skipped files in,
+  unless another torrent has one of them or one is not a plain file inside the
+  directory. The directories that leaves empty are removed, and nothing else in
+  the `download_dir` is touched. The trash takes space on the same disk until
+  you empty it.
 - **The files go to the trash, never away.** The torrent leaves its session
   without libtorrent deleting anything, then each file is checked against the
   index again and moved to

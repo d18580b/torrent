@@ -530,7 +530,7 @@ fn an_open_trackers_tab_is_polled_while_the_stream_is_up() {
             "infohash": infohash, "profile_id": "acct_a", "phase": "seeding",
             "progress": 1.0, "upload_rate": 0, "download_rate": 0,
             "total_uploaded": 0, "total_payload_uploaded": 0, "num_peers": 0,
-            "is_finished": true, "is_seeding": true,
+            "is_finished": true, "is_seeding": true, "download": null,
         }],
         "next_cursor": null,
     }));

@@ -20,6 +20,7 @@ use crate::http::security::Bearer;
 use crate::http::security::Caller;
 use crate::http::security::Read;
 use crate::http::security::Write;
+use crate::http::v1::torrents::TorrentDownload;
 use crate::http::v1::Server;
 
 /// The version of this API, as `/v1` spells it.
@@ -75,7 +76,8 @@ pub struct PoolInfo {
     pub configured: bool,
     /// Whether `[pool] allow_mutations` is set: mutation plans and
     /// `DELETE /v1/torrents/{infohash}?delete_files=true`, which moves a
-    /// torrent's payload to the trash, need it.
+    /// torrent's payload to the trash, need it. That of a torrent in its
+    /// profile's `download_dir` does not.
     pub allow_mutations: bool,
 }
 
@@ -526,8 +528,9 @@ pub async fn stream_events(
 /// the pool's overview and plans render:
 ///
 /// - every assigned torrent's profile, phase, progress, rates, transfer
-///   totals, peer count and flags, so a phase change on a torrent whose rates
-///   do not move (paused against idle, an error, a recheck starting) shows;
+///   totals, peer count, flags and what it does as a download, so a phase
+///   change on a torrent whose rates do not move (paused against idle, an
+///   error, a recheck starting) shows;
 /// - every profile's status, tunnel address, forwarded port, fence count,
 ///   desired state and whether its session runs;
 /// - the pool index's generation (bumped by every scan's match), its adoption
@@ -649,6 +652,7 @@ fn state_fingerprint(s: &AppState) -> u64 {
                 st.total_payload_uploaded,
                 st.num_peers,
                 (st.is_finished, st.is_seeding, st.has_error),
+                TorrentDownload::read(s, ih, profile, Some(&st)),
             )),
             None => hash_of(&(ih, profile)),
         });

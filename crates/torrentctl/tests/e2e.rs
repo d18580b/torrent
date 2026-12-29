@@ -302,6 +302,8 @@ async fn the_generated_client_drives_a_real_daemon() {
         .add_torrent(types::AddTorrentRequest {
             profile_id: PROFILE.to_owned(),
             save_path: api::Nullable::Absent,
+            download: api::Nullable::Absent,
+            select_files: api::Nullable::Absent,
             source: types::TorrentSource::Magnet(Box::new(types::TorrentSourceMagnet {
                 kind: types::TorrentSourceMagnetKind::Magnet,
                 uri: format!("magnet:?xt=urn:btih:{MAGNET_HEX}&dn=e2e"),
@@ -327,6 +329,8 @@ async fn the_generated_client_drives_a_real_daemon() {
         .add_torrent(types::AddTorrentRequest {
             profile_id: PROFILE.to_owned(),
             save_path: api::Nullable::Absent,
+            download: api::Nullable::Absent,
+            select_files: api::Nullable::Absent,
             source: types::TorrentSource::Magnet(Box::new(types::TorrentSourceMagnet {
                 kind: types::TorrentSourceMagnetKind::Magnet,
                 uri: format!("magnet:?xt=urn:btih:{MAGNET_HEX}"),

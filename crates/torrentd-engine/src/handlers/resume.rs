@@ -69,7 +69,7 @@ pub fn handle(alert: &Alert, ctx: &mut HandlerCtx<'_>) {
             };
             match written {
                 Ok(()) => {
-                    crate::downloads::note_saved(&ih, ctx);
+                    crate::downloads::note_saved(&ih, data.as_bytes(), ctx);
                     debug!(
                         target: "torrentd_engine::handler::resume",
                         infohash = %ih,

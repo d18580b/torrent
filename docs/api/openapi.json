@@ -2151,7 +2151,7 @@
           "torrents"
         ],
         "summary": "Add a torrent.",
-        "description": "From a magnet URI, a `.torrent` on the daemon's filesystem, or a\n`.torrent` in the request (base64). The infohash is computed before any\nsession sees the torrent, so an infohash already assigned anywhere is\n`409 torrent-exists` and the session never receives a duplicate; a hybrid\ntorrent is checked under its truncated v2 infohash as well as its v1 one.\nA magnet must carry the torrent's v1 infohash (`xt=urn:btih:`): one with\nonly `xt=urn:btmh:` is `422 invalid-metainfo`. When the\nprofile sets `allowed_tracker_domains`, every tracker the torrent announces\nto — a `.torrent`'s announce list, a magnet's `tr=` — must be on it, and\nthere must be at least one; when it also sets `allowed_tracker_urls`, every\nannounce URL must fall under one of those account prefixes. A `.torrent`'s\npayload is hashed before the torrent seeds, and a payload that is absent,\ntruncated or not yet fully written ends `incomplete` and never announces\nitself complete. The torrent is added `paused` and waits for a slot in\nthe daemon's check queue, which starts it once fewer than\n`[pool] max_concurrent_verify` checks (4 without `[pool]`) are running,\nadoptions' and rechecks' included; it is `checking` from then until the\ncheck ends. Pausing it while it waits leaves it paused, and resuming it\nstarts its check at once. The daemon never\ndownloads, so supply the payload, then recheck it with\n`POST /v1/torrents/{infohash}/recheck`. The response is the torrent as its\nsession first reports it; its `phase` is `unknown` until the first state\nupdate.",
+        "description": "From a magnet URI, a `.torrent` on the daemon's filesystem, or a\n`.torrent` in the request (base64). The infohash is computed before any\nsession sees the torrent, so an infohash already assigned anywhere is\n`409 torrent-exists` and the session never receives a duplicate; a hybrid\ntorrent is checked under its truncated v2 infohash as well as its v1 one.\nA magnet must carry the torrent's v1 infohash (`xt=urn:btih:`): one with\nonly `xt=urn:btmh:` is `422 invalid-metainfo`. When the\nprofile sets `allowed_tracker_domains`, every tracker the torrent announces\nto — a `.torrent`'s announce list, a magnet's `tr=` — must be on it, and\nthere must be at least one; when it also sets `allowed_tracker_urls`, every\nannounce URL must fall under one of those account prefixes. A `.torrent`'s\npayload is hashed before the torrent seeds, and a payload that is absent,\ntruncated or not yet fully written ends `incomplete` and never announces\nitself complete. The torrent is added `paused` and waits for a slot in\nthe daemon's check queue, which starts it once fewer than\n`[pool] max_concurrent_verify` checks (4 without `[pool]`) are running,\nadoptions' and rechecks' included; it is `checking` from then until the\ncheck ends. Pausing it while it waits leaves it paused, and resuming it\nstarts its check at once. The torrent never downloads, so supply the\npayload, then recheck it with `POST /v1/torrents/{infohash}/recheck`. The\nresponse is the torrent as its session first reports it; its `phase` is\n`unknown` until the first state update.\n\n`download` asks for the payload from peers instead. The profile must name\na `download_dir` (`403 downloads-not-allowed`), which must be in place\n(`409 download-dir-unavailable`). The files it would write are compared\nwith those of every other torrent the daemon holds or has on record and\nwith the pool index's claims, and one another torrent has, or may have, is\n`409 download-overlap`; while a magnet has no metadata, that is anything\nin its directory. A file already there that belongs to no other torrent is\ntaken for this one's: it is checked, and what does not match is\ndownloaded over it. The download checks what is there, then starts, unless\n`select_files` has it wait.",
         "operationId": "add_torrent",
         "requestBody": {
           "content": {
@@ -2197,7 +2197,7 @@
             }
           },
           "403": {
-            "description": "Forbidden",
+            "description": "Forbidden; Downloads are not allowed",
             "headers": {
               "WWW-Authenticate": {
                 "description": "Sent when the credential lacks a required scope, per RFC 6750 section 3.1.",
@@ -2236,6 +2236,21 @@
                             "type": {
                               "type": "string",
                               "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#insufficient-scope"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#downloads-not-allowed"
                             }
                           }
                         }
@@ -2501,7 +2516,7 @@
             }
           },
           "409": {
-            "description": "Torrent exists; The profile is unavailable",
+            "description": "Torrent exists; The download directory is unavailable; The download overlaps another torrent; The profile is unavailable",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2519,7 +2534,40 @@
                             }
                           }
                         }
-                      ]
+                      ],
+                      "title": "Torrent exists"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#download-dir-unavailable"
+                            }
+                          }
+                        }
+                      ],
+                      "title": "The download directory is unavailable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#download-overlap"
+                            }
+                          }
+                        }
+                      ],
+                      "title": "The download overlaps another torrent"
                     },
                     {
                       "allOf": [
@@ -2629,7 +2677,7 @@
           "torrents"
         ],
         "summary": "Read one torrent.",
-        "description": "Everything the listing reports, plus what only its session can answer:\n`name`, `total_size`, `save_path`, `upload_limit_bytes_per_sec` and\n`added_at`. Those are `null` when no session holds the torrent (its profile\nfailed to come up, or the boot left it unloaded), or when the session\ncould not be asked; the rest is still reported.",
+        "description": "Everything the listing reports, plus what only its session can answer:\n`name`, `total_size`, `save_path`, `upload_limit_bytes_per_sec`,\n`added_at` and `download_totals`. Those are `null` when no session holds the torrent (its profile\nfailed to come up, or the boot left it unloaded), or when the session\ncould not be asked; the rest is still reported.",
         "operationId": "get_torrent",
         "parameters": [
           {
@@ -2863,7 +2911,7 @@
           "torrents"
         ],
         "summary": "Remove a torrent.",
-        "description": "Removes it from its session and clears its assignment, so the infohash can\nbe added again. Its resume file, `.torrent` and recorded save path are\ndeleted before the answer, so a restart after a `204` does not load it\nagain. `delete_files=true` also moves the payload into the trash\nof the managed root it lies in, never unlinking it, and needs `[pool]\nallow_mutations` and `confirm` repeating the infohash. It is refused,\nchanging nothing, unless every file is under a managed root, claimed by\nthis torrent alone in the pool index, listed at the same path by no other\ntorrent any session holds, and unchanged since the scan that indexed it;\nwhile another assigned torrent is held by no session, its files cannot be\ncompared, and that refuses too. A torrent whose profile has no running\nsession, or that the boot left unloaded, is cleared from the daemon's\nrecords alone (`delete_files` is refused there: nothing can reach the\npayload). One the boot left unloaded whose resume file or `.torrent` its\nprofile's stores still hold is `409 torrent-unloaded`, changing nothing:\nthose files are what the next boot loads it from. A torrent still being\nadded is `409 torrent-adding`; retry once it lists a phase other than\n`unknown`.",
+        "description": "Removes it from its session and clears its assignment, so the infohash can\nbe added again. Its resume file, `.torrent` and recorded save path are\ndeleted before the answer, so a restart after a `204` does not load it\nagain. `delete_files=true` also moves the payload into the trash\nof the managed root it lies in, never unlinking it, and needs `[pool]\nallow_mutations` and `confirm` repeating the infohash. It is refused,\nchanging nothing, unless every file is under a managed root, claimed by\nthis torrent alone in the pool index, listed at the same path by no other\ntorrent any session holds, and unchanged since the scan that indexed it;\nwhile another assigned torrent is held by no session, its files cannot be\ncompared, and that refuses too. A torrent whose profile has no running\nsession, or that the boot left unloaded, is cleared from the daemon's\nrecords alone (`delete_files` is refused there: nothing can reach the\npayload). One the boot left unloaded whose resume file or `.torrent` its\nprofile's stores still hold is `409 torrent-unloaded`, changing nothing:\nthose files are what the next boot loads it from. A torrent still being\nadded is `409 torrent-adding`; retry once it lists a phase other than\n`unknown`.\n\nA torrent in its profile's `download_dir`, whether its download is in\nprogress or has completed, needs no `allow_mutations` and no scan for\n`delete_files=true`: its files, those it has only part of included, and\nwhat libtorrent keeps beside them of skipped ones, go to\n`<download_dir>/.torrentd-trash/` once its session is done writing them,\nand the directories that leaves empty are removed. Nothing else in the\ndirectory is touched. It is refused, changing nothing, while another\ntorrent has one of those files or cannot be compared, or one is not a plain\nfile inside the directory. Without `delete_files` all of it stays where it\nis, and adding the torrent there again goes on from it.",
         "operationId": "delete_torrent",
         "parameters": [
           {
@@ -2878,7 +2926,7 @@
           {
             "name": "delete_files",
             "in": "query",
-            "description": "Also move the payload into the trash of the managed root it lies in\n(`<root>/.torrentd-trash/torrent-<infohash>-<unix seconds>/`). Needs\n`[pool] allow_mutations` and `confirm`; `false` when absent.",
+            "description": "Also move the payload into the trash of the managed root it lies in\n(`<root>/.torrentd-trash/torrent-<infohash>-<unix seconds>/`), or of\nits profile's `download_dir` where it lies there. Needs `confirm`, and\noutside a `download_dir` `[pool] allow_mutations`; `false` when absent.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -4331,6 +4379,321 @@
                       "required": [
                         "profile_status"
                       ]
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/torrents/{infohash}/start": {
+      "post": {
+        "tags": [
+          "torrents"
+        ],
+        "summary": "Start a download whose files have been chosen.",
+        "description": "For one added with `select_files`: set the priority of each file it is to\nfetch with `PUT /v1/torrents/{infohash}/files/{index}/priority`, every one\nbeing skipped until then, and start it. It fetches nothing before. `204`\nfor one already started, which it leaves as it is. A pause is not lifted:\na paused download starts once it is resumed, and one whose disk is short of\nspace once there is room. A daemon that is killed or loses power within\nmoments of a start, before the choice of files is on disk, has the download\nwait again (`awaiting_selection`); start it again. Refused while the profile\nis fenced or offline, as resuming is.",
+        "operationId": "start_torrent",
+        "parameters": [
+          {
+            "name": "infohash",
+            "in": "path",
+            "description": "The torrent's v1 infohash (truncated v2 for a v2-only torrent), 40 hex\ndigits in either case.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/InfoHashHex"
+            }
+          }
+        ],
+        "responses": {
+          "401": {
+            "description": "Unauthorized",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The challenge the client must answer, per RFC 9110 section 11.6.1.",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Bearer"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Sent when the credential lacks a required scope, per RFC 6750 section 3.1.",
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Bearer error=\"insufficient_scope\""
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "about:blank"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#insufficient-scope"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        },
+                        "errors": {
+                          "items": {
+                            "properties": {
+                              "pointer": {
+                                "type": "string",
+                                "format": "json-pointer"
+                              },
+                              "detail": {
+                                "type": "string"
+                              }
+                            },
+                            "type": "object",
+                            "required": [
+                              "pointer",
+                              "detail"
+                            ]
+                          },
+                          "type": "array"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "the request succeeded and there is no content to send",
+            "headers": {
+              "X-Request-Id": {
+                "description": "The identifier this request is correlated by",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "traceparent": {
+                "description": "The W3C trace context of the span this request ran in\n(`00-<trace id>-<span id>-<flags>`): the trace a log line or an\nexported span of this request is found under. Absent only where the\ndaemon has no trace context to give.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "No cache may store this response, per RFC 9111 section 5.2.2.5",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-store"
+                    }
+                  }
+                }
+              },
+              "Referrer-Policy": {
+                "description": "A request this response causes carries no `Referer`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "no-referrer"
+                    }
+                  }
+                }
+              },
+              "X-Content-Type-Options": {
+                "description": "The response is not to be read as any type but its `Content-Type`",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string",
+                      "const": "nosniff"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Metadata pending; Not a download; The profile is unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#metadata-pending"
+                            }
+                          }
+                        }
+                      ],
+                      "title": "Metadata pending"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#not-a-download"
+                            }
+                          }
+                        }
+                      ],
+                      "title": "Not a download"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Problem"
+                        },
+                        {
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#profile-unavailable"
+                            },
+                            "profile_status": {
+                              "$ref": "#/components/schemas/ProfileUnavailableReason"
+                            }
+                          },
+                          "required": [
+                            "profile_status"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#internal"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Torrent not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "https://github.com/d18580b/torrent/blob/master/docs/api/problems.md#torrent-not-found"
+                        }
+                      }
                     }
                   ]
                 }
@@ -11968,7 +12331,7 @@
           "torrents"
         ],
         "summary": "Set a file's download priority.",
-        "description": "Priority 0 skips the file. The torrent stays in upload mode whatever the\npriority, so this decides what a later recheck or relocation expects, not\nwhat is fetched. A magnet without metadata has no files yet:\n`409 metadata-pending`.",
+        "description": "Priority 0 skips the file. For a download, that is a file it does not\nfetch, and the others are fetched in the order of their priority; one\nwaiting for its files to be chosen fetches none before\n`POST /v1/torrents/{infohash}/start`. Every other torrent fetches nothing\nwhatever the priority, which then decides only what a later recheck or\nrelocation expects. A magnet without metadata has no files yet:\n`409 metadata-pending`.",
         "operationId": "set_file_priority",
         "parameters": [
           {
@@ -13890,7 +14253,7 @@
           },
           "allow_mutations": {
             "type": "boolean",
-            "description": "Whether `[pool] allow_mutations` is set: mutation plans and\n`DELETE /v1/torrents/{infohash}?delete_files=true`, which moves a\ntorrent's payload to the trash, need it."
+            "description": "Whether `[pool] allow_mutations` is set: mutation plans and\n`DELETE /v1/torrents/{infohash}?delete_files=true`, which moves a\ntorrent's payload to the trash, need it. That of a torrent in its\nprofile's `download_dir` does not."
           }
         },
         "type": "object",
@@ -14218,6 +14581,58 @@
         "pattern": "^[0-9a-fA-F]{40}$",
         "description": "A torrent's infohash as the API spells it: 40 hex digits.\n\nA torrent is named by its v1 infohash, a hybrid (v1+v2) torrent's\nincluded; only a v2-only torrent, which has none, is named by its v2\ninfohash truncated to its first 20 bytes.\n\nEmitted lowercase; accepted in either case, in a path and in a body alike.\nAnything else is refused where it is parsed — a `400` in a path, a `422`\nin a body — before a handler sees it."
       },
+      "DownloadState": {
+        "type": "string",
+        "enum": [
+          "adding",
+          "awaiting_metadata",
+          "awaiting_selection",
+          "checking",
+          "downloading",
+          "stopped",
+          "paused",
+          "finishing"
+        ],
+        "description": "What a download is doing. A client should take a value it does not know as\na download in progress."
+      },
+      "DownloadReason": {
+        "type": "string",
+        "enum": [
+          "disk_full",
+          "quota_exceeded",
+          "write_refused",
+          "low_space",
+          "dir_missing",
+          "disk_error",
+          "error",
+          "profile_unavailable"
+        ],
+        "description": "What keeps a download from downloading. A client should show a value it\ndoes not know as it is."
+      },
+      "TorrentDownload": {
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/DownloadState",
+            "description": "What it is doing."
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DownloadReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What keeps it from downloading. `null` while nothing does but its own\n`state`, a pause by the operator included."
+          }
+        },
+        "type": "object",
+        "required": [
+          "state"
+        ],
+        "description": "What a download is doing about its payload."
+      },
       "TorrentSummary": {
         "properties": {
           "infohash": {
@@ -14235,7 +14650,7 @@
           "progress": {
             "type": "number",
             "format": "float",
-            "description": "Fraction of the payload present and verified, 0 to 1."
+            "description": "Fraction of the payload present and verified, 0 to 1: of the files a\ndownload is to fetch, where some are skipped."
           },
           "upload_rate": {
             "type": "integer",
@@ -14247,7 +14662,7 @@
             "type": "integer",
             "minimum": 0.0,
             "format": "uint64",
-            "description": "Download rate, in bytes per second. A seeding daemon keeps this near\nzero."
+            "description": "Download rate, in bytes per second. Near zero for a torrent that is no\ndownload."
           },
           "total_uploaded": {
             "type": "integer",
@@ -14275,6 +14690,17 @@
           "is_seeding": {
             "type": "boolean",
             "description": "Whether the torrent is seeding."
+          },
+          "download": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TorrentDownload"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a torrent added with `download` is doing about its payload. `null`\nfor every other torrent, and once the download has completed: it seeds\nfrom then on like any other."
           }
         },
         "type": "object",
@@ -14334,6 +14760,56 @@
         ],
         "description": "One violated constraint."
       },
+      "DownloadTotals": {
+        "properties": {
+          "wanted": {
+            "type": "integer",
+            "minimum": 0.0,
+            "format": "uint64",
+            "description": "The size of the files that are not skipped, in whole pieces: a piece\none of them shares with a skipped file counts in full."
+          },
+          "wanted_done": {
+            "type": "integer",
+            "minimum": 0.0,
+            "format": "uint64",
+            "description": "How much of `wanted` is there."
+          },
+          "downloaded": {
+            "type": "integer",
+            "minimum": 0.0,
+            "format": "uint64",
+            "description": "Payload received from peers since the torrent was added."
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "format": "uint64",
+            "description": "Received in pieces whose hash did not match, and thrown away. Starts\nagain from zero whenever the torrent resumes or has been checked."
+          },
+          "redundant": {
+            "type": "integer",
+            "minimum": 0.0,
+            "format": "uint64",
+            "description": "Received though it was there already. Starts again from zero whenever\n`failed` does."
+          },
+          "payload_rate": {
+            "type": "integer",
+            "minimum": 0.0,
+            "format": "uint64",
+            "description": "Payload received per second now, which `download_rate` counts together\nwith the protocol's own bytes."
+          }
+        },
+        "type": "object",
+        "required": [
+          "wanted",
+          "wanted_done",
+          "downloaded",
+          "failed",
+          "redundant",
+          "payload_rate"
+        ],
+        "description": "What a torrent has downloaded, in bytes. A torrent that only ever seeded\nhas downloaded nothing, and one that has completed keeps its totals."
+      },
       "TorrentSession": {
         "properties": {
           "name": {
@@ -14373,6 +14849,17 @@
             ],
             "format": "date-time",
             "description": "When the torrent was first added; `null` when libtorrent does not know."
+          },
+          "download_totals": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DownloadTotals"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the torrent has taken from its peers, over its whole life where\nnot said otherwise, and what it is still to take. `null` when its\nsession could not say."
           }
         },
         "type": "object",
@@ -16214,7 +16701,21 @@
               "string",
               "null"
             ],
-            "description": "Where to store the payload. Must lie inside `default_save_path` or a\nmanaged root; `default_save_path` when absent."
+            "description": "Where to store the payload. Must lie inside `default_save_path` or a\nmanaged root; `default_save_path` when absent. With `download`: an\nabsolute path inside the profile's `download_dir`, and that directory\nwhen absent. A magnet's download needs a directory of its own below it,\nand is given one named by the infohash when absent."
+          },
+          "download": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether to download the payload from peers into the profile's\n`download_dir`, which the profile must name. `false` when absent: the\ntorrent only ever seeds a payload that is there. It cannot be changed\nonce the torrent is added."
+          },
+          "select_files": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "With `download`: whether to wait with every file skipped until the\nones to download have been chosen, each by its priority, and the\ndownload started with `POST /v1/torrents/{infohash}/start`. A magnet\nfetches its metadata meanwhile, and nothing else. `false` when absent;\n`true` without `download` is refused."
           },
           "source": {
             "$ref": "#/components/schemas/TorrentSource",

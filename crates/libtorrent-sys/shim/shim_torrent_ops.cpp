@@ -303,6 +303,22 @@ extern "C" int lt_torrent_enforce_no_download(lt_session* s, lt_handle h) {
     LT_SHIM_CATCH(nullptr, 0, LT_ERR)
 }
 
+// Have a torrent dial the peers it knows, where it takes none of them for one
+// to dial. A finished torrent has no use for a seed, and is finished while
+// every file it is missing is skipped; once a file is wanted libtorrent does
+// not look at its peers again (torrent::resume_download), and would dial no
+// seed before some peer it had never heard of turned up. Forgotten and added
+// again, each is one to dial.
+static void redial_known_peers(lt::torrent_handle th) {
+    lt::torrent_status const st = th.status({});
+    if (st.connect_candidates > 0 || st.list_peers <= st.num_peers) return;
+    std::vector<lt::tcp::endpoint> const known = th.get_resume_data().peers;
+    if (known.empty()) return;
+    th.clear_peers();
+    for (auto const& peer : known)
+        th.connect_peer(peer, lt::peer_info::resume_data);
+}
+
 extern "C" int lt_torrent_set_download(lt_session* s, lt_handle h, int enable) {
     if (!s) return LT_ERR;
     LT_SHIM_TRY
@@ -317,6 +333,7 @@ extern "C" int lt_torrent_set_download(lt_session* s, lt_handle h, int enable) {
     // add, and libtorrent never sets it again.
     if (!s->may_download(h)) return LT_ERR;
     th.unset_flags(forbidden_torrent_flags | lt::torrent_flags::upload_mode);
+    redial_known_peers(th);
     return LT_OK;
     LT_SHIM_CATCH(nullptr, 0, LT_ERR)
 }

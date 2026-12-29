@@ -11,20 +11,30 @@ use kynos::prelude::*;
 use kynos::security::auth::Scoped;
 use libtorrent_safe::info_hashes_from_magnet;
 use libtorrent_safe::info_hashes_from_torrent;
+use libtorrent_safe::torrent_metadata;
 use libtorrent_safe::AddParams;
 use libtorrent_safe::InfoHash;
 use serde::Deserialize;
+use torrentd_engine::downloads::AddDownloadError;
+use torrentd_engine::downloads::Gate;
+use torrentd_engine::downloads::Hold;
+use torrentd_engine::downloads::Start;
+use torrentd_engine::torrent_store::TorrentStoreError;
 use torrentd_engine::EngineError;
 use torrentd_engine::MetricsSink;
 use torrentd_engine::ProfileId;
 use torrentd_engine::TorrentEngine;
 use torrentd_engine::TrackerRefusal;
+use tracing::error;
 use tracing::warn;
 
 use super::list::get_torrent;
+use super::model::SessionReport;
 use super::model::Torrent;
 use super::model::TorrentPath;
 use crate::app_state::AppState;
+use crate::download_files::Files;
+use crate::download_files::Refusal;
 use crate::http::security::Bearer;
 use crate::http::security::Write;
 use crate::http::v1::common::blocking;
@@ -61,8 +71,22 @@ pub struct AddTorrentRequest {
     /// announces it. Required: there is no default profile to guess.
     pub profile_id: String,
     /// Where to store the payload. Must lie inside `default_save_path` or a
-    /// managed root; `default_save_path` when absent.
+    /// managed root; `default_save_path` when absent. With `download`: an
+    /// absolute path inside the profile's `download_dir`, and that directory
+    /// when absent. A magnet's download needs a directory of its own below it,
+    /// and is given one named by the infohash when absent.
     pub save_path: Option<String>,
+    /// Whether to download the payload from peers into the profile's
+    /// `download_dir`, which the profile must name. `false` when absent: the
+    /// torrent only ever seeds a payload that is there. It cannot be changed
+    /// once the torrent is added.
+    pub download: Option<bool>,
+    /// With `download`: whether to wait with every file skipped until the
+    /// ones to download have been chosen, each by its priority, and the
+    /// download started with `POST /v1/torrents/{infohash}/start`. A magnet
+    /// fetches its metadata meanwhile, and nothing else. `false` when absent;
+    /// `true` without `download` is refused.
+    pub select_files: Option<bool>,
     /// Where the torrent's metadata comes from.
     pub source: TorrentSource,
 }
@@ -119,6 +143,11 @@ impl Validate for AddTorrentRequest {
             ),
             TorrentSource::ServerPath { .. } => {}
         }
+        invalid.check(
+            self.select_files != Some(true) || self.download == Some(true),
+            "/select_files",
+            || "needs `download`: only a download has files to choose".to_owned(),
+        );
         invalid.finish()
     }
 }
@@ -147,7 +176,7 @@ pub enum AddTorrentError {
     /// use. Never says whether the path exists.
     #[error("{0}")]
     #[problem(status = 422, title = "Path not confined")]
-    PathNotConfined(&'static str),
+    PathNotConfined(String),
     /// The magnet URI or `.torrent` could not be parsed or read.
     #[error("{0}")]
     #[problem(status = 422, title = "Invalid metainfo")]
@@ -164,6 +193,25 @@ pub enum AddTorrentError {
     #[error("{0}")]
     #[problem(status = 409, title = "Torrent exists")]
     TorrentExists(String),
+    /// `download` on a profile that names no `download_dir`.
+    #[error("the profile names no download_dir, so nothing may be downloaded into it")]
+    #[problem(status = 403, title = "Downloads are not allowed")]
+    DownloadsNotAllowed,
+    /// `download` while the profile's `download_dir` is missing or is not the
+    /// directory the operator marked: its disk may not be mounted. Nothing
+    /// was added.
+    #[error(
+        "the profile's download_dir is missing or not marked as one; mount its disk, or create \
+         the marker file in it, and retry"
+    )]
+    #[problem(status = 409, title = "The download directory is unavailable")]
+    DownloadDirUnavailable,
+    /// `download` over a file another torrent has, or may have, or one that is
+    /// already there and is not a plain file of this torrent's own. The
+    /// detail names it. Nothing was added.
+    #[error("{0}")]
+    #[problem(status = 409, title = "The download overlaps another torrent")]
+    DownloadOverlap(String),
 }
 
 /// The add source once read: what the infohash is computed from, and what
@@ -193,11 +241,21 @@ enum AddSource {
 /// `[pool] max_concurrent_verify` checks (4 without `[pool]`) are running,
 /// adoptions' and rechecks' included; it is `checking` from then until the
 /// check ends. Pausing it while it waits leaves it paused, and resuming it
-/// starts its check at once. The daemon never
-/// downloads, so supply the payload, then recheck it with
-/// `POST /v1/torrents/{infohash}/recheck`. The response is the torrent as its
-/// session first reports it; its `phase` is `unknown` until the first state
-/// update.
+/// starts its check at once. The torrent never downloads, so supply the
+/// payload, then recheck it with `POST /v1/torrents/{infohash}/recheck`. The
+/// response is the torrent as its session first reports it; its `phase` is
+/// `unknown` until the first state update.
+///
+/// `download` asks for the payload from peers instead. The profile must name
+/// a `download_dir` (`403 downloads-not-allowed`), which must be in place
+/// (`409 download-dir-unavailable`). The files it would write are compared
+/// with those of every other torrent the daemon holds or has on record and
+/// with the pool index's claims, and one another torrent has, or may have, is
+/// `409 download-overlap`; while a magnet has no metadata, that is anything
+/// in its directory. A file already there that belongs to no other torrent is
+/// taken for this one's: it is checked, and what does not match is
+/// downloaded over it. The download checks what is there, then starts, unless
+/// `select_files` has it wait.
 #[kynos::post("/torrents", tag = Torrents)]
 pub async fn add_torrent(
     _caller: Scoped<Bearer, Write>,
@@ -209,6 +267,8 @@ pub async fn add_torrent(
     let AddTorrentRequest {
         profile_id,
         save_path,
+        download,
+        select_files,
         source,
     } = body;
     // Decoded up front: a body that is not base64 is as malformed as one
@@ -228,10 +288,29 @@ pub async fn add_torrent(
     // land paused and mislead the operator into thinking it is seeding.
     let engine = unfenced_engine(&s, &profile_id)?;
 
+    let Some(profile_cfg) = s.profile_config(&profile_id) else {
+        return Err(ProfileProblem::from(ProfileNotFound).into());
+    };
+    let download_dir = match (download, &profile_cfg.downloads) {
+        (None | Some(false), _) => None,
+        (Some(true), None) => return Err(AddTorrentError::DownloadsNotAllowed),
+        (Some(true), Some(downloads)) => {
+            if matches!(
+                s.state.download_gate(&profile_id),
+                Gate::Off | Gate::Held(Hold::DirMissing)
+            ) {
+                return Err(AddTorrentError::DownloadDirUnavailable);
+            }
+            Some(downloads.dir.clone())
+        }
+    };
+
     // An unconstrained save_path points libtorrent at any directory the daemon
-    // can write, so it must resolve inside default_save_path or a managed root.
+    // can write, so it must resolve inside default_save_path or a managed
+    // root. A download's is held to its download_dir once its files are known.
     let save_path = match save_path {
-        None => s.default_save_path.to_string_lossy().into_owned(),
+        None => None,
+        Some(p) if download_dir.is_some() => Some(p),
         Some(p) => {
             let candidate = FsPath::new(&p);
             let permitted = std::iter::once(s.default_save_path.clone())
@@ -243,14 +322,11 @@ pub async fn add_torrent(
                 .any(|d| torrentd_pool::plan::contains(&d, candidate));
             if !permitted {
                 return Err(AddTorrentError::PathNotConfined(
-                    "save_path must be inside default_save_path or a managed root",
+                    "save_path must be inside default_save_path or a managed root".to_owned(),
                 ));
             }
-            p
+            Some(p)
         }
-    };
-    let Some(profile_cfg) = s.profile_config(&profile_id) else {
-        return Err(ProfileProblem::from(ProfileNotFound).into());
     };
 
     let source = match source {
@@ -300,6 +376,32 @@ pub async fn add_torrent(
         return Err(AddTorrentError::InvalidMetainfo(
             "the torrent names no infohash".to_owned(),
         ));
+    };
+
+    let save_path = save_path.unwrap_or_else(|| {
+        let default = match (&download_dir, &source) {
+            (None, _) => s.default_save_path.clone(),
+            (Some(dir), AddSource::File(_)) => dir.clone(),
+            // Its files are not known, so nothing else may be beside them.
+            (Some(dir), AddSource::Magnet(_)) => dir.join(infohash.to_hex()),
+        };
+        default.to_string_lossy().into_owned()
+    });
+    let download = match download_dir {
+        None => None,
+        Some(dir) => Some(Download {
+            dir,
+            hashes: hashes.keys().collect(),
+            files: match &source {
+                AddSource::Magnet(_) => None,
+                AddSource::File(bytes) => Some(written_files(bytes)?),
+            },
+            start: if select_files == Some(true) {
+                Start::OnceSelected
+            } else {
+                Start::AtOnce
+            },
+        }),
     };
 
     let registry_error = || {
@@ -422,14 +524,14 @@ pub async fn add_torrent(
             &owner,
             record,
             &recorded_save_path,
+            download,
         )
     })
-    .await
-    .map_err(|e| Internal::new("adding the torrent", e))?;
+    .await?;
 
     // The state map learns of the torrent only with its `AddTorrent` alert,
     // so the details come from the handle the session just returned.
-    let details = blocking(move || engine.torrent_details(handle))
+    let details = blocking(move || SessionReport::read(engine.as_ref(), handle))
         .await
         .inspect_err(|e| {
             warn!(
@@ -459,6 +561,50 @@ enum SettleError {
     /// The session refused the add.
     #[error("adding the torrent to its session: {0}")]
     Engine(EngineError),
+    /// The download may not go where it was asked to.
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("recording the download's save path: {0}")]
+    SavePath(TorrentStoreError),
+    #[error("adding the download to its session: {0}")]
+    Download(AddDownloadError),
+}
+
+impl From<SettleError> for AddTorrentError {
+    fn from(e: SettleError) -> Self {
+        match e {
+            SettleError::Refused(Refusal::NotConfined(why)) => Self::PathNotConfined(why),
+            SettleError::Refused(Refusal::Overlap(why)) => Self::DownloadOverlap(why),
+            // It went missing since the request was first looked at.
+            SettleError::Download(AddDownloadError::Off | AddDownloadError::DirMissing) => {
+                Self::DownloadDirUnavailable
+            }
+            SettleError::Download(AddDownloadError::AlreadyLoaded) => Self::TorrentExists(
+                "a torrent with this infohash is still leaving the session; retry once it has"
+                    .to_owned(),
+            ),
+            e => Internal::new("adding the torrent", e).into(),
+        }
+    }
+}
+
+/// What an add that asked to download brings to [`add_and_settle`].
+struct Download {
+    /// The profile's `download_dir`.
+    dir: PathBuf,
+    /// Every info-hash the torrent goes by.
+    hashes: Vec<InfoHash>,
+    /// The files it writes, or `None` for a magnet's.
+    files: Option<Vec<String>>,
+    start: Start,
+}
+
+/// The files of the `.torrent` in `bytes` that reach the disk.
+fn written_files(bytes: &[u8]) -> Result<Vec<String>, AddTorrentError> {
+    let meta = torrent_metadata(bytes)
+        .map_err(|e| AddTorrentError::InvalidMetainfo(format!("invalid torrent: {e}")))?;
+    let written = meta.files.into_iter().filter(|f| !f.pad_file);
+    Ok(written.map(|f| f.path).collect())
 }
 
 /// What an add persists beside its save path once it succeeds, for the boot
@@ -484,8 +630,13 @@ enum AddRecord {
 /// loads it paused and queues it again rather than leaving it paused for
 /// good. A magnet has nothing to check until its metadata arrives.
 ///
+/// A `download` is added only once its files are shown to be no other
+/// torrent's, and its save path is on record before it is in the session: no
+/// boot loads a download without one.
+///
 /// Blocking, and called from inside the blocking task so that it completes
 /// when the request that started it is dropped mid-add.
+#[allow(clippy::too_many_arguments)]
 fn add_and_settle(
     s: &AppState,
     engine: &dyn TorrentEngine,
@@ -494,6 +645,7 @@ fn add_and_settle(
     profile_id: &ProfileId,
     record: AddRecord,
     save_path: &str,
+    download: Option<Download>,
 ) -> Result<torrentd_engine::TorrentHandle, SettleError> {
     // Release the claim so the add can be retried. A release that fails to
     // persist comes back from the file at the next restart as a claim on a
@@ -509,6 +661,15 @@ fn add_and_settle(
                 .inc_counter("store_write_errors_total", &[("store", "registry")]);
         }
     };
+    let one_add = download
+        .as_ref()
+        .map(|_| crate::download_files::one_add_at_a_time());
+    if let Some(download) = &download {
+        if let Err(e) = prepare_download(s, infohash, profile_id, save_path, download) {
+            release_claim();
+            return Err(e);
+        }
+    }
     let held_for_check = matches!(params, AddParams::File { .. });
     if held_for_check {
         if let Err(e) = s.checks.hold_add(profile_id, infohash) {
@@ -519,14 +680,20 @@ fn add_and_settle(
             *flags |= torrentd_engine::TorrentFlags::PAUSED;
         }
     }
-    let handle = match engine.add_torrent(params) {
+    let added = match &download {
+        None => engine.add_torrent(params).map_err(SettleError::Engine),
+        Some(download) => add_download(s, engine, params, infohash, profile_id, download.start),
+    };
+    // In the session, where the next add's comparison finds it.
+    drop(one_add);
+    let handle = match added {
         Ok(handle) => handle,
         Err(e) => {
             release_claim();
             if held_for_check {
                 s.checks.abandon_add(profile_id, infohash);
             }
-            return Err(SettleError::Engine(e));
+            return Err(e);
         }
     };
     if held_for_check {
@@ -555,8 +722,13 @@ fn add_and_settle(
     // can recover it if resume data is ever lost, and the save path first, so
     // that scan never finds the one without the other and re-adds the torrent
     // at `default_save_path`. A magnet's `.torrent` arrives with its
-    // metadata; until then the scan re-adds it from its URI.
-    if let Err(e) = s.torrents.write_save_path(profile_id, &infohash, save_path) {
+    // metadata; until then the scan re-adds it from its URI. A download's
+    // save path was recorded before it was added.
+    let recorded = match &download {
+        None => s.torrents.write_save_path(profile_id, &infohash, save_path),
+        Some(_) => Ok(()),
+    };
+    if let Err(e) = recorded {
         warn!(
             infohash = %infohash,
             error.cause = %e,
@@ -593,6 +765,78 @@ fn add_and_settle(
     Ok(handle)
 }
 
+/// Refuse `download` where it may not write, and record its save path.
+fn prepare_download(
+    s: &AppState,
+    infohash: InfoHash,
+    profile_id: &ProfileId,
+    save_path: &str,
+    download: &Download,
+) -> Result<(), SettleError> {
+    // One leaving the session still has its files, and its removal still has
+    // its records to delete.
+    if s.state.contains(&infohash) {
+        return Err(SettleError::Download(AddDownloadError::AlreadyLoaded));
+    }
+    let at = FsPath::new(save_path);
+    let files = match &download.files {
+        Some(rels) => Files::of_torrent(&download.dir, at, &download.hashes, rels),
+        None => Files::of_magnet(&download.dir, at),
+    }?;
+    if let Some(why) = crate::download_files::conflict(s, &infohash, &files) {
+        return Err(Refusal::Overlap(why).into());
+    }
+    s.torrents
+        .write_save_path(profile_id, &infohash, save_path)
+        .map_err(SettleError::SavePath)
+}
+
+/// Add a download that [`prepare_download`] let through. One the session took
+/// and the daemon could not keep as a download is taken out again.
+fn add_download(
+    s: &AppState,
+    engine: &dyn TorrentEngine,
+    params: AddParams,
+    infohash: InfoHash,
+    profile_id: &ProfileId,
+    start: Start,
+) -> Result<torrentd_engine::TorrentHandle, SettleError> {
+    let e = match torrentd_engine::downloads::add(
+        engine,
+        &s.state,
+        &*s.torrents,
+        profile_id,
+        infohash,
+        params,
+        start,
+    ) {
+        Ok(h) => return Ok(h),
+        Err(e) => e,
+    };
+    if let AddDownloadError::Rekeyed(h) | AddDownloadError::NotRecorded(h, _) = &e {
+        s.state.begin_removal(profile_id, *h);
+        if let Err(re) = engine.remove_torrent(*h, false) {
+            s.state.abandon_removal(profile_id, *h);
+            error!(
+                target: "torrentd::http",
+                infohash = %h.infohash,
+                profile_id = %profile_id,
+                error.cause = %re,
+                "could not take a torrent out of its session whose add as a download failed; it \
+                 stays there, assigned to no profile, until a restart",
+            );
+        }
+    }
+    if let Err(re) = s.torrents.delete(profile_id, &infohash) {
+        warn!(
+            infohash = %infohash,
+            error.cause = %re,
+            "could not remove the recorded save path of a download whose add failed",
+        );
+    }
+    Err(SettleError::Download(e))
+}
+
 /// Read a `.torrent` the caller named by path on the daemon's own filesystem.
 ///
 /// Handing the path straight to `std::fs::read` with the OS error echoed back
@@ -616,7 +860,8 @@ fn read_local_torrent(state: &AppState, path: &FsPath) -> Result<Vec<u8>, AddTor
         // Deliberately does not say whether the file exists.
         return Err(AddTorrentError::PathNotConfined(
             "the server_path must be inside the daemon's torrent directory, the pool library, \
-             or a managed root",
+             or a managed root"
+                .to_owned(),
         ));
     }
 
@@ -678,5 +923,62 @@ mod tests {
     fn the_base64_bound_covers_exactly_a_64_mib_torrent() {
         let encoded = STANDARD.encode(vec![0u8; MAX_TORRENT_FILE_BYTES as usize]);
         assert_eq!(encoded.len() as u64, MAX_METAINFO_BASE64_LEN);
+    }
+
+    /// A download its session keys by another info-hash than it was filed
+    /// under is taken out again, by the handle the session gave it, and leaves
+    /// no claim and no record. No request brings that about over a mock
+    /// session, which reads the same key as the route does.
+    #[test]
+    fn a_download_its_session_keys_otherwise_is_taken_out_again() {
+        use torrentd_engine::downloads::set_gate;
+        use torrentd_engine::MockEngine;
+        use torrentd_engine::RecordedCall;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::app_state::build_test_state(None);
+        s.registry = Arc::new(crate::registry::AssignmentRegistry::new_empty(
+            dir.path().join("reg.db"),
+        ));
+        let (engine, p) = (MockEngine::new(), ProfileId::new("p"));
+        set_gate(&engine, &s.state, &p, Gate::Open);
+        let (filed, keyed) = (InfoHash([1; 20]), InfoHash([2; 20]));
+        s.registry.assign(filed, p.clone()).unwrap();
+        let uri = format!("magnet:?xt=urn:btih:{}", keyed.to_hex());
+        let save_path = dir.path().join("own").to_str().unwrap().to_owned();
+        let added = add_and_settle(
+            &s,
+            &engine,
+            AddParams::Magnet {
+                uri: uri.clone(),
+                save_path: save_path.clone(),
+                flags: torrentd_engine::TorrentFlags::empty(),
+            },
+            filed,
+            &p,
+            AddRecord::Magnet(uri),
+            &save_path,
+            Some(Download {
+                dir: dir.path().to_owned(),
+                hashes: vec![filed],
+                files: None,
+                start: Start::AtOnce,
+            }),
+        );
+        assert!(
+            matches!(
+                added,
+                Err(SettleError::Download(AddDownloadError::Rekeyed(h))) if h.infohash == keyed
+            ),
+            "{added:?}"
+        );
+        let removed = |c: &RecordedCall| {
+            matches!(c, RecordedCall::RemoveTorrent { handle, delete_files: false }
+                if handle.infohash == keyed)
+        };
+        assert!(engine.calls().iter().any(removed), "{:?}", engine.calls());
+        assert_eq!(s.registry.lookup(&filed), None);
+        assert_eq!(s.torrents.read_save_path(&p, &filed).unwrap(), None);
+        assert!(s.state.downloads().is_empty());
     }
 }

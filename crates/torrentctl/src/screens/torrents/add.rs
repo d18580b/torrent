@@ -422,6 +422,8 @@ pub async fn submit(api: Api, request: Request) -> Result<types::Torrent, AddFai
     let body = types::AddTorrentRequest {
         profile_id: request.profile,
         save_path: crate::api::absent_if_none(request.save_path),
+        download: crate::api::Nullable::Absent,
+        select_files: crate::api::Nullable::Absent,
         source,
     };
     let call = api.client.add_torrent(body);
@@ -702,7 +704,7 @@ mod wire_tests {
             "profile_id": "acct_a", "phase": "unknown", "progress": 0.0,
             "upload_rate": 0, "download_rate": 0, "total_uploaded": 0,
             "total_payload_uploaded": 0, "num_peers": 0,
-            "is_finished": false, "is_seeding": false, "session": null,
+            "is_finished": false, "is_seeding": false, "download": null, "session": null,
         })
         .to_string()
     }

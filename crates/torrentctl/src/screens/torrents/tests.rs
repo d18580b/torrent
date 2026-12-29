@@ -27,7 +27,7 @@ fn summary(n: u8, profile: &str, phase: &str) -> serde_json::Value {
         "total_uploaded": 5_368_709_120_i64 * i64::from(n),
         "total_payload_uploaded": 5_000_000_000_i64 * i64::from(n),
         "num_peers": i64::from(n) * 3,
-        "is_finished": phase != "checking", "is_seeding": phase == "seeding",
+        "is_finished": phase != "checking", "is_seeding": phase == "seeding", "download": null,
     })
 }
 
@@ -107,7 +107,7 @@ fn torrent(n: u8, session: bool) -> types::Torrent {
         json!({
             "name": "debian-13.1.0-amd64-netinst.iso", "total_size": 792_723_456,
             "save_path": "/srv/seed/acct_a", "upload_limit_bytes_per_sec": 2_097_152,
-            "added_at": "2026-09-01T08:30:00Z",
+            "added_at": "2026-09-01T08:30:00Z", "download_totals": null,
         })
     } else {
         serde_json::Value::Null

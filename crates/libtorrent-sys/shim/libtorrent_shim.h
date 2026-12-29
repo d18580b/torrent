@@ -74,9 +74,9 @@ typedef uintptr_t lt_handle;
 #define LT_TF_APPLY_IP_FILTER (1u << 7)
 /* The flags below can each take a torrent out of upload mode, or make it
  * request pieces once it is out. Every lt_add_torrent_* clears them whatever
- * the caller passes, and all but the lt_add_torrent_*_download ones set
- * LT_TF_UPLOAD_MODE; they are named here so the caller can say the same thing,
- * and so a status view can report them. */
+ * the caller passes, and all but the lt_add_torrent_*_download ones, which
+ * leave it to the caller, set LT_TF_UPLOAD_MODE; they are named here so the
+ * caller can say the same thing, and so a status view can report them. */
 #define LT_TF_SHARE_MODE          (1u << 8)
 #define LT_TF_SUPER_SEEDING       (1u << 9)
 #define LT_TF_SEQUENTIAL_DOWNLOAD (1u << 10)
@@ -302,11 +302,16 @@ lt_handle   lt_add_torrent_resume_ex(lt_session* s,
 
 /* The download opt-in: each adds exactly as the function it is named after,
  * except that the torrent may download. Whatever the caller's flags or the
- * resume data say, LT_TF_UPLOAD_MODE and LT_TF_SEED_MODE are cleared rather
- * than the first being forced, and the other flags every add clears are still
- * cleared. Web seeds are dropped as on every add. Resume data that says seed
- * mode (or a resume add whose flags_set does) lists pieces nothing has hashed,
- * so its piece list is dropped and the payload on disk is checked in full.
+ * resume data say, LT_TF_SEED_MODE and the other flags every add clears are
+ * cleared. LT_TF_UPLOAD_MODE is the caller's to give (in `flags`, or in
+ * `flags_set`; what the resume data says of it counts for nothing): with it
+ * the torrent is added stopped, and every file is skipped that the resume data
+ * names no priority for, until lt_torrent_set_download starts it. Metadata
+ * still arrives. Without it, the torrent downloads at once. A magnet that
+ * names its files (`so=`) downloads those alone, and so does the resume data
+ * of one saved before its metadata arrived. Web seeds are dropped as on every
+ * add. Resume data that says seed mode (or a resume add whose flags_set does)
+ * lists pieces nothing has hashed, so its piece list is dropped and the payload on disk is checked in full.
  *
  * The opt-in belongs to the torrent these return and to nothing else: no flag
  * bit and no resume data grants it, it is not written into resume data, and it
@@ -376,7 +381,9 @@ int         lt_torrent_enforce_no_download(lt_session* s, lt_handle h);
  * no-download invariant but keeps its opt-in; with `enable` non-zero upload
  * mode, and every flag an add clears, is cleared again, which is also how a
  * torrent libtorrent itself put into upload mode after a failed write is
- * restarted.
+ * restarted. Where the torrent knows peers and would dial none, because each
+ * was a seed to it while every file it lacks was skipped, they are dialled
+ * again.
  *
  * Enabling a torrent that has no opt-in returns LT_ERR and changes nothing, so
  * a torrent added without one has no way out of upload mode. LT_ERR too for a

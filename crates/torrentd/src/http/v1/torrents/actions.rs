@@ -7,6 +7,7 @@ use kynos::prelude::*;
 use kynos::response::status::Accepted;
 use kynos::security::auth::Scoped;
 use serde::Deserialize;
+use torrentd_engine::downloads::StartError;
 use torrentd_engine::TorrentEngine;
 
 use super::loaded;
@@ -155,6 +156,77 @@ pub async fn resume_torrent(
         return Ok(NoContent);
     }
     Err(UnfencedLookup::from(ProfileUnavailable::vpn_down()).into())
+}
+
+/// Why a download was not started.
+#[derive(Debug, thiserror::Error, ApiError)]
+#[problem(base = crate::http::security::PROBLEM_BASE)]
+pub enum StartTorrentError {
+    /// The session refused the request.
+    #[error(transparent)]
+    #[problem(transparent)]
+    Internal(#[from] Internal),
+    /// No loaded torrent has this infohash, its profile has no session, or
+    /// the VPN monitor fenced the profile or the operator set it offline.
+    #[error(transparent)]
+    #[problem(transparent)]
+    Lookup(#[from] UnfencedLookup),
+    /// The torrent was added from a magnet and has no metadata yet, so there
+    /// are no files to have chosen.
+    #[error("the torrent has no metadata yet; retry once it has a name")]
+    #[problem(status = 409, title = "Metadata pending")]
+    MetadataPending,
+    /// The torrent was not added with `download`, or the download has
+    /// completed.
+    #[error(
+        "the torrent is not a download: it was not added with `download`, or has completed; \
+         remove it and add it again to download it"
+    )]
+    #[problem(status = 409, title = "Not a download")]
+    NotADownload,
+}
+
+/// Start a download whose files have been chosen.
+///
+/// For one added with `select_files`: set the priority of each file it is to
+/// fetch with `PUT /v1/torrents/{infohash}/files/{index}/priority`, every one
+/// being skipped until then, and start it. It fetches nothing before. `204`
+/// for one already started, which it leaves as it is. A pause is not lifted:
+/// a paused download starts once it is resumed, and one whose disk is short of
+/// space once there is room. A daemon that is killed or loses power within
+/// moments of a start, before the choice of files is on disk, has the download
+/// wait again (`awaiting_selection`); start it again. Refused while the profile
+/// is fenced or offline, as resuming is.
+#[kynos::post("/torrents/{infohash}/start", tag = Torrents)]
+pub async fn start_torrent(
+    _caller: Scoped<Bearer, Write>,
+    Inject(s): Inject<Arc<AppState>>,
+    Path(p): Path<TorrentPath>,
+) -> Result<NoContent, StartTorrentError> {
+    let (st, engine) = loaded_unfenced(&s, p.infohash.get())?;
+    let state = Arc::clone(&s);
+    blocking(move || {
+        let waiting = state
+            .state
+            .download(&st.profile_id, st.handle)
+            .ok_or(StartTorrentError::NotADownload)?
+            .selecting;
+        if waiting {
+            let details = engine
+                .torrent_details(st.handle)
+                .map_err(|e| Internal::new("reading the torrent from its session", e))?;
+            if !details.has_metadata {
+                return Err(StartTorrentError::MetadataPending);
+            }
+        }
+        torrentd_engine::downloads::start(engine.as_ref(), &state.state, &st.profile_id, st.handle)
+            .map_err(|e| match e {
+                StartError::NotADownload => StartTorrentError::NotADownload,
+                e => Internal::new("starting the download", e).into(),
+            })
+    })
+    .await?;
+    Ok(NoContent)
 }
 
 /// Re-verify a torrent's payload.

@@ -14,6 +14,7 @@
 use libtorrent_safe::TorrentHandle;
 use tracing::error;
 
+use super::Choice;
 use super::Download;
 use super::DownloadStage;
 use crate::engine::EngineError;
@@ -71,6 +72,29 @@ pub(crate) fn drive(
     let gates = state.download_gates.lock();
     let open = gates.get(profile) == Some(&Gate::Open);
     engine.set_download(h, enable && open)
+}
+
+/// Have a download that waits for its files to be chosen wait no more, and
+/// start it if the gate is open.
+pub(super) fn start(
+    engine: &dyn TorrentEngine,
+    state: &StateMap,
+    profile: &ProfileId,
+    h: TorrentHandle,
+) -> Result<(), EngineError> {
+    let gates = state.download_gates.lock();
+    let open = gates.get(profile) == Some(&Gate::Open);
+    if open {
+        engine.set_download(h, true)?;
+    }
+    state.update_download(profile, h, |d| {
+        d.selecting = false;
+        d.choice = Choice::Unsaved;
+        // A status from before may still show it in upload mode.
+        d.reopened = open;
+        d.held = !open;
+    });
+    Ok(())
 }
 
 /// Stop a download just added and bound to its handle, unless the gate is
