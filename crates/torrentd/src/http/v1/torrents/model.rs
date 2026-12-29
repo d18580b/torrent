@@ -213,10 +213,17 @@ impl TorrentDownload {
             WriteStop::Refused => DownloadReason::WriteRefused,
         });
         let reason = match (doing, st.map(TorrentState::reported_phase)) {
-            (Doing::Paused, _) => {
+            // Paused by the operator or the fence, or by libtorrent with the
+            // error that stopped it. The disk-error retry is armed for an
+            // error of a file, and not for one of the torrent.
+            (Doing::Paused | Doing::Stopped, Some(P::Paused)) => {
                 let fenced = unfenced_engine(s, profile).is_err();
                 let fenced = fenced.then_some(DownloadReason::ProfileUnavailable);
-                fenced.or(write_stop)
+                let error = (doing == Doing::Stopped).then(|| match st {
+                    Some(st) if st.retry.is_some() => DownloadReason::DiskError,
+                    _ => DownloadReason::Error,
+                });
+                fenced.or(write_stop).or(error)
             }
             (Doing::Stopped, Some(P::Errored)) => Some(DownloadReason::Error),
             (Doing::Stopped, Some(P::DiskError)) => {

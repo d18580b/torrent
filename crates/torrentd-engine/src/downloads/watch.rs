@@ -48,6 +48,9 @@ impl Doing {
             return Self::Adding;
         };
         match st.reported_phase() {
+            // libtorrent pauses what it sets an error on, a used-up quota
+            // among them. Nobody asked for that pause.
+            TorrentPhase::Paused if st.has_error => Self::Stopped,
             TorrentPhase::Paused => Self::Paused,
             TorrentPhase::Checking => Self::Checking,
             TorrentPhase::Errored | TorrentPhase::DiskError => Self::Stopped,

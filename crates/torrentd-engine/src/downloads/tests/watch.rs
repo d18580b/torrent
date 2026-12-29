@@ -1,8 +1,11 @@
 //! What the `downloads` and `downloads_stalled` series say.
 
 use std::time::Duration;
+use std::time::Instant;
 
 use super::*;
+use crate::alert_loop::AlertLoopBuilder;
+use crate::alert_loop::ShutdownReason;
 use crate::metrics::MetricCall;
 use crate::metrics::MetricsSink;
 use crate::source::AlertSource;
@@ -124,6 +127,85 @@ fn every_state_is_counted_under_its_own_name() {
     let mut all = both;
     all.insert(0, ("adding".to_owned(), 1.0));
     assert_eq!(x.publish(now).0, all);
+}
+
+/// libtorrent pauses a torrent it sets an error on, and the retry never gives
+/// up on a used-up quota: counted as `paused`, no alert would name it.
+#[test]
+fn a_download_paused_by_its_error_is_stopped_and_not_paused() {
+    for code in [libc::EDQUOT, libc::EIO] {
+        let mut x = Watched::new();
+        let h = x.w.add(1);
+        x.w.status(h, 3, TorrentFlags::empty());
+        x.w.file_error(h, code, "file_write");
+        assert_eq!(x.publish(Duration::ZERO).0, one("stopped"), "{code}");
+        x.w.status_error_paused(h);
+        assert_eq!(x.w.phase(h), TorrentPhase::Paused);
+        for _ in 0..2 {
+            let got = x.publish(STALLED_AFTER);
+            assert_eq!(got, (one("stopped"), 0.0), "{code}");
+        }
+    }
+
+    // An error of the torrent, which no retry is armed for.
+    let mut x = Watched::new();
+    let h = x.w.add(1);
+    x.w.status_error_paused(h);
+    assert_eq!(x.publish(Duration::ZERO).0, one("stopped"));
+
+    // A full disk leaves it running in upload mode, so this pause is the
+    // operator's.
+    x.w.status(h, 3, TorrentFlags::empty());
+    x.w.file_error(h, libc::ENOSPC, "file_write");
+    x.w.status(h, 3, TorrentFlags::PAUSED);
+    assert_eq!(x.publish(Duration::ZERO).0, one("paused"));
+}
+
+/// The running alert loop publishes both series, by its own clock.
+#[test]
+fn the_loop_publishes_the_downloads_and_the_stalled_ones() {
+    let w = World::new();
+    let h = w.add(1);
+    w.status(h, 3, TorrentFlags::empty());
+    w.mock.set_auto_save_resume(true);
+    let recording = Arc::new(RecordingSink::new());
+    let clock = Arc::new(w.clock);
+    let handle = AlertLoopBuilder::new(
+        Arc::new(ProfileSource::new(vec![(p(), w.engine)])),
+        Arc::new(w.state),
+        Arc::new(w.resume),
+        Arc::new(w.torrents),
+        Arc::clone(&recording) as Arc<dyn MetricsSink>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .spawn();
+    let last = |series: &str, state: Option<&str>| {
+        recording.calls().into_iter().rev().find_map(|c| match c {
+            MetricCall::SetGauge {
+                name,
+                value,
+                labels,
+            } if name == series && labels.get(1).map(|(_, v)| v.as_str()) == state => Some(value),
+            _ => None,
+        })
+    };
+    let eventually = |what: &str, cond: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "the loop never published {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    eventually("the download", &|| {
+        last("downloads", Some("downloading")) == Some(1.0)
+            && last("downloads_stalled", None) == Some(0.0)
+    });
+    clock.advance(STALLED_AFTER);
+    eventually("that it stalled", &|| {
+        last("downloads_stalled", None) == Some(1.0)
+    });
+    assert!(handle.signal_shutdown(ShutdownReason::Test));
+    handle.join().expect("loop thread panicked");
 }
 
 #[test]

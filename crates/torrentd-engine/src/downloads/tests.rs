@@ -160,7 +160,28 @@ impl World {
         flags: TorrentFlags,
         is_finished: bool,
     ) {
-        let s = TorrentStatusView {
+        self.apply(Self::view(h, state, flags, is_finished));
+    }
+
+    /// libtorrent has paused `h` with an error.
+    fn status_error_paused(&self, h: TorrentHandle) {
+        self.apply(TorrentStatusView {
+            has_error: true,
+            ..Self::view(h, 3, TorrentFlags::PAUSED, false)
+        });
+    }
+
+    fn apply(&self, s: TorrentStatusView) {
+        handlers::state_update::apply(&s, &self.ctx());
+    }
+
+    fn view(
+        h: TorrentHandle,
+        state: u32,
+        flags: TorrentFlags,
+        is_finished: bool,
+    ) -> TorrentStatusView {
+        TorrentStatusView {
             handle: h,
             state,
             flags: flags.bits(),
@@ -177,8 +198,7 @@ impl World {
             is_finished,
             is_seeding: state == 5,
             has_error: false,
-        };
-        handlers::state_update::apply(&s, &self.ctx());
+        }
     }
 
     fn hdr(h: TorrentHandle, kind: AlertKind) -> AlertHeader {
